@@ -40,7 +40,7 @@ Telegram 讨论群组：[kiro.rs](https://t.me/+SXAjVkZDWFUyMWVl)
 ## ✨ 功能
 
 - **Anthropic Messages API 兼容**：`/v1/messages`、`/v1/models`、`/v1/messages/count_tokens`。
-- **OpenAI API 兼容**：`/v1/chat/completions` 和 `/v1/responses`，支持非流式响应与合成 SSE，可供 OpenAI SDK 和新版 Codex CLI 使用。
+- **OpenAI API 兼容**：`/v1/chat/completions` 和 `/v1/responses`，支持非流式响应与逐事件转换的增量 SSE，可供 OpenAI SDK 和新版 Codex CLI 使用。
 - **Claude Code 兼容端点**：`/cc/v1/messages`、`/cc/v1/messages/count_tokens`。
 - **GPT-5.6 模型族**：`gpt-5.6-sol`、`gpt-5.6-terra`、`gpt-5.6-luna`。
 - 流式和非流式响应：支持 Anthropic SSE 与 OpenAI SSE 事件格式。
@@ -58,7 +58,7 @@ Telegram 讨论群组：[kiro.rs](https://t.me/+SXAjVkZDWFUyMWVl)
 - **Prompt cache 计量**：模拟 Anthropic cache_control 的 `cache_creation` / `cache_read` token 统计。
 - **用量统计**：按客户端 Key、模型、凭据、日期聚合 input/output/cache token 和 credits。
 - **请求链路追踪**：SQLite `traces.db`，记录成功 / 失败请求、尝试链路和错误类型。
-- 客户端 Key 分发：Admin 面板生成 `sk-...` Key，支持独立启停、轮换、分组和统计；鉴权不强制 Key 前缀。
+- 客户端 Key 分发：Admin 面板生成 `sk-...` Key，支持独立启停、轮换、分组、统计，以及按积分或有效调用次数计费；鉴权不强制 Key 前缀。
 - **Admin UI**：概览、凭据管理、客户端 Key、请求日志四个主视图。
 - 代理能力：全局代理、凭据级代理、代理池、健康检查、轮询分配、在用代理自动检测与不可用时自动轮换。
 - **在线更新**：从 GitHub Release / Docker Hub 拉取新版本，支持镜像定时自动更新与手动回退。
@@ -156,12 +156,12 @@ Windows:
 
 ### 从源码构建
 
-前端 Admin UI 会通过 `rust-embed` 嵌入到最终二进制。构建后端前先构建前端：
+前端 Admin UI 会通过 `rust-embed` 嵌入到最终二进制。前端使用 Node.js 24 LTS（最低 22.12）和 pnpm 12.11.2；如未安装 pnpm，可执行 `npm install --global pnpm@12.11.2`。构建后端前先构建前端：
 
 ```bash
 cd admin-ui
-bun install
-bun run build
+pnpm install --frozen-lockfile
+pnpm run build
 cd ..
 cargo build --release --locked
 ```
@@ -247,6 +247,10 @@ curl http://127.0.0.1:8990/v1/chat/completions \
     ]
   }'
 ```
+
+`stream: true` 会复用 Anthropic 的实时流式链路，将正文分片转换为 `choices[0].delta.content`，工具参数分片转换为 `delta.tool_calls[].function.arguments`；正常结束时发送最终用量、结束原因和 `[DONE]`。流中错误会返回错误事件，不伪装成正常完成。需要完整参数改写的旧工具兼容模式仍存在缓冲边界，见「Tool Use」。
+
+测试流式显示时，使用 `curl -N` 并将请求中的 `stream` 改为 `true`，避免客户端自身缓存输出；网关也发送 `X-Accel-Buffering: no`。SSE 事件与 TCP 包不是一一对应关系，不能仅凭 TCP 包数量判断是否流式；若上游暂时没有正文、只在推理，或最终只提供一个正文片段，网关不会凭空制造文本增量。外层代理还需允许 SSE 透传、关闭响应缓冲。
 
 ### OpenAI Responses / Codex CLI
 
@@ -376,6 +380,9 @@ Admin API 鉴权同样支持：
 | `loadBalancingMode` | `priority` | `priority` 或 `balanced` |
 | `accountThrottleFailover` | `true` | 账号级 429 是否冷却并切换凭据；覆盖 USER/CREDIT 请求限流和 suspicious activity |
 | `accountThrottleCooldownSecs` | `1800` | 账号级 429 限流冷却秒数 |
+| `accountThrottleMinHits` | `1` | 同一凭据在窗口内累计多少次账号级 429 才冷却；`1` 为首次即冷却（原行为），大于 1 时前几次只退避重试 |
+| `accountThrottleRetryDelayMs` | `800` | 未达 `accountThrottleMinHits` 时重试前的退避毫秒数，范围 0–60000 |
+| `accountThrottleHitWindowSecs` | `60` | 账号级 429 命中计数的滑动窗口秒数，范围 1–3600；成功或窗口过期清零 |
 | `modelApi429RetryEnabled` | `true` | 无需换号的容量类模型 API 429 是否由中转自动重试 |
 | `suspendedDetectionEnabled` | `true` | 是否识别 403 账号封禁文案（`suspended` + `locked your account`）并立即禁用该凭据、不参与自愈 |
 | `selfHealEnabled` | `true` | 全部凭据被自动禁用时是否重置失败计数并重新启用（自愈） |
@@ -388,6 +395,7 @@ Admin API 鉴权同样支持：
 | `cacheMeteringFlushIntervalSecs` | `300` | 快照落盘间隔（秒），钳到 `[10, 3600]`，仅在落盘开启时有意义 |
 | `cacheMeteringMissDiagnostics` | `true` | 是否开启 miss 归因墓碑表（约 3MB 封顶），关闭后 `missEvicted` 退化为 `missNoEntry` |
 | `traceEnabled` | `true` | 是否写入 `traces.db` |
+| `costTrackingEnabled` | `false` | 启用账号成本采集和 `costs.db`，详见 [账号成本](docs/ACCOUNT-COSTS.md) |
 | `traceRetentionDays` | `7` | trace 保留天数 |
 | `usageLogRetentionDays` | `31` | `usage_log.*.jsonl` 保留天数 |
 | `countTokensApiUrl` | 无 | 外部 count_tokens API 地址 |
@@ -542,11 +550,33 @@ Enterprise / IdC 账号在流式调用前会按需调用 `ListAvailableProfiles`
 }
 ```
 
-也可以通过环境变量临时注入最高优先级 API Key 凭据：
+也可以通过环境变量补充 API Key 凭据。只有文件中不存在相同完整 Key 时才新增，初始优先级为 `0` 并记录添加时间；已有 Key 沿用原 ID、分组、代理、优先级与禁用状态，不在每次启动时复制，也不会因环境变量重新启用已禁用的凭据。
 
 ```bash
 KIRO_API_KEY=ksk_xxx ./kiro-rs
 ```
+
+### 历史重复凭据清理
+
+早期版本可能在配置 `KIRO_API_KEY` 后，每次启动都将同一 Key 作为新记录写入文件。升级后不再继续新增这些副本；已有重复项不会被静默删除，启动日志会提示。单条添加、批量导入仍统一检查完整 API Key / refreshToken 并明确拒绝重复。
+
+请先停止所有共享此凭据文件的服务、容器和其他写入进程，再运行离线预览（不会启动网关或访问上游）：
+
+```bash
+./kiro-rs --credentials /path/to/credentials.json --deduplicate-credentials
+```
+
+检查输出中的保留 / 移除 ID 和文件条目位置，确认后才执行：
+
+```bash
+./kiro-rs --credentials /path/to/credentials.json --deduplicate-credentials --apply-credential-dedup
+```
+
+- 仅按同一认证类型的完整 `kiroApiKey` 或 `refreshToken` 识别重复，不按邮箱、余额或脱敏尾号合并；不同 API Key、不同 refreshToken 仍保留。
+- 优先保留 `kiro_stats.json` 中有使用记录的条目，再优先有合法添加时间、成功次数较多、原 ID 较小的条目。只保留所选记录的原始字段，包括未知扩展字段；不会合并分组或代理配置，也不会伪造历史添加时间。若预览结果不是你想保留的配置，请先手动整理文件，不要执行清理。
+- 写入前在同目录生成 `credentials.json.pre-dedup-<随机标识>.bak`，有统计文件时也备份 `kiro_stats.json`；这些备份包含敏感凭据 / 统计，请按原文件的安全要求保管，Unix 下以仅所有者可读写权限创建。
+- 清理采用临时文件加原子替换，并生成 `credentials.json.id-watermark` 保留已使用的 ID 上界，避免删除高 ID 副本后新账号重用这些 ID。请随凭据文件一同保留、迁移该侧车文件。
+- 原始统计文件、用量日志和 trace 不自动重写，也不把多个 ID 的累计统计合并成一个 ID；保留项继续沿用原 ID 的统计，其他旧 ID 的历史保持原归属。多进程共享写入不受此命令保护，不能在服务仍写入时执行。
 
 ### 凭据字段
 
@@ -593,6 +623,7 @@ KIRO_API_KEY=ksk_xxx ./kiro-rs
 - `gpt-5.6-sol`、`gpt-5.6-terra`、`gpt-5.6-luna`：`1_000_000`（静态模型声明最大输出为 `64_000`）
 - 其它 `gpt-5.*`：`272_000`
 - `claude-sonnet-4.6`、`claude-sonnet-4.8`、`claude-sonnet-5`、`claude-sonnet-5.5`、`claude-opus-4.6`、`claude-opus-4.7`、`claude-opus-4.8`、`claude-opus-5`、`claude-opus-5.5`、`claude-haiku-5.5`、`claude-fable-5`：`1_000_000`
+- `grok-4.7`：`500_000`
 - 其它模型：`200_000`
 
 ### 自定义模型
@@ -695,11 +726,23 @@ Kiro 上游没有原生的结构化输出字段，因此 `output_config.format =
 
 ### Tool Use
 
+`toolCompatibilityMode` 默认是 `raw`：保留客户端工具名、描述和参数，不替换为硬编码的 Kiro 内置工具 schema，也不注入旧的分块写入策略。上游要求的工具名长度限制、描述长度限制与 schema 规范化仍然生效。
+
+在管理后台「系统设置 → 模型 → 工具兼容模式」点击 `raw` 或 `claude-code` 即可切换。保存成功后写入 `config.json` 并立即对后续请求生效，已经开始的请求保持原模式，无需重启。管理接口为 `GET/PUT /api/admin/config/tool-compatibility`，更新请求体为 `{"mode":"raw"}` 或 `{"mode":"claude-code"}`；需要 Admin API Key，保存失败不会切换运行时模式。
+
+未设置该字段的配置升级后使用 `raw`；已有显式 `"toolCompatibilityMode": "claude-code"` 的配置保持不变。旧模式仍会将 Write/Edit/Bash/Read 等映射为内置工具，并可能丢弃客户端新增字段，建议仅在确认需要该映射时启用。
+
+普通流式响应中，不需要参数改写的原生工具调用会逐片发送 `input_json_delta`，最后才校验完整 JSON；非法 JSON、传输中断或已开始工具调用后的拒答，不会把半截调用标记为可执行的完整结果。旧模式中必须重写参数的工具、从文本识别的 `<invoke>` 调用仍需等参数完整后发送；结构化输出的缓冲行为见上一节。
+
 服务端会把 Anthropic tools 转成 Kiro 工具定义，并处理以下兼容逻辑：
 
 - 长工具名会被缩短，并在响应流中恢复原始名称。
-- 孤立的 `tool_use` / `tool_result` 会被过滤或修复，避免上游因消息配对错误返回不可恢复错误。
+- 历史 `tool_use.id` 与配对的 `tool_result.tool_use_id` 采用同一映射：长度 1–64 且只含 `[A-Za-z0-9_-]` 的 ID 原样保留，其它 ID 映射为确定性的合法 ID，兼容 Kiro 不同模型路径的共同约束。发生映射时记录 INFO 日志，只包含原长度、映射后 ID 和 `empty` / `too_long` / `invalid_characters` 原因，不记录客户端原始 ID。
+- 孤立的 `tool_use` / `tool_result` 会被过滤或修复，避免上游因消息配对错误返回不可恢复错误；历史 user 消息中的 tool result 只保留能匹配紧邻前一条 assistant 工具调用的首个结果，孤立和重复结果会记录 WARN 后删除。
 - tool_result 中的图片会提升到 Kiro 顶层图片字段，并走同一套图片缩放逻辑。
+- Claude Code ToolSearch 返回的 `tool_reference` 会保留为结构化 tool result，并与对应工具定义使用同一个名称映射；引用缺少 `tool_name` 或当前轮未携带对应 schema 时返回客户端请求错误，历史轮次保持原映射透传。
+
+可运行忽略的真实上游测试验证当前凭据与模型：设置 `KIRO_RS_LIVE_CONFIG`、`KIRO_RS_LIVE_CREDENTIALS` 为已有配置/凭据文件路径，设置 `KIRO_RS_LIVE_MODEL`，再运行 `cargo test live_tool_modes_preserve_input_and_measure_streaming_without_execution -- --ignored --nocapture`。该测试直接连接 Kiro，不经 Magpie，会消耗真实上游额度；凭据刷新仅在内存中进行，不修改配置/凭据文件，也不执行模型返回的工具。不要为此开启会记录请求头和请求体的全量 debug 日志。
 
 ### WebSearch
 
@@ -747,6 +790,7 @@ MCP 搜索请求通过 `x-amzn-kiro-profile-arn` 头携带 profileArn，取值�
 | `KIRO_RS_IMAGE_MAX_LONG_SIDE` | `1568` | 长边像素上限 |
 | `KIRO_RS_IMAGE_MAX_BYTES` | `400000` | base64 字段大小阈值 |
 | `KIRO_RS_IMAGE_JPEG_QUALITY` | `85` | JPEG 输出质量 |
+| `KIRO_RS_IMAGE_CACHE_MAX_BYTES` | `67108864` | 缩放结果跨请求缓存的记账上限（字节，约 64MB），`0` 关闭缓存；进程启动后首次处理图片时读取 |
 
 <a id="usage-cache-logs"></a>
 ## 用量、缓存与日志
@@ -782,6 +826,16 @@ data/
 - `cache_creation_input_tokens`
 - `cache_read_input_tokens`
 - `output_tokens`
+
+这里的缓存计量是网关根据请求前缀和会话信息做的本地估算，不能据此确认上游实际
+KV cache 命中或推算 Kiro 积分折扣。Redis 远端存储共享的是计量条目，也不代表共享上游缓存。
+
+如果 DSH 等客户端一直显示缓存命中率为 0%，先确认运行版本已包含 [#145](https://github.com/ZyphrZero/kiro.rs/pull/145)
+（v0.9.7 已包含），并确认 `cacheMeteringEnabled` 未被关闭（默认开启）。当前实现中，
+`id=0` 系统 Key 缺少可识别的 `metadata.user_id` 会话标识时，会根据系统提示和第一条
+user 消息派生隔离种子；缺少会话标识本身不会再导致跳过估算。仍需请求带有有效的
+`cache_control` 断点，并在 TTL 内重复使用可匹配的前缀，才有机会记为命中；首次请求
+读缓存为 0 属于正常现象。持续为 0 时，可结合下方 miss 原因排查。
 
 ### Prompt cache 计量容量选型
 
@@ -823,14 +877,16 @@ C >= peak_req_per_sec × entries_per_req × TTL_secs
 后台任务每 60 秒输出一行（本周期无任何增量时不输出）：
 
 ```text
-cache_meter stats entries_len=13421 capacity=262144 hits=90120 misses=10233 evicted=0 expired=240311
-  miss_no_entry=8120 miss_expired=1900 miss_evicted=13 miss_no_breakpoint=180 miss_no_seed=20 tombstone_clears=0
+cache_meter stats entries_len=13421 capacity=262144 hits=90120 misses=10213 evicted=0 expired=240311
+  miss_no_entry=8120 miss_expired=1900 miss_evicted=13 miss_no_breakpoint=180 miss_no_seed=0 tombstone_clears=0
 ```
 
 - `miss_evicted` 持续非零 + `entries_len` 贴着 `capacity` → **容量不够**，按上面的公式调高。
 - `miss_expired` 占多数、`evicted=0` → 是真实 TTL 过期，调容量没用。
-- `miss_no_breakpoint` / `miss_no_seed` 占多数 → 客户端没声明 `cache_control`，
-  或请求缺少 `metadata.user_id` 且用的是 `id=0` 系统 Key，与容量无关。
+- `miss_no_breakpoint` 占多数 → 请求没有有效的 `cache_control` 断点，与容量无关。
+- `miss_no_seed` → 保留的隔离种子缺失诊断。当前实现的种子生成路径均有回退，
+  系统 Key 缺少会话标识也会使用派生种子，正常不应增加此计数；若仍增加，先核对
+  实际运行版本和日志所属实例，调大容量不能解决。
 
 单条 miss 的归因还会在 `RUST_LOG=debug` 下输出：有断点的请求按断点逐条打
 `cache_meter miss block_idx=.. reason=Absent|Expired|Evicted`（一个断点最多一条，
@@ -864,6 +920,28 @@ JSON 重写的代价线性放大。关闭时启动不读该文件、运行与退
 - 凭据管理：添加、登录、重登、删除、禁用、优先级、余额、模型列表、超额开关、代理绑定。
 - 客户端 Key：创建、编辑、禁用、轮换、删除、分组绑定和重置统计；系统 Key 不可删除但可轮换。
 - 请求日志：查询 `traces.db`，查看失败原因、状态码、凭据尝试链路和 token 用量。
+
+凭据管理工具栏提供“隐私”开关，默认关闭，选择会保存在当前浏览器。开启后，卡片、列表及悬浮提示会隐藏邮箱、API Key、代理地址、Profile ARN、分组、来源和自定义备注，搜索内容也会遮蔽；需要显示账号明文的单账号编辑、重登、Token 导入和失败日志入口需先关闭防护。该功能仅用于页面展示脱敏，不修改凭据、接口返回或导出内容，也不替代访问控制；其他页面和管理弹窗不在此开关的保护范围内。
+
+凭据卡片和列表同时展示“今日请求数”和“实时 RPM”，每 5 秒批量刷新一次。统计沿用用量日志的请求完成口径，包含成功和失败，归属最终记录的凭据，不重复计算同一请求的重试次数；“今日”按服务端本地日期计算，RPM 为最近 60 秒完成的请求数，与 RPM 限流开关无关。运行中的长请求会在结束后计入，重启时从保留的用量日志恢复。加载中或查询失败显示“—”，失败时提供重试提示，不会冒充零请求。此功能需要同步更新并重启后端，以提供 `/api/admin/stats/credential-activity` 接口。
+
+### 客户端 Key 计费
+
+在「客户端 Key」的新建或编辑弹窗选择计费方式：
+
+- **按积分计费**（默认）：使用 `totalCredits` 与 `maxCredits` 比较，保持旧版行为。
+- **按有效调用次数计费**：请求成功完成并结算后，`totalSuccessfulCalls` 增加 1，与 `maxCalls` 比较。鉴权失败、参数错误、上游错误、生成过程中断，以及模型列表查询、Token 计数不计费。普通的工具调用回复属于成功请求；内部重试、多轮 WebSearch 和压缩恢复不会重复计次，压缩必须最终生成有效摘要才计次。
+- 两种模式只按各自的额度拦截，不叠加限制；Token 和上游 credits 统计仍保留。`totalCalls` 仍表示鉴权放行次数，**不能当作有效调用量**。
+- 上限留空 / `null` 表示不限制，`0` 表示禁止调用。达到上限返回 HTTP 429。检查发生在请求进入时，已放行的并发请求仍会结算，可能超过上限；这不是预占式硬限额，也不提供多进程共享额度。
+- 切换模式或轮换 Key 不清零统计；「重置统计」会清零有效调用数及原有用量。旧数据默认使用积分模式，有效调用数从升级后开始累积，不根据历史 `totalCalls` 推算。系统 Key `id=0` 同样累计成功用量。
+
+Admin API 创建示例（`POST /api/admin/client-keys` 请求体）：
+
+```json
+{"name":"团队 A 次数包","billingMode":"calls","maxCalls":1000}
+```
+
+`PUT /api/admin/client-keys/{id}` 可使用 `{"billingMode":"calls","maxCalls":2000}` 修改次数额度；提供 `billingMode` 时，`maxCalls` 为 `null` 或省略均表示取消次数上限。仅更新名称、描述或分组时不改变计费配置。切换回积分模式传 `billingMode: "credits"`，积分额度仍由 `/api/admin/client-keys/{id}/max-credits` 设置。这里只管理计费用量和额度，不处理货币单价或支付。
 
 Admin 还提供：
 
@@ -906,7 +984,7 @@ credential.apiRegion -> credential.region -> config.apiRegion -> config.region
 | `amazonaws`（默认） | `q.{apiRegion}.amazonaws.com` | 原有行为 |
 | `kiro` | `runtime.{apiRegion}.kiro.dev` | 新版 Kiro IDE / Kiro CLI 使用的域名；官方客户端只内置 `us-east-1`、`eu-central-1` 等少数区域 |
 
-Token 刷新、用量查询、`ListAvailableProfiles` 等 REST 接口不受影响。可在 Admin 面板「调度设置 → 上游域名」切换，或调用 `PUT /api/admin/config/api-domain`（Body：`{"domain":"kiro"}`），立即生效并写回 `config.json`，无需重启。
+用量、模型列表、Profile 查询及偏好设置随域名选择切换：`kiro` 使用 `management.{region}.kiro.dev`，`amazonaws` 使用 `q.{region}.amazonaws.com`，只保留域内区域回退。Token 刷新不受影响。切换及失败回滚均清空模型缓存，旧的在途请求不会回填缓存，但原调用仍可能收到旧域响应。已有持久化 Profile ARN 保留，不会自动重新选取；首次发现则使用当前域。可在 Admin 面板「调度设置 → 上游域名」切换，或调用 `PUT /api/admin/config/api-domain`（Body：`{"domain":"kiro"}`），立即生效并写回 `config.json`，无需重启。
 
 ### 代理优先级
 
@@ -969,7 +1047,7 @@ credential.proxyUrl -> config.proxyUrl -> direct
 - 单凭据连续 API 失败会增加失败计数，达到阈值后跳过。
 - 402 / quota exhausted 会禁用该凭据并切换。
 - 401 / 403 中识别到 bearer token 失效时，会对该凭据强制刷新一次 token 后重试。
-- USER/CREDIT 请求限流和 suspicious activity 429 可触发账号级冷却并切换凭据。
+- USER/CREDIT 请求限流和 suspicious activity 429 可触发账号级冷却并切换凭据。默认首次命中即冷却；`accountThrottleMinHits` 设为 2 以上时，同一凭据在 `accountThrottleHitWindowSecs` 窗口内累计达到该次数才冷却，前几次按 `accountThrottleRetryDelayMs` 退避重试，成功或窗口过期会清零计数。
 - `INSUFFICIENT_MODEL_CAPACITY` 等容量类 429 不切换凭据，可配置是否在当前凭据上退避重试。
 - 400 客户端请求错误不会切换凭据。
 - 网关超时和部分不可恢复错误会快速失败，避免一次请求内无限放大重试。
@@ -985,7 +1063,7 @@ credential.proxyUrl -> config.proxyUrl -> direct
 - 构建并推送 Docker Hub 多架构镜像。
 - 创建 GitHub Release。
 
-当前稳定版：[v0.9.4](https://github.com/ZyphrZero/kiro.rs/releases/tag/v0.9.4)。
+当前稳定版：[v0.9.11](https://github.com/ZyphrZero/kiro.rs/releases/tag/v0.9.11)。
 
 Docker 镜像：
 
@@ -1005,7 +1083,7 @@ Docker 镜像：
 cargo test
 
 # 前端构建
-cd admin-ui && bun run build
+pnpm --dir admin-ui run build
 
 # 后端 release 构建
 cargo build --release --locked
@@ -1018,7 +1096,7 @@ RUST_LOG=debug ./target/release/kiro-rs
 
 ```bash
 cargo test
-cd admin-ui && bun run build
+pnpm --dir admin-ui run build
 git diff --check
 ```
 

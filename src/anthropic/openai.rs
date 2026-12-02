@@ -26,7 +26,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::handlers::post_messages;
+use super::handlers::post_messages_with_native_reasoning;
 use super::middleware::{AppState, KeyContext};
 use super::stream::REFUSAL_STOP_REASON;
 use super::types::{
@@ -38,6 +38,10 @@ const MAX_INNER_BODY: usize = 64 * 1024 * 1024;
 
 /// 未显式给出 max_tokens 时的默认输出上限
 const DEFAULT_MAX_TOKENS: i32 = 32000;
+
+#[cfg(test)]
+#[path = "chat_stream_tests.rs"]
+mod stream_tests;
 
 // ============================ 请求类型 ============================
 
@@ -116,6 +120,10 @@ pub async fn post_chat_completions(
     Json(req): Json<ChatCompletionRequest>,
 ) -> Response {
     let want_stream = req.stream;
+    let reasoning_explicitly_disabled = req
+        .reasoning_effort
+        .as_deref()
+        .is_some_and(|e| e.trim().eq_ignore_ascii_case("none"));
     let model = req.model.clone();
     let metadata = resolve_session_metadata(req.prompt_cache_key.as_deref(), &headers);
 
@@ -135,7 +143,14 @@ pub async fn post_chat_completions(
     };
 
     // 2. Reuse the Anthropic chain with the client's streaming preference.
-    let inner = post_messages(State(state.clone()), Extension(key_ctx), Json(anthropic_req)).await;
+    // 若客户端显式通过 reasoning_effort="none" 关闭思考，则不透传上游原生 reasoning。
+    let inner = post_messages_with_native_reasoning(
+        State(state.clone()),
+        Extension(key_ctx),
+        Json(anthropic_req),
+        want_stream && !reasoning_explicitly_disabled,
+    )
+    .await;
 
     // 把内层 Anthropic 响应上的自定义响应头透传到 OpenAI 响应。
     let mut configured_names = state
@@ -839,7 +854,7 @@ impl ChatStreamContext {
         }
         let index = data.get("index").and_then(Value::as_u64).unwrap_or(0);
         match event {
-            "ping" => vec![Bytes::from_static(b": ping\n\n")],
+            "ping" => vec![self.chunk(json!({}), None, None)],
             "message_start" => vec![self.chunk(json!({"role": "assistant"}), None, None)],
             "content_block_start" => {
                 let block = &data["content_block"];
@@ -867,6 +882,12 @@ impl ChatStreamContext {
             }
             "content_block_delta" => match data["delta"]["type"].as_str() {
                 Some("text_delta") => vec![self.chunk(json!({"content": data["delta"]["text"]}), None, None)],
+                Some("thinking_delta") => match data["delta"]["thinking"].as_str() {
+                    Some(thinking) if !thinking.is_empty() => {
+                        vec![self.chunk(json!({"reasoning_content": thinking}), None, None)]
+                    }
+                    _ => Vec::new(),
+                },
                 Some("input_json_delta") => match self.tools.get(&index) {
                     Some(tool_index) => vec![self.chunk(json!({"tool_calls": [{"index": tool_index, "function": {"arguments": data["delta"]["partial_json"]}}]}), None, None)],
                     None => self.fail(json!({"type": "api_error", "message": "Upstream tool delta has no matching tool"})),
@@ -955,72 +976,6 @@ fn chat_streaming_response(body: Body, model: String) -> Response {
         .header("x-accel-buffering", "no")
         .body(Body::from_stream(output))
         .unwrap()
-}
-
-/// Complete-result SSE fixtures for conversion tests.
-#[cfg(test)]
-fn build_stream_sse(p: &ParsedResponse) -> String {
-    let id = new_id();
-    let created = now_ts();
-    let mut out = String::new();
-
-    let mut push_chunk = |delta: Value, finish: Option<&str>| {
-        let chunk = json!({
-            "id": id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": p.model,
-            "choices": [{
-                "index": 0,
-                "delta": delta,
-                "finish_reason": finish,
-            }],
-        });
-        out.push_str("data: ");
-        out.push_str(&chunk.to_string());
-        out.push_str("\n\n");
-    };
-
-    // 角色帧
-    push_chunk(json!({ "role": "assistant" }), None);
-
-    // 文本帧
-    if !p.text.is_empty() {
-        push_chunk(json!({ "content": p.text }), None);
-    }
-
-    // 工具调用帧
-    for (i, tc) in p.tool_calls.iter().enumerate() {
-        let delta = json!({
-            "tool_calls": [{
-                "index": i,
-                "id": tc.get("id").cloned().unwrap_or(Value::Null),
-                "type": "function",
-                "function": tc.get("function").cloned().unwrap_or(json!({})),
-            }]
-        });
-        push_chunk(delta, None);
-    }
-
-    // 结束帧（带 usage）
-    let final_chunk = json!({
-        "id": id,
-        "object": "chat.completion.chunk",
-        "created": created,
-        "model": p.model,
-        "choices": [{
-            "index": 0,
-            "delta": {},
-            "finish_reason": p.finish_reason,
-        }],
-        "usage": build_usage_json(p),
-    });
-    out.push_str("data: ");
-    out.push_str(&final_chunk.to_string());
-    out.push_str("\n\n");
-    out.push_str("data: [DONE]\n\n");
-
-    out
 }
 
 /// 构造 OpenAI usage 对象，并按需透传 upstream meteringEvent 写入的
@@ -1277,29 +1232,6 @@ mod tests {
         assert_eq!(usage["credit_usage"], json!(0.5));
         assert_eq!(usage["credit_unit"], json!("credit"));
         assert_eq!(usage["credit_unit_plural"], json!("credits"));
-    }
-
-    #[test]
-    fn build_stream_sse_carries_credit_fields_in_final_chunk() {
-        let mut p = base_parsed();
-        p.credit_usage = Some(0.33);
-        p.credit_unit = Some("credit".to_string());
-        p.credit_unit_plural = Some("credits".to_string());
-        let sse = build_stream_sse(&p);
-        assert!(sse.contains("\"credit_usage\":0.33"));
-        assert!(sse.contains("\"credit_unit\":\"credit\""));
-        assert!(sse.contains("\"credit_unit_plural\":\"credits\""));
-        // 结束帧的 usage 必须出现在最后一个 data 块里
-        assert!(sse.contains("\"usage\""));
-    }
-
-    #[test]
-    fn build_stream_sse_omits_credit_fields_without_metering() {
-        let p = base_parsed();
-        let sse = build_stream_sse(&p);
-        assert!(!sse.contains("credit_usage"));
-        assert!(!sse.contains("credit_unit"));
-        assert!(!sse.contains("credit_unit_plural"));
     }
 
     #[test]

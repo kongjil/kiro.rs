@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod concurrency;
+pub mod credential_dedup;
 pub mod endpoint;
 pub mod error;
 pub mod kiro_version;

@@ -1,6 +1,7 @@
 {
   "host": "127.0.0.1",
   "port": 8990,
+  "costTrackingEnabled": false,
   "apiKey": "sk-your-api-key",
   "tlsBackend": "rustls",
   "upstreamConnectTimeoutSecs": 15,
@@ -9,6 +10,7 @@
   "region": "us-east-1",
   "adminApiKey": "sk-admin-your-secret-key",
   "defaultEndpoint": "ide",
+  "toolCompatibilityMode": "raw",
   "apiDomain": "amazonaws",
   "updateAutoApply": false,
   "updateAutoApplyTime": "03:00",

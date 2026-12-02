@@ -51,7 +51,7 @@ pub fn create_router_with_provider(
 }
 
 /// 创建 Anthropic API 路由（供 main.rs 使用）
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn create_router(
     kiro_provider: Option<KiroProvider>,
     extract_thinking: bool,
@@ -77,7 +77,7 @@ pub fn create_router(
 }
 
 /// 创建共享 KiroProvider 的路由，供主程序同时挂载 API 与 Admin 控制面。
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn create_router_with_shared_provider(
     kiro_provider: Option<Arc<KiroProvider>>,
     extract_thinking: bool,
@@ -104,7 +104,7 @@ pub fn create_router_with_shared_provider(
 }
 
 /// 创建共享 Provider 的路由，并注入模型 token 价格表。
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn create_router_with_shared_provider_and_billing_prices(
     kiro_provider: Option<Arc<KiroProvider>>,
     extract_thinking: bool,
@@ -132,7 +132,7 @@ pub fn create_router_with_shared_provider_and_billing_prices(
 }
 
 /// 创建共享 Provider 路由，并与 Admin 共用可热更新的模型价格表。
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn create_router_with_shared_provider_and_shared_billing_prices(
     kiro_provider: Option<Arc<KiroProvider>>,
     extract_thinking: bool,
@@ -154,7 +154,11 @@ pub fn create_router_with_shared_provider_and_shared_billing_prices(
     state = state.with_trace_store(trace_store);
     state = state.with_shared_billing_prices(billing_prices);
     state = state.with_custom_headers(custom_headers);
+    create_router_with_state(state)
+}
 
+/// 基于已构造好的 [`AppState`] 创建 Anthropic API 路由（供需要注入可选热重载管理器的场景使用）。
+pub fn create_router_with_state(state: AppState) -> Router {
     // 需要认证的 /v1 路由
     // Messages 端点的响应经 `claude_wire` 整形后再发给客户端；OpenAI / Responses
     // 端点在内部复用 post_messages，拿到的是未整形的输出。

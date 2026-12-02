@@ -62,9 +62,18 @@ pub struct AppState {
     pub billing_prices: SharedBillingPrices,
     /// 自定义响应头管理器（热重载）
     pub custom_headers: Option<crate::model::custom_headers::CustomHeadersManager>,
+    /// 上游内容过滤拒答自动回退管理器（热重载）
+    pub refusal_fallback: Option<crate::model::refusal_fallback::RefusalFallbackManager>,
 }
 
 impl AppState {
+    pub fn snapshot_tool_compatibility_mode(mut self) -> Self {
+        if let Some(provider) = &self.kiro_provider {
+            self.tool_compatibility_mode = provider.token_manager().tool_compatibility_mode();
+        }
+        self
+    }
+
     /// 创建新的应用状态（不含 client_keys 的基础构造，供嵌入 / 测试使用）
     #[allow(dead_code)]
     pub fn new(
@@ -82,6 +91,7 @@ impl AppState {
             trace_store: None,
             billing_prices: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             custom_headers: None,
+            refusal_fallback: None,
         }
     }
 
@@ -135,6 +145,15 @@ impl AppState {
         self.custom_headers = custom_headers;
         self
     }
+
+    /// 注入上游内容过滤拒答自动回退管理器
+    pub fn with_refusal_fallback(
+        mut self,
+        refusal_fallback: Option<crate::model::refusal_fallback::RefusalFallbackManager>,
+    ) -> Self {
+        self.refusal_fallback = refusal_fallback;
+        self
+    }
 }
 
 /// API Key 认证中间件
@@ -174,6 +193,16 @@ pub async fn auth_middleware(
                     "rate_limit_error",
                     format!(
                         "该 API Key 已达到积分使用上限（已用 {:.2} / 上限 {:.2}），请联系管理员调整额度或重置统计",
+                        used, limit
+                    ),
+                );
+                return (StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response();
+            }
+            KeyAuth::CallsOverLimit { used, limit, .. } => {
+                let error = ErrorResponse::new(
+                    "rate_limit_error",
+                    format!(
+                        "该 API Key 已达到有效调用次数上限（已用 {} / 上限 {}），请联系管理员调整额度或重置统计",
                         used, limit
                     ),
                 );

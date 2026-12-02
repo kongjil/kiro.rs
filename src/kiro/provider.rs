@@ -6,6 +6,7 @@
 //! 支持按凭据级 endpoint 切换不同 Kiro API 端点
 
 use reqwest::Client;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -119,6 +120,7 @@ pub struct KiroCallResult {
     /// 本次请求占用的账号并发位。调用方必须一直持有到响应体读完（流式请求即整条流
     /// 结束），读完后尽早释放，否则该账号的并发计数会偏高或偏低。
     pub permit: Option<crate::kiro::concurrency::SharedPermit>,
+    pub(crate) cost_meter: Option<crate::admin::costs::CallMeter>,
     /// 在途请求守卫，随响应流一起存活，流结束后自动递减并发计数
     pub _in_flight: Option<Arc<InFlightGuard>>,
 }
@@ -140,6 +142,7 @@ struct McpCallResult {
 /// 按凭据 `endpoint` 字段选择 [`KiroEndpoint`] 实现
 pub struct KiroProvider {
     token_manager: Arc<MultiTokenManager>,
+    cost_store: Option<crate::admin::costs::CostStore>,
     /// Client 缓存：key = effective proxy config, value = reqwest::Client
     /// 不同代理配置的凭据使用不同的 Client，共享相同代理的凭据复用 Client。
     /// 带容量上限淘汰（全局代理 client 常驻），避免代理数量增长导致内存无界增长。
@@ -159,6 +162,14 @@ pub struct KiroProvider {
 }
 
 impl KiroProvider {
+    pub fn set_cost_store(&mut self, store: crate::admin::costs::CostStore) {
+        self.cost_store = Some(store);
+    }
+
+    pub fn cost_store(&self) -> Option<&crate::admin::costs::CostStore> {
+        self.cost_store.as_ref()
+    }
+
     /// 返回共享凭据管理器，供模型发现等只读控制面逻辑复用。
     pub fn token_manager(&self) -> &Arc<MultiTokenManager> {
         &self.token_manager
@@ -196,6 +207,7 @@ impl KiroProvider {
 
         Self {
             token_manager,
+            cost_store: None,
             client_cache: Mutex::new(client_cache),
             tls_backend,
             endpoints,
@@ -334,6 +346,7 @@ impl KiroProvider {
             credential_id: result.credential_id,
             // MCP 请求的并发位在重试循环结束时就已归还
             permit: None,
+            cost_meter: None,
             _in_flight: result.in_flight,
         })
     }
@@ -537,7 +550,17 @@ impl KiroProvider {
                 .header("content-type", endpoint.content_type());
             let request = endpoint.decorate_mcp(base, &rctx);
 
-            let response = match request.send().await {
+            let cost_meter = if let Some(store) = &self.cost_store {
+                Some(store.start_call(ctx.id, "web_search", endpoint_name, attempt,
+                    "mcp", sink.and_then(TraceSink::request_id)).await)
+            } else {
+                None
+            };
+            let response = request.send().await;
+            if let Some(meter) = cost_meter {
+                meter.finish("metering_unavailable").await;
+            }
+            let response = match response {
                 Ok(resp) => resp,
                 Err(e) => {
                     tracing::warn!(
@@ -708,14 +731,56 @@ impl KiroProvider {
                 && self.token_manager.get_account_throttle_failover()
                 && endpoint.is_account_rate_limited(&body)
             {
+                let min_hits = self.token_manager.get_account_throttle_min_hits();
+                let hit_window = std::time::Duration::from_secs(
+                    self.token_manager
+                        .get_account_throttle_hit_window_secs()
+                        .max(1),
+                );
+                let (hits, should_cool) = self
+                    .token_manager
+                    .record_account_throttle_hit(ctx.id, hit_window, min_hits);
+                if !should_cool {
+                    let delay_ms = self.token_manager.get_account_throttle_retry_delay_ms();
+                    tracing::warn!(
+                        "MCP 请求失败（账号级限流，凭据 #{} 第 {}/{} 次命中，未达冷却阈值，退避 {}ms 后重试，尝试 {}/{}）: {}",
+                        ctx.id,
+                        hits,
+                        min_hits,
+                        delay_ms,
+                        attempt + 1,
+                        max_retries,
+                        body
+                    );
+                    Self::emit_attempt(
+                        sink,
+                        attempt,
+                        ctx.id,
+                        endpoint_name,
+                        Some(429),
+                        outcome::ACCOUNT_THROTTLED,
+                        Some(&body),
+                        attempt_start,
+                    );
+                    if delay_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    }
+                    last_error = Some(
+                        rate_limit_error
+                            .unwrap_or_else(|| UpstreamRateLimitError::new(None))
+                            .into(),
+                    );
+                    continue;
+                }
                 let cooldown_secs = self
                     .token_manager
                     .get_account_throttle_cooldown_secs()
                     .max(1);
                 let cooldown = std::time::Duration::from_secs(cooldown_secs);
                 tracing::warn!(
-                    "MCP 请求失败（账号级限流，凭据 #{} 冷却 {}s 并切换，尝试 {}/{}）: {}",
+                    "MCP 请求失败（账号级限流，凭据 #{} 累计 {} 次命中，冷却 {}s 并切换，尝试 {}/{}）: {}",
                     ctx.id,
+                    hits,
                     cooldown_secs,
                     attempt + 1,
                     max_retries,
@@ -838,6 +903,10 @@ impl KiroProvider {
         let mut overloaded: HashSet<u64> = HashSet::new();
         let mut overload_retries = 0;
         let api_type = if is_stream { "流式" } else { "非流式" };
+        // Keep the canonical body: endpoint-specific transformations must run again
+        // after stripping history, especially if a later attempt selects another endpoint.
+        let mut effective_body: Cow<'_, str> = Cow::Borrowed(request_body);
+        let mut stripped_reasoning = false;
 
         // 尝试从请求体中提取模型与会话标识
         let (model, session_id) = Self::extract_routing_hints(request_body);
@@ -942,7 +1011,7 @@ impl KiroProvider {
             };
 
             let url = endpoint.api_url(&rctx);
-            let body = endpoint.transform_api_body(request_body, &rctx);
+            let body = endpoint.transform_api_body(&effective_body, &rctx);
 
             tracing::debug!("使用端点 [{}] POST {}", endpoint.name(), url);
             tracing::debug!("实际发送请求体: {}", body);
@@ -962,9 +1031,19 @@ impl KiroProvider {
                     tracing::debug!("  header {}: {}", k, v.to_str().unwrap_or("<binary>"));
                 }
             }
+            let cost_meter = if let Some(store) = &self.cost_store {
+                let kind = if sink.is_some() { "api" } else { "admin_test" };
+                Some(store.start_call(ctx.id, model.as_deref().unwrap_or(""), endpoint_name,
+                    attempt, kind, sink.and_then(TraceSink::request_id)).await)
+            } else {
+                None
+            };
             let response = match client.execute(request).await {
                 Ok(resp) => resp,
                 Err(e) => {
+                    if let Some(meter) = cost_meter {
+                        meter.finish("network_error").await;
+                    }
                     tracing::warn!(
                         "API 请求发送失败（尝试 {}/{}）: {}",
                         attempt + 1,
@@ -1019,10 +1098,14 @@ impl KiroProvider {
                     response,
                     credential_id: ctx.id,
                     permit: ctx.permit.take(),
+                    cost_meter,
                     _in_flight: ctx._in_flight.clone(),
                 });
             }
 
+            if let Some(meter) = cost_meter {
+                meter.finish("http_error").await;
+            }
             let retry_after = UpstreamRateLimitError::from_headers(response.headers());
             // 失败响应：读取 body 用于日志/错误信息
             let body = match response.text().await {
@@ -1142,6 +1225,24 @@ impl KiroProvider {
                 if body.contains("CONTENT_LENGTH_EXCEEDS_THRESHOLD") {
                     return Err(UpstreamContextOverflowError.into());
                 }
+                // Only a recognized history-signature failure can recover by removing
+                // history reasoning. This is not a credential failure and must not
+                // penalize the account. The retry consumes the existing attempt budget.
+                if !stripped_reasoning
+                    && attempt + 1 < max_retries
+                    && is_thinking_signature_invalid(&body)
+                    && let Some(stripped_body) = strip_history_reasoning_content(&effective_body)
+                {
+                    effective_body = Cow::Owned(stripped_body);
+                    stripped_reasoning = true;
+                    last_error = Some(anyhow::anyhow!(
+                        "{} API 请求失败: {} {}", api_type, status, body
+                    ));
+                    tracing::warn!(
+                        "上游拒绝历史思考签名，移除 history reasoningContent 后重试一次"
+                    );
+                    continue;
+                }
                 anyhow::bail!("{} API 请求失败: {} {}", api_type, status, body);
             }
 
@@ -1237,14 +1338,58 @@ impl KiroProvider {
                     self.token_manager.get_model_api_429_retry_enabled(),
                 ) {
                     ModelApi429Action::Failover => {
+                        let min_hits = self.token_manager.get_account_throttle_min_hits();
+                        let hit_window = std::time::Duration::from_secs(
+                            self.token_manager
+                                .get_account_throttle_hit_window_secs()
+                                .max(1),
+                        );
+                        let (hits, should_cool) = self
+                            .token_manager
+                            .record_account_throttle_hit(ctx.id, hit_window, min_hits);
+                        if !should_cool {
+                            let delay_ms =
+                                self.token_manager.get_account_throttle_retry_delay_ms();
+                            tracing::warn!(
+                                "API 请求失败（账号级限流，凭据 #{} 第 {}/{} 次命中，未达冷却阈值，退避 {}ms 后重试，尝试 {}/{}）: {}",
+                                ctx.id,
+                                hits,
+                                min_hits,
+                                delay_ms,
+                                attempt + 1,
+                                max_retries,
+                                body
+                            );
+                            Self::emit_attempt(
+                                sink,
+                                attempt,
+                                ctx.id,
+                                endpoint_name,
+                                Some(429),
+                                outcome::ACCOUNT_THROTTLED,
+                                Some(&body),
+                                attempt_start,
+                            );
+                            if delay_ms > 0 {
+                                tokio::time::sleep(std::time::Duration::from_millis(delay_ms))
+                                    .await;
+                            }
+                            last_error = Some(
+                                rate_limit_error
+                                    .unwrap_or_else(|| UpstreamRateLimitError::new(None))
+                                    .into(),
+                            );
+                            continue;
+                        }
                         let cooldown_secs = self
                             .token_manager
                             .get_account_throttle_cooldown_secs()
                             .max(1);
                         let cooldown = std::time::Duration::from_secs(cooldown_secs);
                         tracing::warn!(
-                            "API 请求失败（账号级限流，凭据 #{} 冷却 {}s 并切换，尝试 {}/{}）: {}",
+                            "API 请求失败（账号级限流，凭据 #{} 累计 {} 次命中，冷却 {}s 并切换，尝试 {}/{}）: {}",
                             ctx.id,
+                            hits,
                             cooldown_secs,
                             attempt + 1,
                             max_retries,
@@ -1451,26 +1596,44 @@ impl KiroProvider {
     /// - 模型 id（`conversationState.currentMessage.userInputMessage.modelId`），用于按模型过滤凭据
     /// - 会话 id（`conversationState.conversationId`），用于会话粘性路由
     fn extract_routing_hints(request_body: &str) -> (Option<String>, Option<String>) {
-        use serde_json::Value;
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RoutingUserInput {
+            model_id: Option<String>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RoutingCurrentMessage {
+            user_input_message: Option<RoutingUserInput>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RoutingState {
+            conversation_id: Option<String>,
+            current_message: Option<RoutingCurrentMessage>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RoutingEnvelope {
+            conversation_state: Option<RoutingState>,
+        }
 
-        let Ok(json) = serde_json::from_str::<Value>(request_body) else {
+        let Ok(env) = serde_json::from_str::<RoutingEnvelope>(request_body) else {
             return (None, None);
         };
-        let Some(state) = json.get("conversationState") else {
+        let Some(state) = env.conversation_state else {
             return (None, None);
         };
         let model = state
-            .get("currentMessage")
-            .and_then(|m| m.get("userInputMessage"))
-            .and_then(|m| m.get("modelId"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+            .current_message
+            .and_then(|m| m.user_input_message)
+            .and_then(|u| u.model_id);
         let session = state
-            .get("conversationId")
-            .and_then(|v| v.as_str())
+            .conversation_id
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| s.to_string());
+            .map(str::to_string);
         (model, session)
     }
 
@@ -1508,6 +1671,35 @@ impl KiroProvider {
             Err(_) => Ok(false),
         }
     }
+}
+
+/// Match an explicit upstream error code, not arbitrary words in an error message.
+/// A generic invalid signature may refer to authentication and must not mutate history.
+fn is_thinking_signature_invalid(body: &str) -> bool {
+    const CODE: &str = "THINKING_SIGNATURE_INVALID";
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return body.trim() == CODE;
+    };
+    ["reason", "code", "__type"]
+        .iter()
+        .any(|key| value.get(key).and_then(|v| v.as_str()) == Some(CODE))
+}
+
+/// Remove only native reasoning from history assistant messages. Preserve current
+/// input, effort, tools, routing metadata and all other history fields unchanged.
+fn strip_history_reasoning_content(request_body: &str) -> Option<String> {
+    let mut value: serde_json::Value = serde_json::from_str(request_body).ok()?;
+    let history = value.get_mut("conversationState")?.get_mut("history")?.as_array_mut()?;
+    let mut changed = false;
+    for message in history {
+        if let Some(assistant) = message
+            .get_mut("assistantResponseMessage")
+            .and_then(|value| value.as_object_mut())
+        {
+            changed |= assistant.remove("reasoningContent").is_some();
+        }
+    }
+    changed.then(|| serde_json::to_string(&value).ok()).flatten()
 }
 
 fn is_rate_limit_error(error: &anyhow::Error) -> bool {
@@ -1682,5 +1874,174 @@ mod rate_limit_tests {
     fn current_acquire_rate_limit_is_detected_before_outer_retry() {
         let error = anyhow::Error::new(UpstreamRateLimitError::new(Some("30".to_string())));
         assert!(is_rate_limit_error(&error));
+    }
+}
+
+#[cfg(test)]
+mod history_reasoning_retry_tests {
+    use super::*;
+    use axum::{Router, body::Bytes, http::StatusCode};
+    use serde_json::{Value, json};
+
+    fn request_body() -> Value {
+        json!({
+            "conversationState": {
+                "conversationId": "test-reasoning-session",
+                "currentMessage": {"userInputMessage": {"content": "continue", "modelId": "claude-opus-5.5"}},
+                "history": [
+                    {"userInputMessage": {"content": "hello", "reasoningContent": "untouched"}},
+                    {"assistantResponseMessage": {"content": "answer", "toolUses": [{"toolUseId": "tool-1"}], "reasoningContent": {"reasoningText": {"text": "private", "signature": "old"}}}},
+                    {"assistantResponseMessage": {"content": " ", "reasoningContent": {"redactedContent": "sealed"}}}
+                ]
+            },
+            "additionalModelRequestFields": {"output_config": {"effort": "high"}},
+            "profileArn": "original-profile"
+        })
+    }
+
+    #[test]
+    fn detection_requires_explicit_thinking_signature_code() {
+        for body in [
+            r#"{"reason":"THINKING_SIGNATURE_INVALID"}"#,
+            r#"{"code":"THINKING_SIGNATURE_INVALID"}"#,
+            r#"{"__type":"THINKING_SIGNATURE_INVALID"}"#,
+            "THINKING_SIGNATURE_INVALID",
+        ] {
+            assert!(is_thinking_signature_invalid(body), "{body}");
+        }
+        for body in [
+            r#"{"reason":"INVALID_SIGNATURE"}"#,
+            r#"{"message":"Invalid signature while thinking"}"#,
+            r#"{"reason":"NOT_THINKING_SIGNATURE_INVALID"}"#,
+            r#"{"reason":"CONTENT_LENGTH_EXCEEDS_THRESHOLD"}"#,
+            "malformed THINKING_SIGNATURE_INVALID body",
+            "{}",
+        ] {
+            assert!(!is_thinking_signature_invalid(body), "{body}");
+        }
+    }
+
+    #[test]
+    fn stripping_is_history_only_and_idempotent() {
+        let original = request_body();
+        let stripped = strip_history_reasoning_content(&original.to_string()).unwrap();
+        let actual: Value = serde_json::from_str(&stripped).unwrap();
+        let mut expected = original;
+        for index in [1, 2] {
+            expected["conversationState"]["history"][index]["assistantResponseMessage"]
+                .as_object_mut().unwrap().remove("reasoningContent");
+        }
+        assert_eq!(actual, expected);
+        assert!(strip_history_reasoning_content(&stripped).is_none());
+    }
+
+    #[test]
+    fn stripping_does_not_retry_when_no_history_reasoning_exists() {
+        for body in ["invalid", "{}", r#"{"conversationState":{"history":[]}}"#,
+            r#"{"conversationState":{"history":[{"userInputMessage":{"reasoningContent":"keep"}}]}}"#] {
+            assert!(strip_history_reasoning_content(body).is_none());
+        }
+    }
+
+    struct Endpoint(String);
+    impl KiroEndpoint for Endpoint {
+        fn name(&self) -> &'static str { "signature-test" }
+        fn api_url(&self, _: &RequestContext<'_>) -> String { self.0.clone() }
+        fn mcp_url(&self, _: &RequestContext<'_>) -> String { self.0.clone() }
+        fn decorate_api(&self, request: reqwest::RequestBuilder, _: &RequestContext<'_>) -> reqwest::RequestBuilder { request }
+        fn decorate_mcp(&self, request: reqwest::RequestBuilder, _: &RequestContext<'_>) -> reqwest::RequestBuilder { request }
+        fn transform_api_body(&self, body: &str, _: &RequestContext<'_>) -> String {
+            let mut value: Value = serde_json::from_str(body).unwrap();
+            // Endpoint adaptation must run on the original canonical body on every hop.
+            assert!(value.get("endpointTransformed").is_none());
+            value["endpointTransformed"] = json!(true);
+            value.to_string()
+        }
+    }
+
+    #[derive(Default)]
+    struct Sink(Mutex<Vec<TraceAttempt>>);
+    impl TraceSink for Sink {
+        fn on_attempt(&self, attempt: TraceAttempt) { self.0.lock().push(attempt); }
+    }
+
+    async fn execute_case(is_stream: bool, second_success: bool, first_error: &str, include_reasoning: bool) -> (bool, Vec<Value>, Vec<TraceAttempt>) {
+        let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let recorded = requests.clone();
+        let first_error = first_error.to_owned();
+        let app = Router::new().fallback(move |body: Bytes| {
+            let recorded = recorded.clone();
+            let first_error = first_error.clone();
+            async move {
+                let mut records = recorded.lock();
+                records.push(serde_json::from_slice(&body).unwrap());
+                if records.len() > 1 && second_success {
+                    (StatusCode::OK, "ok".to_string())
+                } else {
+                    (StatusCode::BAD_REQUEST, first_error)
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let credentials = KiroCredentials {
+            id: Some(1), auth_method: Some("api_key".into()),
+            kiro_api_key: Some("ksk_offline_signature_test".into()), ..Default::default()
+        };
+        let manager = Arc::new(MultiTokenManager::new(
+            crate::model::config::Config::default(), vec![credentials], None, None, false
+        ).unwrap());
+        let endpoints = HashMap::from([("signature-test".to_string(), Arc::new(Endpoint(url)) as Arc<dyn KiroEndpoint>)]);
+        let provider = KiroProvider::new(manager, endpoints, "signature-test".into());
+        let sink = Sink::default();
+        let mut request = request_body().to_string();
+        if !include_reasoning { request = strip_history_reasoning_content(&request).unwrap(); }
+        let result = tokio::time::timeout(Duration::from_secs(5),
+            provider.call_api_with_retry(&request, is_stream, Some(&sink), None)).await.unwrap();
+        let success = result.is_ok();
+        drop(result);
+        server.abort();
+        let bodies = requests.lock().clone();
+        let attempts = std::mem::take(&mut *sink.0.lock());
+        (success, bodies, attempts)
+    }
+
+    #[tokio::test]
+    async fn signature_failure_retries_stripped_body_for_both_response_modes() {
+        for stream in [false, true] {
+            let (ok, requests, attempts) = execute_case(stream, true,
+                r#"{"reason":"THINKING_SIGNATURE_INVALID"}"#, true).await;
+            assert!(ok);
+            assert_eq!(requests.len(), 2);
+            let expected: Value = serde_json::from_str(&strip_history_reasoning_content(&requests[0].to_string()).unwrap()).unwrap();
+            assert_eq!(requests[1], expected);
+            assert_eq!(attempts.len(), 2);
+            assert_eq!(attempts[0].http_status, Some(400));
+            assert_eq!(attempts[0].outcome, outcome::BAD_REQUEST);
+            assert_eq!(attempts[1].outcome, outcome::SUCCESS);
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_signature_failure_is_not_retried_indefinitely() {
+        let (ok, requests, attempts) = execute_case(false, false,
+            r#"{"reason":"THINKING_SIGNATURE_INVALID"}"#, true).await;
+        assert!(!ok);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(attempts.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn unrelated_400_and_missing_reasoning_are_not_retried() {
+        for (error, has_reasoning) in [
+            (r#"{"reason":"THINKING_SIGNATURE_INVALID"}"#, false),
+            (r#"{"reason":"CONTENT_LENGTH_EXCEEDS_THRESHOLD"}"#, true),
+            (r#"{"message":"Invalid signature while thinking"}"#, true),
+        ] {
+            let (ok, requests, _) = execute_case(false, true, error, has_reasoning).await;
+            assert!(!ok);
+            assert_eq!(requests.len(), 1);
+        }
     }
 }

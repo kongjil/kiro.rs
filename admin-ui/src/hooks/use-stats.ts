@@ -1,6 +1,6 @@
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
-import { getByCredential, getByKey, getByModel, getOverview, getTimeSeries } from '@/api/stats'
-import type { StatsFilter, StatsTimeFilter, StatsView } from '@/types/api'
+import { getByCredential, getByKey, getByModel, getCredentialActivity, getOverview, getTimeSeries } from '@/api/stats'
+import type { StatsFilter, StatsRange, StatsTimeFilter, StatsView } from '@/types/api'
 
 /**
  * 统计接口共用配置
@@ -27,6 +27,17 @@ export function useOverview(view?: StatsView) {
 /** 筛选条件参与 query key：口径切换后各面板各自重新拉取 */
 function filterKey(filter?: StatsFilter) {
   return [filter?.keyId ?? 'all', filter?.group ?? 'all', filter?.view ?? 'billed'] as const
+}
+
+export function useCredentialActivity() {
+  return useQuery({
+    queryKey: ['stats', 'credential-activity'],
+    queryFn: getCredentialActivity,
+    staleTime: 5_000,
+    refetchInterval: 5_000,
+    refetchIntervalInBackground: false,
+    retry: false,
+  })
 }
 
 function timeKey(time: StatsTimeFilter) {
@@ -59,6 +70,18 @@ export function useByCredential(time: StatsTimeFilter, filter?: StatsFilter) {
     queryKey: ['stats', 'by-credential', ...timeKey(time), ...filterKey(filter)],
     queryFn: () => getByCredential(time, filter),
     ...COMMON,
+  })
+}
+
+/** One shared request supplies the summary and every credential card. */
+export function useCredentialCacheStats(range: StatsRange) {
+  return useQuery({
+    queryKey: ['stats', 'credential-cache', range],
+    queryFn: () => getByCredential({ range, granularity: range === '30d' ? 'day' : 'hour' }),
+    staleTime: 25_000,
+    refetchInterval: 30_000,
+    refetchOnWindowFocus: false,
+    retry: 1,
   })
 }
 

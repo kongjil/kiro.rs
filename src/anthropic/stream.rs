@@ -14,6 +14,10 @@ use crate::kiro::model::events::{Event, MeteringEvent, TokenUsage};
 // `ids::thinking_signature()` 生成同外形的签名以满足客户端本地校验。converter
 // 回传 Kiro 时只读 `block.thinking`，不读 signature，因此不影响转发。
 
+/// 上游未下发签名时的兼容占位符常量（供历史推理回放过滤与单元测试使用；实际出站由 `ids::thinking_signature()` 生成同外形签名）。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const THINKING_SIGNATURE_PLACEHOLDER: &str = "kiro-rs-thinking-signature";
+
 /// 上游内容过滤拦截（`metadataEvent.stopReason = CONTENT_FILTERED`）映射到的
 /// Anthropic `stop_reason`。一经设置即为终态，后续事件不得覆盖。
 pub(super) const REFUSAL_STOP_REASON: &str = "refusal";
@@ -1110,7 +1114,7 @@ impl ToolJsonAccumulatorError {
                 name,
                 bytes,
             } => format!(
-                "Upstream ended before completing tool_use {} ({}) JSON input; buffered {} bytes. The tool call was not forwarded to the client.",
+                "Upstream ended before completing tool_use {} ({}) JSON input; received {} bytes. Discard any streamed arguments; the tool call must not be executed.",
                 tool_use_id, name, bytes
             ),
         }
@@ -1128,9 +1132,8 @@ impl std::error::Error for ToolJsonAccumulatorError {}
 /// 工具调用参数（JSON）累积器。
 ///
 /// Kiro 把 tool_use 的 `input` JSON 拆成多个 `toolUseEvent` 分片下发，最后一片
-/// 带 `stop=true`。分片可能切在 JSON 的任意字节位置（甚至 token 中间），因此
-/// **不能**逐片当作 `input_json_delta` 直接转发——必须按 `tool_use_id` 累积，
-/// 只在收到 `stop=true` 时整体解析，成功后一次性发出完整的工具调用。
+/// 带 `stop=true`。按 tool_use_id 累积以便结束时校验完整 JSON；不需要参数改写的
+/// 工具同时通过 input_json_delta 转发原始分片，完整性校验不阻塞增量输出。
 #[derive(Debug, Default)]
 pub struct ToolJsonAccumulator {
     /// tool_use_id -> (工具名, 已累积的 JSON 分片)
@@ -1146,7 +1149,7 @@ impl ToolJsonAccumulator {
 
     /// 累积一个 `toolUseEvent` 分片。
     ///
-    /// - 未收到 `stop` 时返回 `Ok(None)`（继续缓冲，不发出任何事件）。
+    /// - 未收到 `stop` 时返回 `Ok(None)`，由调用方决定是否同时转发原始分片。
     /// - 收到 `stop` 时把累积的 JSON 整体解析：成功返回 `Ok(Some(CompletedToolUse))`，
     ///   失败返回 `Err(InvalidJson)`。空参数按 `{}` 处理。
     /// - 工具名按 `tool_name_map` 还原为客户端原始名（短名 → 原名）。
@@ -1314,6 +1317,8 @@ pub struct SseStateManager {
     next_block_index: i32,
     /// 当前 stop_reason
     stop_reason: Option<String>,
+    /// 上游拒答结构化详情（符合 Anthropic `stop_details` 规范，仅拒答时随 message_delta 下发）
+    refusal_stop_details: Option<serde_json::Value>,
     /// 是否有工具调用
     has_tool_use: bool,
 }
@@ -1333,6 +1338,7 @@ impl SseStateManager {
             message_ended: false,
             next_block_index: 0,
             stop_reason: None,
+            refusal_stop_details: None,
             has_tool_use: false,
         }
     }
@@ -1368,6 +1374,18 @@ impl SseStateManager {
     /// 是否已创建过任何内容块
     fn has_any_blocks(&self) -> bool {
         !self.active_blocks.is_empty()
+    }
+
+    /// 记录上游拒答的标准化 `stop_details`（仅 `stop_reason == "refusal"` 时随 `message_delta` 发送）。
+    pub fn set_refusal_stop_details(&mut self, details: Option<serde_json::Value>) {
+        self.refusal_stop_details = details;
+    }
+
+    /// 拒答自动回退到目标模型前清除上一轮尝试的终止状态，同时保留 `message_started` 与块索引单调性。
+    pub fn clear_stop_reason_for_fallback(&mut self) {
+        self.stop_reason = None;
+        self.refusal_stop_details = None;
+        self.has_tool_use = false;
     }
 
     /// 获取最终的 stop_reason
@@ -1527,14 +1545,21 @@ impl SseStateManager {
                 usage_json["credit_unit"] = json!(m.unit);
                 usage_json["credit_unit_plural"] = json!(m.unit_plural);
             }
+            let stop_reason = self.get_stop_reason();
+            let mut delta_json = json!({
+                "stop_reason": stop_reason,
+                "stop_sequence": null
+            });
+            if stop_reason == REFUSAL_STOP_REASON {
+                if let Some(ref details) = self.refusal_stop_details {
+                    delta_json["stop_details"] = details.clone();
+                }
+            }
             events.push(SseEvent::new(
                 "message_delta",
                 json!({
                     "type": "message_delta",
-                    "delta": {
-                        "stop_reason": self.get_stop_reason(),
-                        "stop_sequence": null
-                    },
+                    "delta": delta_json,
                     "usage": usage_json
                 }),
             ));
@@ -1561,7 +1586,7 @@ impl SseStateManager {
         let mut events = Vec::new();
 
         for (index, block) in self.active_blocks.iter_mut() {
-            if block.started && !block.stopped {
+            if block.started && !block.stopped && block.block_type != "tool_use" {
                 events.push(SseEvent::new(
                     "content_block_stop",
                     json!({
@@ -1609,6 +1634,7 @@ pub struct StreamContext {
     pub output_tokens: i32,
     /// 工具块索引映射 (tool_id -> block_index)
     pub tool_block_indices: HashMap<String, i32>,
+    tool_input_character_counts: HashMap<i32, (i32, i32)>,
     /// 工具名称反向映射（短名称 → 原始名称），用于响应时还原
     pub tool_name_map: HashMap<String, String>,
     /// 本次请求声明的所有工具名（原始 client 名）。`<invoke>` 文本容错的灾难兜底：
@@ -1620,6 +1646,8 @@ pub struct StreamContext {
     pub invoke_tool_schemas: InvokeToolSchemas,
     /// thinking 是否启用
     pub thinking_enabled: bool,
+    /// 允许在未显式请求 thinking 时也流式透传上游原生 `reasoningContentEvent`
+    pub stream_native_reasoning: bool,
     /// thinking 内容缓冲区
     pub thinking_buffer: String,
     /// 明文里 `<invoke>` 工具调用的识别器（H2）。
@@ -1658,12 +1686,12 @@ pub struct StreamContext {
     repeat_guard_run: u32,
     /// 复读熔断：是否已经触发过熔断（触发后本轮后续文本一律丢弃，不再吐、不写历史）。
     repeat_guard_tripped: bool,
-    /// 工具调用参数 JSON 累积器：按 tool_use_id 缓冲分片，`stop` 时整体解析，
-    /// 避免把“流式半截 JSON”当成完整工具调用转发。
+    /// 工具调用 JSON 校验器：按 tool_use_id 累积，`stop` 时整体解析。
     tool_json_accumulator: ToolJsonAccumulator,
     /// 工具调用 JSON 错误（非法 / 半截）。一旦置位，收尾时补发 `error` 事件，
     /// 上层据此把本次请求记为 error 而非 success。
     tool_json_error: Option<ToolJsonAccumulatorError>,
+    tool_stream_refused: bool,
     /// 跨 chunk 过滤混入 assistant 文本的字面 `<tool_use>` XML 泄漏。
     tool_use_xml_filter: ToolUseXmlLeakFilter,
     /// 当前这次上游尝试已作为文本吐出的内容。截断重试时作为 assistant 前文带回上游。
@@ -1681,10 +1709,16 @@ pub struct StreamContext {
     native_stop_reason: Option<String>,
     /// contextUsageEvent 报告上下文用量达到 100%。
     context_window_full: bool,
-    /// thinking 未启用时收到的原生 reasoning；只在整轮没有正文和工具调用时作为正文兜底（L9）。
-    undisclosed_reasoning: String,
-    /// 是否已经发出过非空白正文（L9 判定用）。
-    visible_text_emitted: bool,
+    /// 上游实际返回的思考形式（native / redacted / tag / suppressed）
+    returned_thinking_mode: Option<&'static str>,
+    /// 上游实际返回的思考字符数（按 Unicode 字符数计）
+    returned_thinking_chars: u64,
+    /// 上游内容过滤拒答的结构化详情（若发生 CONTENT_FILTERED）
+    refusal_info: Option<crate::kiro::model::events::Refusal>,
+    /// 是否已向客户端吐出任何可见正文或 tool_use（仅思考或 0 输出时为 false，允许无缝拒答回退）
+    emitted_visible_output: bool,
+    /// 是否将工具调用参数缓冲至 `stop=true` 后再发出（用于 ClaudeCode 兼容模式的截断续写）
+    buffer_tool_input: bool,
 }
 
 impl StreamContext {
@@ -1773,6 +1807,12 @@ impl StreamContext {
         self.tool_json_error.as_ref().map(|err| err.message())
     }
 
+    pub fn tool_stream_refusal_message(&self) -> Option<&'static str> {
+        self.tool_stream_refused.then_some(
+            "Upstream refusal interrupted an incomplete tool call; discard its streamed arguments.",
+        )
+    }
+
     pub fn repeat_guard_error_message(&self) -> Option<&'static str> {
         self.repeat_guard_tripped.then_some(REPEAT_GUARD_ERROR_MESSAGE)
     }
@@ -1794,10 +1834,12 @@ impl StreamContext {
             provider_token_usage: None,
             output_tokens: 0,
             tool_block_indices: HashMap::new(),
+            tool_input_character_counts: HashMap::new(),
             tool_name_map,
             known_tool_names,
             invoke_tool_schemas: InvokeToolSchemas::new(),
             thinking_enabled,
+            stream_native_reasoning: false,
             thinking_buffer: String::new(),
             invoke_sniffer: InvokeSniffer::default(),
             in_thinking_block: false,
@@ -1816,6 +1858,7 @@ impl StreamContext {
             repeat_guard_tripped: false,
             tool_json_accumulator: ToolJsonAccumulator::new(),
             tool_json_error: None,
+            tool_stream_refused: false,
             tool_use_xml_filter: ToolUseXmlLeakFilter::default(),
             attempt_text: String::new(),
             last_emitted_char: None,
@@ -1824,9 +1867,155 @@ impl StreamContext {
             frozen_raw_input: None,
             native_stop_reason: None,
             context_window_full: false,
-            undisclosed_reasoning: String::new(),
-            visible_text_emitted: false,
+            returned_thinking_mode: None,
+            returned_thinking_chars: 0,
+            refusal_info: None,
+            emitted_visible_output: false,
+            buffer_tool_input: false,
         }
+    }
+
+    /// 设置是否缓冲工具调用参数直至 `stop=true`（供截断自动续写使用）
+    pub fn set_buffer_tool_input(&mut self, buffer: bool) {
+        self.buffer_tool_input = buffer;
+    }
+
+    #[cfg(test)]
+    pub fn with_buffer_tool_input(mut self, buffer: bool) -> Self {
+        self.buffer_tool_input = buffer;
+        self
+    }
+
+    /// 设置是否允许在未显式请求 thinking 时也流式透传上游原生 `reasoningContentEvent`
+    pub fn set_stream_native_reasoning(&mut self, enabled: bool) {
+        self.stream_native_reasoning = enabled;
+    }
+
+    /// 记录上游实际返回的思考形式与字符数（优先级：native > redacted > tag > suppressed）。
+    fn record_returned_thinking(&mut self, mode: &'static str, text: &str) {
+        let chars = text.chars().count() as u64;
+        if chars == 0 {
+            return;
+        }
+        self.returned_thinking_chars = self.returned_thinking_chars.saturating_add(chars);
+        let priority = |m: &str| -> u8 {
+            use crate::admin::trace_db::returned_thinking_mode as rtm;
+            match m {
+                rtm::NATIVE => 4,
+                rtm::REDACTED => 3,
+                rtm::TAG => 2,
+                rtm::SUPPRESSED => 1,
+                _ => 0,
+            }
+        };
+        if self
+            .returned_thinking_mode
+            .is_none_or(|cur| priority(mode) > priority(cur))
+        {
+            self.returned_thinking_mode = Some(mode);
+        }
+    }
+
+    /// 获取上游实际返回的思考形式与字符数（用于 trace 落库）。
+    pub fn returned_thinking(&self) -> (&'static str, u64) {
+        match self.returned_thinking_mode {
+            Some(mode) => (mode, self.returned_thinking_chars),
+            None => (crate::admin::trace_db::returned_thinking_mode::NONE, 0),
+        }
+    }
+
+    /// 获取当前判定的最终 stop_reason（用于 trace 落库）。
+    pub fn final_stop_reason(&self) -> String {
+        self.state_manager.get_stop_reason()
+    }
+
+    /// 当前流是否命中上游 `CONTENT_FILTERED` 拒答。
+    pub fn is_refused(&self) -> bool {
+        self.state_manager.get_stop_reason() == REFUSAL_STOP_REASON
+    }
+
+    /// 返回上游拒答的可读说明（`category: explanation` 或 `CONTENT_FILTERED`）。
+    pub fn refusal_detail(&self) -> Option<String> {
+        self.refusal_info
+            .as_ref()
+            .map(crate::kiro::model::events::MetadataEvent::format_refusal_detail)
+    }
+
+    /// 是否允许在同一条 SSE 流内无缝执行拒答自动回退：
+    /// 1. 确实命中了 `CONTENT_FILTERED`；
+    /// 2. 尚未向客户端吐出任何可见正文（text_delta）或工具调用（tool_use）；
+    /// 3. 拒答分类属于允许回退的范围（空分类或 `CYBER`）。
+    pub fn can_refusal_fallback(&self) -> bool {
+        if !self.is_refused() || self.emitted_visible_output {
+            return false;
+        }
+        let category = self
+            .refusal_info
+            .as_ref()
+            .and_then(|r| r.category.as_deref());
+        crate::model::refusal_fallback::RefusalFallbackManager::is_fallback_eligible_category(
+            category,
+        )
+    }
+
+    /// 为同一条 SSE 流切换到回退模型做准备：
+    /// - 若前一次尝试已打开 thinking 块，先补发 `signature_delta` 与 `content_block_stop` 合法闭合；
+    /// - 清空单次尝试状态，保留 `message_start`、`next_block_index`（单调递增）以及已打开的空文本块。
+    pub fn prepare_for_refusal_fallback(
+        &mut self,
+        fallback_model: String,
+        tool_name_map: HashMap<String, String>,
+        known_tool_names: std::collections::HashSet<String>,
+        invoke_tool_schemas: InvokeToolSchemas,
+    ) -> Vec<SseEvent> {
+        let mut events = Vec::new();
+        if self.in_thinking_block {
+            if let Some(thinking_index) = self.thinking_block_index {
+                let remaining = std::mem::take(&mut self.thinking_buffer);
+                if !remaining.is_empty() {
+                    events.push(self.create_thinking_delta_event(thinking_index, &remaining));
+                }
+                events.push(self.create_thinking_delta_event(thinking_index, ""));
+                events.push(self.create_signature_delta_event(thinking_index));
+                if let Some(stop_event) = self
+                    .state_manager
+                    .handle_content_block_stop(thinking_index)
+                {
+                    events.push(stop_event);
+                }
+            }
+            self.in_thinking_block = false;
+        } else if self.is_thinking_block_open() {
+            events.extend(self.close_open_thinking_block());
+        }
+
+        self.model = fallback_model;
+        self.tool_name_map = tool_name_map;
+        self.known_tool_names = known_tool_names;
+        self.set_invoke_tool_schemas(invoke_tool_schemas);
+        self.thinking_buffer.clear();
+        self.in_thinking_block = false;
+        self.thinking_extracted = false;
+        self.thinking_block_index = None;
+        self.pending_thinking_signature = None;
+        self.strip_thinking_leading_newline = false;
+        self.invoke_sniffer = InvokeSniffer::default();
+        self.repeat_guard_last_line.clear();
+        self.repeat_guard_run = 0;
+        self.repeat_guard_tripped = false;
+        self.tool_json_accumulator = ToolJsonAccumulator::new();
+        self.tool_json_error = None;
+        self.tool_stream_refused = false;
+        self.tool_use_xml_filter = ToolUseXmlLeakFilter::default();
+        self.native_stop_reason = None;
+        self.context_window_full = false;
+        self.context_input_tokens = None;
+        self.provider_token_usage = None;
+        self.returned_thinking_mode = None;
+        self.returned_thinking_chars = 0;
+        self.refusal_info = None;
+        self.state_manager.clear_stop_reason_for_fallback();
+        events
     }
 
     /// 设置允许从 `<invoke>` 文本合成工具调用的工具 schema（H2），只保留本次请求声明的工具。
@@ -1947,9 +2136,14 @@ impl StreamContext {
                 if let Some(reason) = metadata.stop_reason.as_deref() {
                     self.native_stop_reason = Some(reason.to_string());
                 }
-                if let Some(refusal) = metadata.content_filter_refusal() {
+                if let Some(info) = metadata.content_filter_refusal_info() {
+                    let refusal = crate::kiro::model::events::MetadataEvent::format_refusal_detail(&info);
                     tracing::warn!("上游内容过滤拒答: {}", refusal);
                     self.state_manager.set_stop_reason(REFUSAL_STOP_REASON);
+                    self.state_manager.set_refusal_stop_details(
+                        crate::kiro::model::events::MetadataEvent::anthropic_stop_details(&info),
+                    );
+                    self.refusal_info = Some(info);
                 }
                 Vec::new()
             }
@@ -2131,6 +2325,10 @@ impl StreamContext {
                     // 提取 thinking 内容
                     let thinking_content = self.thinking_buffer[..end_pos].to_string();
                     if !thinking_content.is_empty() {
+                        self.record_returned_thinking(
+                            crate::admin::trace_db::returned_thinking_mode::TAG,
+                            &thinking_content,
+                        );
                         if let Some(thinking_index) = self.thinking_block_index {
                             events.push(
                                 self.create_thinking_delta_event(thinking_index, &thinking_content),
@@ -2175,6 +2373,10 @@ impl StreamContext {
                     if safe_len > 0 {
                         let safe_content = self.thinking_buffer[..safe_len].to_string();
                         if !safe_content.is_empty() {
+                            self.record_returned_thinking(
+                                crate::admin::trace_db::returned_thinking_mode::TAG,
+                                &safe_content,
+                            );
                             if let Some(thinking_index) = self.thinking_block_index {
                                 events.push(
                                     self.create_thinking_delta_event(thinking_index, &safe_content),
@@ -2297,13 +2499,10 @@ impl StreamContext {
         } else {
             kept
         };
+        self.emitted_visible_output = true;
         let text: &str = &kept;
         self.attempt_text.push_str(text);
         self.last_emitted_char = text.chars().last().or(self.last_emitted_char);
-
-        if !text.trim().is_empty() {
-            self.visible_text_emitted = true;
-        }
 
         // 如果当前 text_block_index 指向的块已经被关闭（例如 tool_use 开始时自动 stop），
         // 则丢弃该索引并创建新的文本块继续输出，避免 delta 被状态机拒绝导致“吞字”。
@@ -2451,15 +2650,23 @@ impl StreamContext {
         &mut self,
         reasoning: &crate::kiro::model::events::ReasoningContentEvent,
     ) -> Vec<SseEvent> {
-        if !self.thinking_enabled {
+        use crate::admin::trace_db::returned_thinking_mode as rtm;
+
+        if !self.thinking_enabled && !self.stream_native_reasoning {
             if let Some(text) = reasoning.text.as_deref()
                 && !text.is_empty()
             {
                 self.output_tokens += estimate_tokens(text);
-                // L9：thinking 未启用时 reasoning 不混入正文，只在整轮没有正文和工具调用时兜底。
-                self.undisclosed_reasoning.push_str(text);
-                return Vec::new();
+                self.record_returned_thinking(rtm::SUPPRESSED, text);
             }
+            if let Some(redacted) = reasoning.redacted_content.as_deref()
+                && !redacted.is_empty()
+            {
+                self.output_tokens += 8;
+                self.record_returned_thinking(rtm::SUPPRESSED, redacted);
+            }
+            // Count upstream work, but never expose suppressed reasoning as
+            // ordinary text, including reasoning-only responses.
             return Vec::new();
         }
 
@@ -2474,7 +2681,9 @@ impl StreamContext {
         if let Some(text) = reasoning.text.as_deref()
             && !text.is_empty()
         {
+            self.thinking_extracted = true;
             self.output_tokens += estimate_tokens(text);
+            self.record_returned_thinking(rtm::NATIVE, text);
             events.extend(self.ensure_thinking_block());
             if let Some(idx) = self.thinking_block_index {
                 events.push(self.create_thinking_delta_event(idx, text));
@@ -2484,7 +2693,9 @@ impl StreamContext {
         if let Some(redacted) = reasoning.redacted_content.as_deref()
             && !redacted.is_empty()
         {
+            self.thinking_extracted = true;
             self.output_tokens += 8;
+            self.record_returned_thinking(rtm::REDACTED, redacted);
             events.extend(self.create_redacted_thinking_events(redacted));
         }
 
@@ -2562,18 +2773,22 @@ impl StreamContext {
     /// 块索引按 `completed.id` 复用/分配（结构化按 tool_use_id 复用；invoke 合成用新 id 故新分配），
     /// 依次发 `content_block_start{name, input:{}}` → 单个完整 `input_json_delta` → `content_block_stop`。
     fn emit_completed_tool_use(&mut self, completed: CompletedToolUse) -> Vec<SseEvent> {
-        let mut events = Vec::new();
-        self.state_manager.set_has_tool_use(true);
+        let (block_index, mut events) = self.start_tool_use(&completed.id, &completed.name);
+        events.extend(self.emit_tool_input_fragment(block_index, &completed.input.to_string()));
+        if let Some(stop_event) = self.state_manager.handle_content_block_stop(block_index) {
+            events.push(stop_event);
+        }
+        events
+    }
 
-        let block_index = if let Some(&idx) = self.tool_block_indices.get(&completed.id) {
-            idx
-        } else {
-            let idx = self.state_manager.next_block_index();
-            self.tool_block_indices.insert(completed.id.clone(), idx);
-            idx
-        };
-
-        events.extend(self.state_manager.handle_content_block_start(
+    fn start_tool_use(&mut self, id: &str, name: &str) -> (i32, Vec<SseEvent>) {
+        self.emitted_visible_output = true;
+        if let Some(&index) = self.tool_block_indices.get(id) {
+            return (index, Vec::new());
+        }
+        let block_index = self.state_manager.next_block_index();
+        self.tool_block_indices.insert(id.to_string(), block_index);
+        let events = self.state_manager.handle_content_block_start(
             block_index,
             "tool_use",
             json!({
@@ -2581,34 +2796,36 @@ impl StreamContext {
                 "index": block_index,
                 "content_block": {
                     "type": "tool_use",
-                    "id": completed.id,
-                    "name": completed.name,
+                    "id": id,
+                    "name": name,
                     "input": {}
                 }
             }),
-        ));
+        );
+        (block_index, events)
+    }
 
-        // 一次性发出完整参数 JSON（来源已保证是合法 JSON）。
-        self.output_tokens += estimate_tokens(&completed.input.to_string());
-        if let Some(delta_event) = self.state_manager.handle_content_block_delta(
+    fn emit_tool_input_fragment(&mut self, block_index: i32, input: &str) -> Vec<SseEvent> {
+        if input.is_empty() {
+            return Vec::new();
+        }
+        let counts = self.tool_input_character_counts.entry(block_index).or_default();
+        let previous = if *counts == (0, 0) { 0 } else { estimate_character_tokens(counts.0, counts.1) };
+        let (chinese, other) = count_token_characters(input);
+        counts.0 += chinese;
+        counts.1 += other;
+        self.output_tokens += estimate_character_tokens(counts.0, counts.1) - previous;
+        self.state_manager.handle_content_block_delta(
             block_index,
             json!({
                 "type": "content_block_delta",
                 "index": block_index,
                 "delta": {
                     "type": "input_json_delta",
-                    "partial_json": serde_json::to_string(&completed.input).unwrap_or_else(|_| "{}".to_string())
+                    "partial_json": input
                 }
             }),
-        ) {
-            events.push(delta_event);
-        }
-
-        if let Some(stop_event) = self.state_manager.handle_content_block_stop(block_index) {
-            events.push(stop_event);
-        }
-
-        events
+        ).into_iter().collect()
     }
 
     /// 处理工具使用事件
@@ -2636,6 +2853,10 @@ impl StreamContext {
             if let Some(end_pos) = find_real_thinking_end_tag_at_buffer_end(&self.thinking_buffer) {
                 let thinking_content = self.thinking_buffer[..end_pos].to_string();
                 if !thinking_content.is_empty() {
+                    self.record_returned_thinking(
+                        crate::admin::trace_db::returned_thinking_mode::TAG,
+                        &thinking_content,
+                    );
                     if let Some(thinking_index) = self.thinking_block_index {
                         events.push(
                             self.create_thinking_delta_event(thinking_index, &thinking_content),
@@ -2682,15 +2903,27 @@ impl StreamContext {
             events.extend(self.create_text_delta_events(&buffered));
         }
 
-        // 通过累积器缓冲工具参数 JSON 分片：只有收到 stop=true 且解析成功时才
-        // 发出完整的工具调用；半截 / 非法 JSON 记为错误，交由收尾（generate_final_events）
-        // 统一补发 error 事件，避免把无法解析的参数当成完整调用转发给客户端。
+        let pending = self.tool_json_accumulator.buffers.get(&tool_use.tool_use_id);
+        let kiro_name = pending
+            .map(|(name, _)| name.as_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&tool_use.name)
+            .to_string();
+        let stream_input = !self.buffer_tool_input
+            && !kiro_name.is_empty()
+            && !super::converter::tool_input_needs_rewrite(&kiro_name, &self.tool_name_map);
+        let empty_input = pending.is_none_or(|(_, input)| input.trim().is_empty())
+            && tool_use.input.trim().is_empty();
+        let buffered_prefix = if stream_input && !self.tool_block_indices.contains_key(&tool_use.tool_use_id) {
+            pending.map(|(_, input)| input.clone()).unwrap_or_default()
+        } else {
+            String::new()
+        };
         let completed = match self
             .tool_json_accumulator
             .push(tool_use, &self.tool_name_map)
         {
-            Ok(Some(completed)) => completed,
-            Ok(None) => return events,
+            Ok(completed) => completed,
             Err(e) => {
                 tracing::error!("{}", e);
                 self.tool_json_error = Some(e);
@@ -2699,8 +2932,23 @@ impl StreamContext {
             }
         };
 
-        // 统一发出（与 <invoke> 文本捞回路径共用同一发出口）。
-        events.extend(self.emit_completed_tool_use(completed));
+        if stream_input && (!empty_input || completed.is_some()) {
+            let client_name = self.tool_name_map.get(&kiro_name).unwrap_or(&kiro_name).clone();
+            let (index, start_events) = self.start_tool_use(&tool_use.tool_use_id, &client_name);
+            events.extend(start_events);
+            events.extend(self.emit_tool_input_fragment(index, &buffered_prefix));
+            events.extend(self.emit_tool_input_fragment(index, &tool_use.input));
+            if completed.is_some() {
+                if empty_input {
+                    events.extend(self.emit_tool_input_fragment(index, "{}"));
+                }
+                if let Some(stop) = self.state_manager.handle_content_block_stop(index) {
+                    events.push(stop);
+                }
+            }
+        } else if let Some(completed) = completed {
+            events.extend(self.emit_completed_tool_use(completed));
+        }
         events
     }
 
@@ -2736,6 +2984,10 @@ impl StreamContext {
                 {
                     let thinking_content = self.thinking_buffer[..end_pos].to_string();
                     if !thinking_content.is_empty() {
+                        self.record_returned_thinking(
+                            crate::admin::trace_db::returned_thinking_mode::TAG,
+                            &thinking_content,
+                        );
                         if let Some(thinking_index) = self.thinking_block_index {
                             events.push(
                                 self.create_thinking_delta_event(thinking_index, &thinking_content),
@@ -2766,9 +3018,16 @@ impl StreamContext {
                     }
                 } else {
                     // 如果还在 thinking 块内，发送剩余内容作为 thinking_delta
+                    let remaining_thinking = self.thinking_buffer.clone();
+                    if !remaining_thinking.is_empty() {
+                        self.record_returned_thinking(
+                            crate::admin::trace_db::returned_thinking_mode::TAG,
+                            &remaining_thinking,
+                        );
+                    }
                     if let Some(thinking_index) = self.thinking_block_index {
                         events.push(
-                            self.create_thinking_delta_event(thinking_index, &self.thinking_buffer),
+                            self.create_thinking_delta_event(thinking_index, &remaining_thinking),
                         );
                     }
                     // 关闭 thinking 块：先发送空的 thinking_delta，再发送 content_block_stop
@@ -2880,6 +3139,16 @@ impl StreamContext {
             // Refused generation can end in the middle of a tool call. Drop
             // pending calls rather than recovering them or reporting JSON errors.
             self.tool_json_error = None;
+            if self.tool_block_indices.values().any(|index| {
+                self.state_manager.is_block_open_of_type(*index, "tool_use")
+            }) {
+                self.tool_stream_refused = true;
+                events.extend(self.generate_error_events(
+                    "permission_error",
+                    self.tool_stream_refusal_message().unwrap(),
+                ));
+                return events;
+            }
         } else if self.tool_json_error.is_none() {
             let finished = self.tool_json_accumulator.finish(&self.tool_name_map);
             match finished {
@@ -2889,13 +3158,16 @@ impl StreamContext {
                     }
                 }
                 Err(e @ ToolJsonAccumulatorError::IncompleteJson { .. }) => {
-                    tracing::warn!("{}", e);
-                    self.state_manager
-                        .set_has_tool_use(!self.tool_block_indices.is_empty());
-                    if self.tool_block_indices.is_empty()
-                        && self.state_manager.stop_reason.is_none()
-                    {
-                        self.state_manager.set_stop_reason("max_tokens");
+                    if self.tool_block_indices.is_empty() {
+                        tracing::warn!("{}", e);
+                        self.state_manager.set_has_tool_use(false);
+                        if self.state_manager.stop_reason.is_none() {
+                            self.state_manager.set_stop_reason("max_tokens");
+                        }
+                    } else {
+                        tracing::error!("{}", e);
+                        self.tool_json_error = Some(e);
+                        self.state_manager.set_stop_reason("error");
                     }
                 }
                 Err(e) => {
@@ -2919,17 +3191,6 @@ impl StreamContext {
         if self.repeat_guard_tripped {
             events.extend(self.generate_error_events("api_error", REPEAT_GUARD_ERROR_MESSAGE));
             return events;
-        }
-
-        // L9：thinking 未启用时，原生 reasoning 只在整轮既没有正文也没有工具调用时作为正文兜底。
-        // 兜底直接走 emit_text_delta_raw，不经过 invoke 识别。
-        if !self.thinking_enabled
-            && !self.visible_text_emitted
-            && !self.state_manager.has_tool_use
-            && !self.undisclosed_reasoning.trim().is_empty()
-        {
-            let reasoning = std::mem::take(&mut self.undisclosed_reasoning);
-            events.extend(self.emit_text_delta_raw(&reasoning));
         }
 
         // M2 / L2 / M5：终止原因以上游原生 stopReason 为准。没有原生截断信号时，只有 thinking 的
@@ -2980,19 +3241,25 @@ impl StreamContext {
 ///
 /// 公开供 cache_meter 等模块复用同一估算口径。
 pub fn estimate_tokens(text: &str) -> i32 {
-    let chars: Vec<char> = text.chars().collect();
+    let (chinese_count, other_count) = count_token_characters(text);
+    estimate_character_tokens(chinese_count, other_count)
+}
+
+fn count_token_characters(text: &str) -> (i32, i32) {
     let mut chinese_count = 0;
     let mut other_count = 0;
 
-    for c in &chars {
-        if *c >= '\u{4E00}' && *c <= '\u{9FFF}' {
+    for character in text.chars() {
+        if ('\u{4E00}'..='\u{9FFF}').contains(&character) {
             chinese_count += 1;
         } else {
             other_count += 1;
         }
     }
+    (chinese_count, other_count)
+}
 
-    // 中文约 1.5 字符/token，英文约 4 字符/token
+fn estimate_character_tokens(chinese_count: i32, other_count: i32) -> i32 {
     let chinese_tokens = (chinese_count * 2 + 2) / 3;
     let other_tokens = (other_count + 3) / 4;
 
@@ -3209,6 +3476,7 @@ mod tests {
             HashMap::new(),
             test_known_tools(),
         )
+        .with_buffer_tool_input(true)
         .with_invoke_tool_schemas(test_tool_schemas());
         let _ = ctx.generate_initial_events();
         let emitted = ctx.process_kiro_event(&Event::ToolUse(tool_evt(
@@ -3239,6 +3507,45 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_streamed_tool_json_ends_with_error_only() {
+        let mut ctx = StreamContext::new_with_thinking(
+            "test-model",
+            1,
+            false,
+            HashMap::new(),
+            test_known_tools(),
+        )
+        .with_invoke_tool_schemas(test_tool_schemas());
+        let _ = ctx.generate_initial_events();
+        let emitted = ctx.process_kiro_event(&Event::ToolUse(tool_evt(
+            "t1",
+            "read_file",
+            "{\"path\":\"/a",
+            false,
+        )));
+        assert!(emitted.iter().any(|event| event.data["delta"]["type"] == "input_json_delta"));
+        let tool_index = emitted
+            .iter()
+            .find(|event| event.data["content_block"]["type"] == "tool_use")
+            .unwrap()
+            .data["index"]
+            .clone();
+        assert!(
+            !emitted
+                .iter()
+                .any(|event| event.event == "content_block_stop" && event.data["index"] == tool_index)
+        );
+        let final_events = ctx.generate_final_events();
+        assert!(ctx.tool_json_error_message().is_some());
+        assert!(
+            !final_events
+                .iter()
+                .any(|event| matches!(event.event.as_str(), "message_delta" | "message_stop"))
+        );
+        assert_eq!(final_events.last().unwrap().event, "error");
+    }
+
+    #[test]
     fn truncation_retry_continues_the_same_message() {
         use crate::kiro::model::events::MetadataEvent;
 
@@ -3259,7 +3566,8 @@ mod tests {
             false,
             HashMap::new(),
             test_known_tools(),
-        );
+        )
+        .with_buffer_tool_input(true);
         let mut events = ctx.generate_initial_events();
         events.extend(ctx.process_assistant_response("I'll write the file."));
         events.extend(ctx.process_kiro_event(&Event::ToolUse(tool_evt(
@@ -5725,7 +6033,7 @@ mod tests {
     }
 
     #[test]
-    fn test_native_reasoning_text_downgrades_to_text_when_thinking_disabled() {
+    fn test_native_reasoning_is_not_text_when_thinking_disabled() {
         let mut ctx = StreamContext::new_with_thinking(
             "test-model",
             1,
@@ -5744,10 +6052,17 @@ mod tests {
         )));
         all_events.extend(ctx.generate_final_events());
 
-        assert_eq!(
-            collect_text_content(&all_events),
-            "visible reasoning fallback"
-        );
+        assert_eq!(collect_text_content(&all_events), "");
+        // The disabled-thinking stream retains its initial empty text block,
+        // but must not append reasoning to that block.
+        assert!(!all_events.iter().any(|e| {
+            e.event == "content_block_delta" && e.data["delta"]["type"] == "text_delta"
+        }));
+        assert!(all_events.iter().any(|e| e.event == "message_stop"));
+        let terminal = all_events.iter().find(|e| e.event == "message_delta").unwrap();
+        assert_eq!(terminal.data["delta"]["stop_reason"], "end_turn");
+        assert!(!serde_json::to_string(&all_events.iter().map(|e| &e.data).collect::<Vec<_>>())
+            .unwrap().contains("visible reasoning fallback"));
         assert_eq!(collect_thinking_content(&all_events), "");
         assert!(!all_events.iter().any(|e| {
             e.event == "content_block_delta" && e.data["delta"]["type"] == "signature_delta"
@@ -5756,6 +6071,37 @@ mod tests {
             e.event == "content_block_start"
                 && e.data["content_block"]["type"] == "redacted_thinking"
         }));
+    }
+
+    #[test]
+    fn disabled_reasoning_does_not_replace_text_or_tools() {
+        for with_tool in [false, true] {
+            let mut ctx = StreamContext::new_with_thinking(
+                "test-model", 1, false, HashMap::new(), test_known_tools(),
+            );
+            let mut events = ctx.generate_initial_events();
+            events.extend(ctx.process_kiro_event(&Event::ReasoningContent(
+                crate::kiro::model::events::ReasoningContentEvent {
+                    text: Some("private reasoning".into()),
+                    signature: Some("private-signature".into()),
+                    redacted_content: Some("private-redacted".into()),
+                },
+            )));
+            if with_tool {
+                events.extend(ctx.process_kiro_event(&Event::ToolUse(
+                    tool_evt("t1", "tool_a", "{}", true),
+                )));
+            } else {
+                events.extend(ctx.process_assistant_response("visible answer"));
+            }
+            events.extend(ctx.generate_final_events());
+            assert_eq!(collect_thinking_content(&events), "");
+            assert_eq!(collect_text_content(&events), if with_tool { "" } else { "visible answer" });
+            let terminal = events.iter().find(|e| e.event == "message_delta").unwrap();
+            assert_eq!(terminal.data["delta"]["stop_reason"], if with_tool { "tool_use" } else { "end_turn" });
+            assert!(!serde_json::to_string(&events.iter().map(|e| &e.data).collect::<Vec<_>>())
+                .unwrap().contains("private"));
+        }
     }
 
     #[test]
@@ -6365,7 +6711,37 @@ mod tests {
         let mut all = ctx.generate_initial_events();
         all.extend(ctx.process_kiro_event(&reasoning("只有推理")));
         all.extend(ctx.generate_final_events());
-        assert_eq!(collect_text_content(&all), "只有推理");
+        assert_eq!(collect_text_content(&all), "");
+        assert!(!all.iter().any(|e| e.data.to_string().contains("只有推理")));
+        assert_eq!(fr_stop_reason(&all), json!("end_turn"));
+    }
+
+    #[test]
+    fn stream_native_reasoning_emits_thinking_deltas_when_thinking_disabled() {
+        let reasoning = |t: &str| {
+            Event::ReasoningContent(crate::kiro::model::events::ReasoningContentEvent {
+                text: Some(t.to_string()),
+                signature: None,
+                redacted_content: None,
+            })
+        };
+        let mut ctx = fr_ctx(false);
+        ctx.set_stream_native_reasoning(true);
+        let mut all = ctx.generate_initial_events();
+        let r_events = ctx.process_kiro_event(&reasoning("内部推理"));
+        assert!(r_events.iter().any(|e| {
+            e.event == "content_block_delta"
+                && e.data.pointer("/delta/type").and_then(|v| v.as_str()) == Some("thinking_delta")
+                && e.data.pointer("/delta/thinking").and_then(|v| v.as_str()) == Some("内部推理")
+        }));
+        all.extend(r_events);
+        all.extend(ctx.process_assistant_response("最终回答"));
+        all.extend(ctx.generate_final_events());
+        assert_eq!(collect_text_content(&all), "最终回答");
+        assert!(all.iter().any(|e| {
+            e.event == "content_block_delta"
+                && e.data.pointer("/delta/type").and_then(|v| v.as_str()) == Some("signature_delta")
+        }));
     }
 
     #[test]

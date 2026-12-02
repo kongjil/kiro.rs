@@ -65,6 +65,7 @@ pub(crate) struct UsageRecordHook {
     pub started_at: Instant,
     pub billing_prices: std::sync::Arc<std::collections::HashMap<String, crate::model::config::BillingPrice>>,
     pub token_manager: Option<std::sync::Arc<crate::kiro::token_manager::MultiTokenManager>>,
+    pub count_call: bool,
 }
 
 impl UsageRecordHook {
@@ -81,6 +82,7 @@ impl UsageRecordHook {
                 .kiro_provider
                 .as_ref()
                 .map(|provider| provider.token_manager().clone()),
+            count_call: true,
         }
     }
 
@@ -162,16 +164,9 @@ impl UsageRecordHook {
         if let Some(a) = &self.aggregator {
             a.ingest(&rec);
         }
-        if status == "success" && self.key_id != 0 {
+        if status == "success" {
             if let Some(m) = &self.client_keys {
-                m.record_usage(
-                    self.key_id,
-                    rec.input_tokens,
-                    rec.output_tokens,
-                    rec.cache_creation_tokens,
-                    rec.cache_read_tokens,
-                    rec.credits,
-                );
+                m.record_usage(&rec, self.count_call);
             }
         }
     }
@@ -200,6 +195,18 @@ pub(crate) struct RequestTracer {
     /// 首次选号的路由决策。web_search 一条 trace 内多次 provider 调用，
     /// 「是否沿用了上一轮账号」只看第一次。
     route: parking_lot::Mutex<Option<TraceRoute>>,
+    /// 客户端原始思考配置（规范化前）
+    client_effort: parking_lot::Mutex<Option<String>>,
+    /// 实际发给上游的思考控制
+    upstream_effort: parking_lot::Mutex<Option<String>>,
+    /// 上游实际返回的思考形式与字符数
+    returned_thinking: parking_lot::Mutex<Option<(&'static str, u64)>>,
+    /// 最终终止原因（end_turn / tool_use / refusal / max_tokens 等）
+    stop_reason: parking_lot::Mutex<Option<String>>,
+    /// 若触发了拒答自动回退或会话粘性回退，记录实际执行请求的回退目标模型
+    fallback_model: parking_lot::Mutex<Option<String>>,
+    /// 上游内容过滤拒答的原始说明（如 `CYBER: ...` / `CONTENT_FILTERED` / `sticky_session_fallback`）
+    refusal_detail: parking_lot::Mutex<Option<String>>,
     /// 是否已落库。[`finalize`](Self::finalize) 首次进入即置位，保证同一条 trace
     /// 只写一行；[`Drop`] 兜底时据此判断「本请求从未正常收尾」。
     finalized: std::sync::atomic::AtomicBool,
@@ -290,6 +297,7 @@ struct RequestTraceOptions {
     key_ctx: KeyContext,
     model: String,
     is_stream: bool,
+    started_at: Instant,
 }
 
 impl RequestTracer {
@@ -303,13 +311,82 @@ impl RequestTracer {
             client_ip: options.key_ctx.client_ip,
             model: options.model,
             is_stream: options.is_stream,
-            started_at: Instant::now(),
+            started_at: options.started_at,
             first_token_at: parking_lot::Mutex::new(None),
             attempts: parking_lot::Mutex::new(Vec::new()),
             route: parking_lot::Mutex::new(None),
+            client_effort: parking_lot::Mutex::new(None),
+            upstream_effort: parking_lot::Mutex::new(None),
+            returned_thinking: parking_lot::Mutex::new(None),
+            stop_reason: parking_lot::Mutex::new(None),
+            fallback_model: parking_lot::Mutex::new(None),
+            refusal_detail: parking_lot::Mutex::new(None),
             finalized: std::sync::atomic::AtomicBool::new(false),
             upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// 记录客户端原始思考配置与实际下发给上游的思考控制。
+    pub(crate) fn set_thinking_request(&self, client: String, upstream: String) {
+        *self.client_effort.lock() = Some(client);
+        *self.upstream_effort.lock() = Some(upstream);
+    }
+
+    /// 仅更新实际下发给上游的思考控制（用于触发拒答自动回退后同步目标模型的下发配置）。
+    pub(crate) fn set_upstream_effort(&self, upstream: String) {
+        *self.upstream_effort.lock() = Some(upstream);
+    }
+
+    /// 清空已记录的上游思考控制（用于 web_search 循环触发拒答回退重跑前重置）。
+    pub(crate) fn clear_upstream_effort(&self) {
+        *self.upstream_effort.lock() = None;
+    }
+
+    /// 仅记录客户端原始思考配置（用于 web_search 多轮循环在首轮转换前设置）。
+    pub(crate) fn set_client_effort(&self, client: String) {
+        *self.client_effort.lock() = Some(client);
+    }
+
+    /// 仅在尚未设置时记录实际下发给上游的思考控制（多轮循环取首轮）。
+    pub(crate) fn set_upstream_effort_if_unset(&self, upstream: String) {
+        let mut slot = self.upstream_effort.lock();
+        if slot.is_none() {
+            *slot = Some(upstream);
+        }
+    }
+
+    /// 记录上游实际返回的思考形式与字符数。
+    pub(crate) fn set_returned_thinking(&self, mode: &'static str, chars: u64) {
+        *self.returned_thinking.lock() = Some((mode, chars));
+    }
+
+    /// 记录最终终止原因（stop_reason）。
+    pub(crate) fn set_stop_reason(&self, reason: impl Into<String>) {
+        *self.stop_reason.lock() = Some(reason.into());
+    }
+
+    /// 记录上游内容过滤拒答的说明详情（仅在尚未记录回退原因时写入）。
+    pub(crate) fn set_refusal_detail(&self, detail: impl Into<String>) {
+        let mut slot = self.refusal_detail.lock();
+        if slot.is_none() {
+            *slot = Some(detail.into());
+        }
+    }
+
+    /// 记录本次请求触发了拒答自动回退（含目标模型与原始拒答详情）。
+    pub(crate) fn record_refusal_fallback(
+        &self,
+        target_model: impl Into<String>,
+        detail: impl Into<String>,
+    ) {
+        *self.fallback_model.lock() = Some(target_model.into());
+        *self.refusal_detail.lock() = Some(detail.into());
+    }
+
+    /// 记录本次请求命中会话粘性回退，直接路由至回退模型。
+    pub(crate) fn record_sticky_fallback(&self, target_model: impl Into<String>) {
+        *self.fallback_model.lock() = Some(target_model.into());
+        *self.refusal_detail.lock() = Some("sticky_session_fallback".to_string());
     }
 
     /// 标记 provider 已成功返回响应头。应在取得 `reqwest::Response` 后立刻调用，
@@ -393,6 +470,27 @@ impl RequestTracer {
             .lock()
             .map(|t| t.duration_since(self.started_at).as_millis() as u64);
         let route = self.route.lock().take();
+        let client_effort = self.client_effort.lock().clone();
+        let upstream_effort = self.upstream_effort.lock().clone();
+        let (returned_thinking_mode, returned_thinking_chars) = match *self.returned_thinking.lock() {
+            Some((mode, chars)) => (Some(mode.to_string()), Some(chars)),
+            None if final_status == "success" => (
+                Some(crate::admin::trace_db::returned_thinking_mode::NONE.to_string()),
+                Some(0),
+            ),
+            None => (None, None),
+        };
+        let thinking_match = super::converter::compute_thinking_match(
+            client_effort.as_deref(),
+            upstream_effort.as_deref(),
+            returned_thinking_mode.as_deref(),
+            returned_thinking_chars.unwrap_or(0),
+            final_status,
+        )
+        .map(|s| s.to_string());
+        let stop_reason = self.stop_reason.lock().clone();
+        let fallback_model = self.fallback_model.lock().clone();
+        let refusal_detail = self.refusal_detail.lock().clone();
         let rec = TraceRecord {
             trace_id: self.trace_id.clone(),
             ts: self.ts.clone(),
@@ -423,6 +521,14 @@ impl RequestTracer {
             previous_credential_id: route.as_ref().and_then(|r| r.previous_credential_id),
             usage_source: usage.source.as_db().map(|s| s.to_string()),
             client_ip: self.client_ip.clone(),
+            client_effort,
+            upstream_effort,
+            returned_thinking_mode,
+            returned_thinking_chars,
+            thinking_match,
+            stop_reason,
+            fallback_model,
+            refusal_detail,
             attempts,
         };
         store.insert(&rec);
@@ -467,6 +573,8 @@ impl Drop for RequestTracer {
 }
 
 impl TraceSink for RequestTracer {
+    fn request_id(&self) -> Option<&str> { Some(&self.trace_id) }
+
     fn on_attempt(&self, mut attempt: TraceAttempt) {
         let mut attempts = self.attempts.lock();
         // Each provider call numbers retries from zero. A web-search request can make
@@ -1012,14 +1120,121 @@ pub async fn get_models(
     .into_response()
 }
 
+/// 请求入口处对拒答回退策略的预判定结果
+enum RefusalFallbackResolution {
+    None,
+    /// 命中会话级粘性回退：请求已直接改写为回退目标模型
+    Sticky { target_model: String },
+    /// 按原模型发起请求，若触发符合条件的 CONTENT_FILTERED 则自动回退至 target_model
+    Armed {
+        manager: crate::model::refusal_fallback::RefusalFallbackManager,
+        original_model: String,
+        target_model: String,
+        conversation_id: String,
+    },
+}
+
+/// 持有原始请求的回退计划（按移动语义接管 `MessagesRequest`，正常路径零克隆）。
+struct RefusalFallbackPlan {
+    manager: crate::model::refusal_fallback::RefusalFallbackManager,
+    original_model: String,
+    target_model: String,
+    conversation_id: String,
+    payload: MessagesRequest,
+    tool_compatibility_mode: crate::model::config::ToolCompatibilityMode,
+}
+
+struct PreparedFallbackRequest {
+    request_body: String,
+    tool_name_map: std::collections::HashMap<String, String>,
+    known_tool_names: std::collections::HashSet<String>,
+    invoke_tool_schemas: super::stream::InvokeToolSchemas,
+    upstream_thinking: String,
+}
+
+impl RefusalFallbackPlan {
+    fn prepare(&mut self) -> Result<PreparedFallbackRequest, String> {
+        self.payload.model = self.target_model.clone();
+        let conversion = convert_request_with_mode(&self.payload, self.tool_compatibility_mode)
+            .map_err(|e| format!("回退模型转换请求失败: {e}"))?;
+        let invoke_tool_schemas = super::stream::invoke_tool_schemas_from_state(
+            &conversion.conversation_state,
+            &conversion.known_tool_names,
+        );
+        let upstream_thinking = conversion.upstream_thinking;
+        let kiro_request = KiroRequest {
+            conversation_state: conversion.conversation_state,
+            profile_arn: None,
+            additional_model_request_fields: conversion.additional_model_request_fields,
+        };
+        let request_body = serde_json::to_string(&kiro_request)
+            .map_err(|e| format!("回退模型序列化请求失败: {e}"))?;
+        Ok(PreparedFallbackRequest {
+            request_body,
+            tool_name_map: conversion.tool_name_map,
+            known_tool_names: conversion.known_tool_names,
+            invoke_tool_schemas,
+            upstream_thinking,
+        })
+    }
+}
+
+/// 解析本次请求的拒答回退策略：若命中会话粘性则直接改写 `payload.model` 并返回 `Sticky`；
+/// 否则若配置了回退映射则返回 `Armed`。
+fn resolve_refusal_fallback(
+    state: &AppState,
+    payload: &mut MessagesRequest,
+    original_model: &str,
+) -> RefusalFallbackResolution {
+    let Some(mgr) = state.refusal_fallback.as_ref() else {
+        return RefusalFallbackResolution::None;
+    };
+    let Some(target_model) = mgr.lookup_target_model(original_model) else {
+        return RefusalFallbackResolution::None;
+    };
+    let conversation_id = super::converter::resolve_conversation_id(payload);
+    if let Some(sticky_target) = mgr.lookup_sticky_session(&conversation_id, original_model) {
+        tracing::info!(
+            original_model = %original_model,
+            fallback_model = %sticky_target,
+            conversation_id = %conversation_id,
+            "命中会话粘性拒答回退，直接路由至回退模型"
+        );
+        payload.model = sticky_target.clone();
+        return RefusalFallbackResolution::Sticky {
+            target_model: sticky_target,
+        };
+    }
+    RefusalFallbackResolution::Armed {
+        manager: mgr.clone(),
+        original_model: original_model.to_string(),
+        target_model,
+        conversation_id,
+    }
+}
+
 /// POST /v1/messages
 ///
 /// 创建消息（对话）
 pub async fn post_messages(
     State(state): State<AppState>,
     Extension(key_ctx): Extension<KeyContext>,
-    JsonExtractor(mut payload): JsonExtractor<MessagesRequest>,
+    JsonExtractor(payload): JsonExtractor<MessagesRequest>,
 ) -> Response {
+    post_messages_with_native_reasoning(State(state), Extension(key_ctx), JsonExtractor(payload), false).await
+}
+
+/// 内部通用消息创建入口：允许调用方（如 OpenAI Chat Completions 流式适配）
+/// 在未显式启用 thinking 时也实时透传上游原生 reasoningContentEvent。
+pub(super) async fn post_messages_with_native_reasoning(
+    State(state): State<AppState>,
+    Extension(key_ctx): Extension<KeyContext>,
+    JsonExtractor(mut payload): JsonExtractor<MessagesRequest>,
+    stream_native_reasoning: bool,
+) -> Response {
+    let request_started = Instant::now();
+    let client_effort = super::converter::describe_client_effort(&payload);
+    let state = state.snapshot_tool_compatibility_mode();
     // Count the image budget on inbound to provide precise diagnostics for later context-window-full errors
     let img_stats = count_image_budget(&payload);
     tracing::info!(
@@ -1042,7 +1257,8 @@ pub async fn post_messages(
             "incoming image payload is large; if upstream rejects with CONTENT_LENGTH_EXCEEDS_THRESHOLD, reduce image count or use lower-resolution screenshots"
         );
     }
-    let hook = UsageRecordHook::from_state(&state, key_ctx.key_id, payload.model.clone());
+    let original_model = payload.model.clone();
+    let hook = UsageRecordHook::from_state(&state, key_ctx.key_id, original_model.clone());
     // 检查 KiroProvider 是否可用
     let provider = match &state.kiro_provider {
         Some(p) => p.clone(),
@@ -1060,6 +1276,10 @@ pub async fn post_messages(
         }
     };
 
+    // 检测模型名是否包含 "thinking" 后缀，若包含则覆写 thinking 配置（须在粘性回退改写 model 之前执行）
+    override_thinking_from_model_name(&mut payload);
+    let fallback_resolution = resolve_refusal_fallback(&state, &mut payload, &original_model);
+
     // 检查是否有可用凭据（无可用账号直接返回 401，避免创建 tracer 和写入日志）
     if request_has_no_credentials(&provider, &payload, key_ctx.group.as_deref()) {
         tracing::warn!(
@@ -1075,12 +1295,10 @@ pub async fn post_messages(
             )),
         ).into_response();
         let trace_id = Uuid::new_v4().to_string();
-        attach_custom_headers(&mut resp, state.custom_headers.as_ref(), &early_header_context(&trace_id, &payload.model, &key_ctx, None));
+        attach_custom_headers(&mut resp, state.custom_headers.as_ref(), &early_header_context(&trace_id, &original_model, &key_ctx, None));
         return resp;
     }
 
-    // 检测模型名是否包含 "thinking" 后缀，若包含则覆写 thinking 配置
-    override_thinking_from_model_name(&mut payload);
     warn_structured_output_with_web_search(&payload);
 
     // 检查是否为 WebSearch 请求
@@ -1088,11 +1306,11 @@ pub async fn post_messages(
         tracing::info!("检测到 WebSearch 工具，路由到 WebSearch 处理");
 
         // 估算输入 tokens
-        let input_tokens = token::count_all_tokens(
-            payload.model.clone(),
-            payload.system.clone(),
-            payload.messages.clone(),
-            payload.tools.clone(),
+        let input_tokens = token::count_all_tokens_ref(
+            &payload.model,
+            payload.system.as_deref(),
+            &payload.messages,
+            payload.tools.as_deref(),
         ) as i32;
 
         let (mut resp, outcome) = websearch::handle_websearch_request(
@@ -1119,7 +1337,7 @@ pub async fn post_messages(
         attach_custom_headers(
             &mut resp,
             state.custom_headers.as_ref(),
-            &early_header_context(&trace_id, &payload.model, &key_ctx, None),
+            &early_header_context(&trace_id, &original_model, &key_ctx, None),
         );
         return resp;
     }
@@ -1133,10 +1351,30 @@ pub async fn post_messages(
             &state,
             RequestTraceOptions {
                 key_ctx: key_ctx.clone(),
-                model: payload.model.clone(),
+                model: original_model.clone(),
                 is_stream: payload_stream,
+                started_at: request_started,
             },
         ));
+        tracer.set_client_effort(client_effort);
+        let ws_fallback = match fallback_resolution {
+            RefusalFallbackResolution::Sticky { target_model } => {
+                tracer.record_sticky_fallback(target_model);
+                None
+            }
+            RefusalFallbackResolution::Armed {
+                manager,
+                original_model,
+                target_model,
+                conversation_id,
+            } => Some(super::websearch_loop::WebSearchRefusalFallback {
+                manager,
+                original_model,
+                target_model,
+                conversation_id,
+            }),
+            RefusalFallbackResolution::None => None,
+        };
         return super::websearch_loop::run_web_search_loop(
             provider,
             payload,
@@ -1149,6 +1387,7 @@ pub async fn post_messages(
             key_ctx.key_id,
             key_ctx.billing_policy,
             state.custom_headers.clone(),
+            ws_fallback,
         )
         .await;
     }
@@ -1186,6 +1425,7 @@ pub async fn post_messages(
         &conversion_result.conversation_state,
         &conversion_result.known_tool_names,
     );
+    let upstream_thinking = conversion_result.upstream_thinking;
     let kiro_request = KiroRequest {
         conversation_state: conversion_result.conversation_state,
         profile_arn: None,
@@ -1215,11 +1455,11 @@ pub async fn post_messages(
     tracing::debug!("Kiro request body: {}", request_body);
 
     // 估算输入 tokens
-    let total_input_tokens = token::count_all_tokens(
-        payload.model.clone(),
-        payload.system.clone(),
-        payload.messages.clone(),
-        payload.tools.clone(),
+    let total_input_tokens = token::count_all_tokens_ref(
+        &payload.model,
+        payload.system.as_deref(),
+        &payload.messages,
+        payload.tools.as_deref(),
     ) as i32;
 
     // 检查是否启用了thinking
@@ -1242,9 +1482,46 @@ pub async fn post_messages(
         None => super::cache_metering::CacheUsage::default(),
     };
 
-    let model = payload.model.clone();
+    let tracer = std::sync::Arc::new(RequestTracer::new(
+        &state,
+        RequestTraceOptions {
+            key_ctx: key_ctx.clone(),
+            model: original_model.clone(),
+            is_stream: payload.stream,
+            started_at: request_started,
+        },
+    ));
+    tracer.set_thinking_request(client_effort, upstream_thinking);
+
+    // Responses reasoning requests must expose native reasoning even when the
+    // global Anthropic compatibility flag is disabled; the Responses adapter
+    // explicitly opted into it via `thinking`/`output_config`.
+    let extract_thinking =
+        (state.extract_thinking || payload.output_config.is_some()) && thinking_enabled;
+    let effective_model = payload.model.clone();
     let is_stream = payload.stream;
-    let has_output_config = payload.output_config.is_some();
+    let buffer_tool_input =
+        state.tool_compatibility_mode == crate::model::config::ToolCompatibilityMode::ClaudeCode;
+    let refusal_fallback = match fallback_resolution {
+        RefusalFallbackResolution::Sticky { target_model } => {
+            tracer.record_sticky_fallback(target_model);
+            None
+        }
+        RefusalFallbackResolution::Armed {
+            manager,
+            original_model,
+            target_model,
+            conversation_id,
+        } => Some(RefusalFallbackPlan {
+            manager,
+            original_model,
+            target_model,
+            conversation_id,
+            payload: payload.clone(),
+            tool_compatibility_mode: state.tool_compatibility_mode,
+        }),
+        RefusalFallbackResolution::None => None,
+    };
     // 工具调用被 Kiro 输出上限截断时，在代理内续写（持有原请求用于拼续写上下文）。
     let retry = Some(TruncationRetry::new(
         provider.clone(),
@@ -1255,21 +1532,15 @@ pub async fn post_messages(
 
     if is_stream {
         // 流式响应
-        let tracer = std::sync::Arc::new(RequestTracer::new(
-            &state,
-            RequestTraceOptions {
-                key_ctx: key_ctx.clone(),
-                model: model.clone(),
-                is_stream: true,
-            },
-        ));
         handle_stream_request(
             provider,
             &request_body,
-            &model,
+            &effective_model,
             total_input_tokens,
             // L7：流式与非流式一致，遵守 extractThinking 配置。
-            (state.extract_thinking || has_output_config) && thinking_enabled,
+            extract_thinking,
+            stream_native_reasoning,
+            buffer_tool_input,
             tool_name_map,
             known_tool_names,
             invoke_tool_schemas,
@@ -1281,26 +1552,14 @@ pub async fn post_messages(
             retry,
             structured_schema.clone(),
             state.custom_headers.clone(),
+            refusal_fallback,
         )
         .await
     } else {
-        // Responses reasoning requests must expose native reasoning even when the
-        // global Anthropic compatibility flag is disabled; the Responses adapter
-        // explicitly opted into it via `thinking`/`output_config`.
-        let extract_thinking =
-            (state.extract_thinking || has_output_config) && thinking_enabled;
-        let tracer = std::sync::Arc::new(RequestTracer::new(
-            &state,
-            RequestTraceOptions {
-                key_ctx: key_ctx.clone(),
-                model: model.clone(),
-                is_stream: false,
-            },
-        ));
         handle_non_stream_request(
             provider,
             &request_body,
-            &model,
+            &effective_model,
             total_input_tokens,
             extract_thinking,
             tool_name_map,
@@ -1314,18 +1573,22 @@ pub async fn post_messages(
             retry,
             structured_schema.clone(),
             state.custom_headers.clone(),
+            refusal_fallback,
         )
         .await
     }
 }
 
 /// 处理流式请求
+#[allow(clippy::too_many_arguments)]
 async fn handle_stream_request(
     provider: std::sync::Arc<crate::kiro::provider::KiroProvider>,
     request_body: &str,
     model: &str,
     input_tokens: i32,
     thinking_enabled: bool,
+    stream_native_reasoning: bool,
+    buffer_tool_input: bool,
     tool_name_map: std::collections::HashMap<String, String>,
     known_tool_names: std::collections::HashSet<String>,
     invoke_tool_schemas: super::stream::InvokeToolSchemas,
@@ -1337,6 +1600,7 @@ async fn handle_stream_request(
     retry: Option<TruncationRetry>,
     structured_schema: Option<serde_json::Value>,
     custom_headers: Option<crate::model::custom_headers::CustomHeadersManager>,
+    refusal_fallback: Option<RefusalFallbackPlan>,
 ) -> Response {
     // 调用 Kiro API（支持多凭据故障转移）
     let call_result = match provider
@@ -1368,11 +1632,7 @@ async fn handle_stream_request(
         }
     };
     tracer.mark_upstream_headers_received();
-    let response = call_result.response;
     let credential_id = call_result.credential_id;
-    // 并发位随流一起走，整条流结束（或客户端断开）才释放
-    let permit = call_result.permit;
-    let in_flight = call_result._in_flight;
 
     // 创建流处理上下文
     let mut ctx = StreamContext::new_with_thinking(
@@ -1382,6 +1642,8 @@ async fn handle_stream_request(
         tool_name_map,
         known_tool_names,
     );
+    ctx.set_stream_native_reasoning(stream_native_reasoning);
+    ctx.set_buffer_tool_input(buffer_tool_input && retry.is_some());
     ctx.set_invoke_tool_schemas(invoke_tool_schemas);
     ctx.cache_usage = cache_usage;
     ctx.billing_policy = billing_policy;
@@ -1392,16 +1654,16 @@ async fn handle_stream_request(
 
     // 创建 SSE 流
     let stream = create_sse_stream(
-        response,
-        permit,
+        call_result,
         ctx,
         initial_events,
         hook,
-        credential_id,
         tracer.clone(),
         retry,
         structured_schema.map(|schema| StructuredCollector::new(schema, model)),
-        in_flight,
+        provider,
+        group.clone(),
+        refusal_fallback,
     );
 
     // 返回 SSE 响应
@@ -1433,17 +1695,18 @@ fn create_ping_sse() -> Bytes {
 }
 
 /// 创建 SSE 事件流
+#[allow(clippy::too_many_arguments)]
 fn create_sse_stream(
-    response: reqwest::Response,
-    permit: Option<crate::kiro::concurrency::SharedPermit>,
+    call: crate::kiro::provider::KiroCallResult,
     ctx: StreamContext,
     initial_events: Vec<SseEvent>,
     hook: UsageRecordHook,
-    credential_id: u64,
     tracer: std::sync::Arc<RequestTracer>,
     retry: Option<TruncationRetry>,
     mut structured: Option<StructuredCollector>,
-    in_flight: Option<std::sync::Arc<crate::kiro::token_manager::InFlightGuard>>,
+    provider: std::sync::Arc<crate::kiro::provider::KiroProvider>,
+    group: Option<String>,
+    refusal_fallback: Option<RefusalFallbackPlan>,
 ) -> impl Stream<Item = Result<Bytes, Infallible>> {
     // 结构化输出模式：只先发 message_start，其余初始事件与后续内容缓冲到流结束再改写发出。
     let initial_events = match structured.as_mut() {
@@ -1458,12 +1721,16 @@ fn create_sse_stream(
     let initial_stream = stream::iter(sse_bytes(initial_events));
 
     // 然后处理 Kiro 响应流，同时每25秒发送 ping 保活
-    let mut settlement = StreamSettlement::new(hook, credential_id, tracer, &ctx, in_flight);
+    let permit = call.permit;
+    let body_stream = call.response.bytes_stream().boxed();
+    let decoder = EventStreamDecoder::new().with_cost_meter(call.cost_meter);
+    let mut settlement =
+        StreamSettlement::new(hook, call.credential_id, tracer, &ctx, call._in_flight);
     settlement.structured = structured;
     let live = LiveStream {
-        body_stream: response.bytes_stream().boxed(),
+        body_stream,
         ctx,
-        decoder: EventStreamDecoder::new(),
+        decoder,
         finished: false,
         ping_interval: interval(Duration::from_secs(PING_INTERVAL_SECS)),
         settlement,
@@ -1471,6 +1738,9 @@ fn create_sse_stream(
         attempt_bytes: 0,
         retry,
         permit,
+        provider,
+        group,
+        refusal_fallback,
     };
 
     let processing_stream = stream::unfold(live, |mut live| async move {
@@ -1512,8 +1782,8 @@ fn sse_bytes(events: Vec<SseEvent>) -> Vec<Result<Bytes, Infallible>> {
 
 /// 实时 Messages 流的处理状态。
 ///
-/// 一条客户端流可能对应多次上游响应：工具调用被 Kiro 输出上限截断时，
-/// 在流末尾发起续写请求（见 `truncation`），换上新的响应体继续读。
+/// 一条客户端流可能对应多次上游响应：内容过滤拒答时可无缝切换回退模型，工具调用被
+/// Kiro 输出上限截断时可在流末尾发起续写请求（见 `truncation`），换上新的响应体继续读。
 struct LiveStream {
     body_stream: futures::stream::BoxStream<'static, reqwest::Result<Bytes>>,
     ctx: StreamContext,
@@ -1526,8 +1796,11 @@ struct LiveStream {
     /// 当前这次上游响应收到的字节数
     attempt_bytes: u64,
     retry: Option<TruncationRetry>,
-    /// 当前上游响应占用的账号并发位；续写时换成新响应的，流结束随 LiveStream 一起释放。
+    /// 当前上游响应占用的账号并发位；回退或续写时换成新响应的，流结束随 LiveStream 一起释放。
     permit: Option<crate::kiro::concurrency::SharedPermit>,
+    provider: std::sync::Arc<crate::kiro::provider::KiroProvider>,
+    group: Option<String>,
+    refusal_fallback: Option<RefusalFallbackPlan>,
 }
 
 impl LiveStream {
@@ -1615,6 +1888,86 @@ impl LiveStream {
             self.ctx.state_manager.set_stop_reason("max_tokens");
         }
 
+        // 命中 CONTENT_FILTERED 且尚未输出可见正文/工具调用时，按配置无缝回退到目标模型。
+        if self.ctx.can_refusal_fallback() {
+            if let Some(mut plan) = self.refusal_fallback.take() {
+                let refusal_text = self.ctx.refusal_detail().unwrap_or_else(|| {
+                    crate::kiro::model::events::CONTENT_FILTERED_STOP_REASON.to_string()
+                });
+                match plan.prepare() {
+                    Ok(prepared) => {
+                        tracing::warn!(
+                            original_model = %plan.original_model,
+                            fallback_model = %plan.target_model,
+                            refusal = %refusal_text,
+                            "流式请求命中内容过滤拒答（未输出可见正文），自动回退至目标模型"
+                        );
+                        // 先归还当前账号并发位，避免回退调用因单账号并发为 1 自锁等待
+                        self.permit = None;
+                        match self
+                            .provider
+                            .call_api_stream(
+                                &prepared.request_body,
+                                Some(self.settlement.tracer.as_ref()),
+                                self.group.as_deref(),
+                            )
+                            .await
+                        {
+                            Ok(fb_call) => {
+                                self.decoder.finish_cost(true).await;
+                                plan.manager.record_session_fallback(
+                                    &plan.conversation_id,
+                                    &plan.original_model,
+                                    &plan.target_model,
+                                );
+                                if let Some(retry) = self.retry.as_mut() {
+                                    retry.set_model(&plan.target_model);
+                                }
+                                self.settlement.credential_id = fb_call.credential_id;
+                                self.settlement._in_flight = fb_call._in_flight;
+                                self.settlement
+                                    .tracer
+                                    .record_refusal_fallback(&plan.target_model, refusal_text);
+                                self.settlement
+                                    .tracer
+                                    .set_upstream_effort(prepared.upstream_thinking);
+                                let close_events = self.ctx.prepare_for_refusal_fallback(
+                                    plan.target_model,
+                                    prepared.tool_name_map,
+                                    prepared.known_tool_names,
+                                    prepared.invoke_tool_schemas,
+                                );
+                                let close_events = self.settlement.hold_if_structured(close_events);
+                                self.body_stream = fb_call.response.bytes_stream().boxed();
+                                self.permit = fb_call.permit;
+                                self.decoder =
+                                    EventStreamDecoder::new().with_cost_meter(fb_call.cost_meter);
+                                self.attempt_bytes = 0;
+                                return sse_bytes(close_events);
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    fallback_model = %plan.target_model,
+                                    error = %err,
+                                    "拒答自动回退调用上游失败，保留原始拒答响应"
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            fallback_model = %plan.target_model,
+                            error = %err,
+                            "拒答自动回退构造请求失败，保留原始拒答响应"
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(detail) = self.ctx.refusal_detail() {
+            self.settlement.tracer.set_refusal_detail(detail);
+        }
+
         let mut events = self.ctx.flush_buffered_output();
         if let Some(truncated) = self.ctx.truncated_tool_call() {
             if let Some(retry) = self.retry.as_mut() {
@@ -1630,12 +1983,15 @@ impl LiveStream {
                     )
                     .await
                 {
+                    self.decoder.finish_cost(true).await;
                     self.mark_first_content(&events);
                     self.ctx.prepare_for_retry();
+                    self.settlement.credential_id = call.credential_id;
+                    self.settlement._in_flight = call._in_flight;
                     self.settlement.update(&self.ctx, self.sent_bytes);
                     self.body_stream = call.response.bytes_stream().boxed();
                     self.permit = call.permit;
-                    self.decoder = EventStreamDecoder::new();
+                    self.decoder = EventStreamDecoder::new().with_cost_meter(call.cost_meter);
                     self.attempt_bytes = 0;
                     let events = self.settlement.hold_if_structured(events);
                     return sse_bytes(events);
@@ -1644,13 +2000,22 @@ impl LiveStream {
         }
 
         // 流结束，发送最终事件（generate_final_events 内部会 finish()
-        // 累积器，据此判定是否有非法工具调用 JSON；截断的调用已被丢弃）。
+        // 累积器，据此判定是否有非法 / 半截工具调用 JSON）。
+        self.decoder.finish_cost(true).await;
         events.extend(self.ctx.generate_final_events());
         let events = self.settlement.finish_structured(events);
         self.settlement.tracer.mark_first_content(&events);
         self.settlement.update(&self.ctx, self.sent_bytes);
-        if let Some(message) = self.ctx.tool_json_error_message() {
-            // 工具调用 JSON 非法：实时流已回 200，无法改状态码，
+        if let Some(message) = self.ctx.tool_stream_refusal_message() {
+            self.settlement.finish(
+                "error",
+                "interrupted",
+                Some("upstream_refusal"),
+                Some(message),
+                None,
+            );
+        } else if let Some(message) = self.ctx.tool_json_error_message() {
+            // 工具调用 JSON 非法或流中截断：实时流已回 200，无法改状态码，
             // 只能记 error 并让 generate_final_events 补发的 `error` 事件透传给客户端。
             self.settlement.finish(
                 "error",
@@ -1773,6 +2138,9 @@ impl StreamSettlement {
         self.outcome = ctx.billing();
         self.source = stream_usage_source(ctx);
         self.sent_bytes = sent_bytes;
+        let (mode, chars) = ctx.returned_thinking();
+        self.tracer.set_returned_thinking(mode, chars);
+        self.tracer.set_stop_reason(ctx.final_stop_reason());
     }
 
     fn trace_usage(&self) -> TraceUsage {
@@ -1844,11 +2212,13 @@ pub(crate) fn new_non_stream_request_tracer(
             key_ctx,
             model,
             is_stream: false,
+            started_at: Instant::now(),
         },
     ))
 }
 
 /// 处理非流式请求
+#[allow(clippy::too_many_arguments)]
 async fn handle_non_stream_request(
     provider: std::sync::Arc<crate::kiro::provider::KiroProvider>,
     request_body: &str,
@@ -1868,29 +2238,30 @@ async fn handle_non_stream_request(
     retry: Option<TruncationRetry>,
     structured_schema: Option<serde_json::Value>,
     custom_headers: Option<crate::model::custom_headers::CustomHeadersManager>,
+    refusal_fallback: Option<RefusalFallbackPlan>,
 ) -> Response {
-    // L11：与流式同一套 `<invoke>` 文本识别规则（H2）。
-    let reclaim_name_map = tool_name_map.clone();
-    let (mut resp, credential_id) = match execute_non_stream_request(
+    let (mut resp, credential_id) = match execute_non_stream_request_inner(
         provider,
         request_body,
         model,
         input_tokens,
         thinking_enabled,
         tool_name_map,
+        invoke_tool_schemas,
         hook,
         cache_usage,
         billing_policy,
         tracer.clone(),
         group.clone(),
         retry,
+        refusal_fallback,
     )
     .await
     {
-        Ok((mut response_body, credential_id)) => {
-            reclaim_trailing_invoke_text(&mut response_body, &invoke_tool_schemas, &reclaim_name_map);
+        Ok((mut response_body, credential_id, reclaim_name_map, effective_invoke_schemas, effective_model)) => {
+            reclaim_trailing_invoke_text(&mut response_body, &effective_invoke_schemas, &reclaim_name_map);
             if let Some(schema) = &structured_schema {
-                rewrite_message_json(&mut response_body, schema, model);
+                rewrite_message_json(&mut response_body, schema, &effective_model);
             }
             ((StatusCode::OK, Json(response_body)).into_response(), Some(credential_id))
         }
@@ -2091,6 +2462,7 @@ struct NonStreamAttempt {
     native_thinking_signature: Option<String>,
     native_redacted_thinking: Vec<String>,
     tool_uses: Vec<serde_json::Value>,
+    has_tool_use: bool,
     stop_reason: String,
     /// 上游 metadataEvent.stopReason（大写），收尾时映射到 Anthropic stop_reason。
     native_stop_reason: Option<String>,
@@ -2111,9 +2483,9 @@ struct NonStreamAttempt {
     /// 非法 JSON 显式暴露为错误（返回 502）；半截 JSON 先尝试续写，不行再丢弃。
     tool_accumulator: super::stream::ToolJsonAccumulator,
     tool_json_error: Option<super::stream::ToolJsonAccumulatorError>,
-    /// 上游内容过滤拒答：拦截后只剩 reasoning，必须显式标成 refusal，
+    /// 上游内容过滤拒答详情：拦截后只剩 reasoning，必须显式标成 refusal，
     /// 否则会被当成正常 end_turn 的空响应返回。
-    refused: bool,
+    refusal_info: Option<crate::kiro::model::events::Refusal>,
 }
 
 impl NonStreamAttempt {
@@ -2124,6 +2496,7 @@ impl NonStreamAttempt {
             native_thinking_signature: None,
             native_redacted_thinking: Vec::new(),
             tool_uses: Vec::new(),
+            has_tool_use: false,
             stop_reason: "end_turn".to_string(),
             native_stop_reason: None,
             context_window_full: false,
@@ -2133,8 +2506,12 @@ impl NonStreamAttempt {
             metering: None,
             tool_accumulator: super::stream::ToolJsonAccumulator::new(),
             tool_json_error: None,
-            refused: false,
+            refusal_info: None,
         }
+    }
+
+    fn refused(&self) -> bool {
+        self.refusal_info.is_some()
     }
 
     /// 本次响应里被输出上限截断、可以续写的工具调用。已经有完整的工具调用、
@@ -2143,7 +2520,7 @@ impl NonStreamAttempt {
         &self,
         tool_name_map: &std::collections::HashMap<String, String>,
     ) -> Option<super::truncation::TruncatedToolCall> {
-        if self.refused
+        if self.refused()
             || self.tool_json_error.is_some()
             || !self.tool_uses.is_empty()
             || self.context_window_full
@@ -2173,12 +2550,13 @@ impl NonStreamAttempt {
     /// 输入侧用量以首次请求为准，输出与计费累加。
     fn absorb_continuation(&mut self, next: NonStreamAttempt) {
         self.tool_uses = next.tool_uses;
+        self.has_tool_use = next.has_tool_use;
         self.stop_reason = next.stop_reason;
         self.native_stop_reason = next.native_stop_reason;
         self.context_window_full = next.context_window_full;
         self.tool_accumulator = next.tool_accumulator;
         self.tool_json_error = next.tool_json_error;
-        self.refused = next.refused;
+        self.refusal_info = next.refusal_info;
         if let (Some(usage), Some(next_usage)) =
             (self.provider_token_usage.as_mut(), next.provider_token_usage)
         {
@@ -2196,13 +2574,14 @@ impl NonStreamAttempt {
 /// 由调用方决定如何收尾。
 async fn read_non_stream_attempt(
     response: reqwest::Response,
+    cost_meter: Option<crate::admin::costs::CallMeter>,
     model: &str,
     tool_name_map: &std::collections::HashMap<String, String>,
 ) -> Result<NonStreamAttempt, (String, StreamFailure)> {
     let malformed =
         |e: String| (e, StreamFailure::interrupted("malformed event frame from upstream"));
     let mut body_stream = response.bytes_stream();
-    let mut decoder = EventStreamDecoder::new();
+    let mut decoder = EventStreamDecoder::new().with_cost_meter(cost_meter);
     let mut received_data = false;
     let mut attempt = NonStreamAttempt::new();
     while let Some(chunk) = body_stream.next().await {
@@ -2240,6 +2619,7 @@ async fn read_non_stream_attempt(
                     }
                 }
                 Event::ToolUse(tool_use) => {
+                    attempt.has_tool_use = true;
                     match attempt.tool_accumulator.push(&tool_use, tool_name_map) {
                         Ok(Some(completed)) => {
                             attempt.tool_uses.push(completed.to_anthropic_block());
@@ -2267,9 +2647,12 @@ async fn read_non_stream_attempt(
                         // 单条 provider 流内是最终快照，重复事件取最后一份。
                         attempt.provider_token_usage = Some(usage);
                     }
-                    if let Some(refusal) = metadata.content_filter_refusal() {
-                        tracing::warn!("上游内容过滤拒答: {}", refusal);
-                        attempt.refused = true;
+                    if let Some(info) = metadata.content_filter_refusal_info() {
+                        tracing::warn!(
+                            "上游内容过滤拒答: {}",
+                            crate::kiro::model::events::MetadataEvent::format_refusal_detail(&info)
+                        );
+                        attempt.refusal_info = Some(info);
                     }
                 }
                 Event::ContextUsage(context_usage) => {
@@ -2322,9 +2705,11 @@ async fn read_non_stream_attempt(
             StreamFailure::interrupted("upstream ended with an incomplete event frame"),
         ));
     }
+    decoder.finish_cost(true).await;
     Ok(attempt)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_non_stream_request(
     provider: std::sync::Arc<crate::kiro::provider::KiroProvider>,
     request_body: &str,
@@ -2337,38 +2722,99 @@ pub(crate) async fn execute_non_stream_request(
     billing_policy: super::billing::BillingPolicy,
     tracer: std::sync::Arc<RequestTracer>,
     group: Option<String>,
-    mut retry: Option<TruncationRetry>,
+    retry: Option<TruncationRetry>,
 ) -> Result<(serde_json::Value, u64), NonStreamExecutionError> {
-    // 调用 Kiro API（支持多凭据故障转移）
-    let call_result = match provider
-        .call_api(request_body, Some(tracer.as_ref()), group.as_deref())
-        .await
-    {
-        Ok(resp) => resp,
-        Err(e) => {
-            if is_no_available_credentials_error(&e) {
-                tracer.discard();
-            } else {
-                hook.record(0, input_tokens, 0, 0, 0, 0.0, "error");
-                tracer.finalize(
-                    "error",
-                    last_attempt_outcome(&tracer),
-                    Some(&format!("{e:#}")),
-                    None,
-                    TraceUsage::zero(),
-                );
-            }
-            return Err(NonStreamExecutionError::Provider(e));
-        }
-    };
-    tracer.mark_upstream_headers_received();
-    let credential_id = call_result.credential_id;
+    execute_non_stream_request_inner(
+        provider,
+        request_body,
+        model,
+        input_tokens,
+        thinking_enabled,
+        tool_name_map,
+        super::stream::InvokeToolSchemas::new(),
+        hook,
+        cache_usage,
+        billing_policy,
+        tracer,
+        group,
+        retry,
+        None,
+    )
+    .await
+    .map(|(body, cred_id, _, _, _)| (body, cred_id))
+}
 
-    let first_read = read_non_stream_attempt(call_result.response, model, &tool_name_map).await;
-    // 响应体已读完：归还账号并发位，续写请求会重新占位
-    drop(call_result.permit);
-    let mut result =
-        match first_read {
+#[allow(clippy::too_many_arguments)]
+async fn execute_non_stream_request_inner(
+    provider: std::sync::Arc<crate::kiro::provider::KiroProvider>,
+    initial_request_body: &str,
+    initial_model: &str,
+    input_tokens: i32,
+    thinking_enabled: bool,
+    initial_tool_name_map: std::collections::HashMap<String, String>,
+    initial_invoke_tool_schemas: super::stream::InvokeToolSchemas,
+    hook: UsageRecordHook,
+    cache_usage: super::cache_metering::CacheUsage,
+    billing_policy: super::billing::BillingPolicy,
+    tracer: std::sync::Arc<RequestTracer>,
+    group: Option<String>,
+    mut retry: Option<TruncationRetry>,
+    mut refusal_fallback: Option<RefusalFallbackPlan>,
+) -> Result<
+    (
+        serde_json::Value,
+        u64,
+        std::collections::HashMap<String, String>,
+        super::stream::InvokeToolSchemas,
+        String,
+    ),
+    NonStreamExecutionError,
+> {
+    let mut current_body = initial_request_body.to_string();
+    let mut current_model = initial_model.to_string();
+    let mut current_tool_name_map = initial_tool_name_map;
+    let mut current_invoke_tool_schemas = initial_invoke_tool_schemas;
+    let mut accumulated_credits: f64 = 0.0;
+
+    loop {
+        let request_body = current_body.as_str();
+        let model = current_model.as_str();
+        let tool_name_map = &current_tool_name_map;
+        // 调用 Kiro API（支持多凭据故障转移）
+        let call_result = match provider
+            .call_api(request_body, Some(tracer.as_ref()), group.as_deref())
+            .await
+        {
+            Ok(resp) => resp,
+            Err(e) => {
+                if is_no_available_credentials_error(&e) {
+                    tracer.discard();
+                } else {
+                    hook.record(0, input_tokens, 0, 0, 0, 0.0, "error");
+                    tracer.finalize(
+                        "error",
+                        last_attempt_outcome(&tracer),
+                        Some(&format!("{e:#}")),
+                        None,
+                        TraceUsage::zero(),
+                    );
+                }
+                return Err(NonStreamExecutionError::Provider(e));
+            }
+        };
+        tracer.mark_upstream_headers_received();
+        let credential_id = call_result.credential_id;
+
+        let first_read = read_non_stream_attempt(
+            call_result.response,
+            call_result.cost_meter,
+            model,
+            tool_name_map,
+        )
+        .await;
+        // 响应体已读完：归还账号并发位，回退或续写请求会重新占位
+        drop(call_result.permit);
+        let mut result = match first_read {
             Ok(attempt) => attempt,
             Err((error, failure)) => {
                 return Err(non_stream_read_failure(
@@ -2381,227 +2827,344 @@ pub(crate) async fn execute_non_stream_request(
                 ));
             }
         };
+        result.credits += accumulated_credits;
 
-    // 工具调用被 Kiro 输出上限截断：在代理内让上游分段重发，
-    // 续写的正文接在同一条回复后面（见 `truncation`）。
-    let mut continuations: Vec<String> = Vec::new();
-    while let Some(retry) = retry.as_mut() {
-        let Some(truncated) = result.truncated_tool_call(&tool_name_map) else {
-            break;
-        };
-        let partial_text = match continuations.last() {
-            Some(text) => text.clone(),
-            None => result.visible_text(thinking_enabled),
-        };
-        let Some(call) = retry
-            .resume(&truncated, &partial_text, false, Some(tracer.as_ref()))
-            .await
-        else {
-            break;
-        };
-        let read = read_non_stream_attempt(call.response, model, &tool_name_map).await;
-        drop(call.permit);
-        match read {
-            Ok(next) => {
-                continuations.push(crate::kiro::model::events::strip_tool_use_xml_leaks(
-                    &next.text,
-                ));
-                result.absorb_continuation(next);
+        // 非流式路径尚未向客户端发送任何字节：若命中允许回退的 CONTENT_FILTERED 且未产出可见正文/工具，
+        // 自动切换目标模型重跑一次。
+        if result.refused() && result.text.trim().is_empty() && !result.has_tool_use {
+            let category = result
+                .refusal_info
+                .as_ref()
+                .and_then(|r| r.category.as_deref());
+            if crate::model::refusal_fallback::RefusalFallbackManager::is_fallback_eligible_category(
+                category,
+            ) {
+                if let Some(mut plan) = refusal_fallback.take() {
+                    let refusal_text = result
+                        .refusal_info
+                        .as_ref()
+                        .map(crate::kiro::model::events::MetadataEvent::format_refusal_detail)
+                        .unwrap_or_else(|| {
+                            crate::kiro::model::events::CONTENT_FILTERED_STOP_REASON.to_string()
+                        });
+                    match plan.prepare() {
+                        Ok(prepared) => {
+                            tracing::warn!(
+                                original_model = %plan.original_model,
+                                fallback_model = %plan.target_model,
+                                refusal = %refusal_text,
+                                "非流式请求命中内容过滤拒答，自动回退至目标模型重试"
+                            );
+                            plan.manager.record_session_fallback(
+                                &plan.conversation_id,
+                                &plan.original_model,
+                                &plan.target_model,
+                            );
+                            if let Some(r) = retry.as_mut() {
+                                r.set_model(&plan.target_model);
+                            }
+                            tracer.record_refusal_fallback(&plan.target_model, refusal_text);
+                            tracer.set_upstream_effort(prepared.upstream_thinking);
+                            accumulated_credits = result.credits;
+                            current_body = prepared.request_body;
+                            current_model = plan.target_model;
+                            current_tool_name_map = prepared.tool_name_map;
+                            current_invoke_tool_schemas = prepared.invoke_tool_schemas;
+                            continue;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                fallback_model = %plan.target_model,
+                                error = %err,
+                                "非流式拒答回退构造请求失败，保留原始拒答响应"
+                            );
+                        }
+                    }
+                }
             }
-            Err((error, _)) => {
-                // 续写失败：之前的内容照常返回，半截的调用在下面被丢弃并按 max_tokens 收尾。
-                tracing::warn!(error, "truncation retry response failed");
+        }
+
+        // 工具调用被 Kiro 输出上限截断：在代理内让上游分段重发，
+        // 续写的正文接在同一条回复后面（见 `truncation`）。
+        let mut continuations: Vec<String> = Vec::new();
+        while let Some(retry) = retry.as_mut() {
+            let Some(truncated) = result.truncated_tool_call(tool_name_map) else {
                 break;
-            }
-        }
-    }
-    let NonStreamAttempt {
-        text: text_content,
-        native_thinking,
-        native_thinking_signature,
-        native_redacted_thinking,
-        mut tool_uses,
-        mut stop_reason,
-        native_stop_reason,
-        context_window_full,
-        context_input_tokens,
-        provider_token_usage,
-        credits,
-        metering,
-        mut tool_accumulator,
-        mut tool_json_error,
-        refused,
-    } = result;
-
-    // 收尾：无参工具的 0 字节滞留缓冲在此还原为 {} 补进 content；累积了非空内容
-    // 却从未收到 stop=true 的（上游在参数写到一半时截断、且已无法续写）丢弃该调用，
-    // 没有其他工具调用时按 max_tokens 收尾，由客户端决定是否继续。
-    // 已有错误则保持不变。
-    if refused {
-        // A filter refusal can cut off tool arguments. Do not recover pending
-        // calls or replace the authoritative refusal with their JSON errors.
-        tool_json_error = None;
-    } else if tool_json_error.is_none() {
-        match tool_accumulator.finish(&tool_name_map) {
-            Ok(recovered) => {
-                for completed in recovered {
-                    tool_uses.push(completed.to_anthropic_block());
+            };
+            let partial_text = match continuations.last() {
+                Some(text) => text.clone(),
+                None => result.visible_text(thinking_enabled),
+            };
+            let Some(call) = retry
+                .resume(&truncated, &partial_text, false, Some(tracer.as_ref()))
+                .await
+            else {
+                break;
+            };
+            let read =
+                read_non_stream_attempt(call.response, call.cost_meter, model, tool_name_map).await;
+            drop(call.permit);
+            match read {
+                Ok(next) => {
+                    continuations.push(crate::kiro::model::events::strip_tool_use_xml_leaks(
+                        &next.text,
+                    ));
+                    result.absorb_continuation(next);
+                }
+                Err((error, _)) => {
+                    // 续写失败：之前的内容照常返回，半截的调用在下面被丢弃并按 max_tokens 收尾。
+                    tracing::warn!(error, "truncation retry response failed");
+                    break;
                 }
             }
-            Err(e @ super::stream::ToolJsonAccumulatorError::IncompleteJson { .. }) => {
-                tracing::warn!("{}", e);
-                if tool_uses.is_empty() && stop_reason == "end_turn" {
-                    stop_reason = "max_tokens".to_string();
+        }
+
+        let refused = result.refused();
+        let NonStreamAttempt {
+            text: text_content,
+            native_thinking,
+            native_thinking_signature,
+            native_redacted_thinking,
+            mut tool_uses,
+            has_tool_use: _,
+            mut stop_reason,
+            native_stop_reason,
+            context_window_full,
+            context_input_tokens,
+            provider_token_usage,
+            credits,
+            metering,
+            mut tool_accumulator,
+            mut tool_json_error,
+            refusal_info,
+        } = result;
+
+        // 收尾：无参工具的 0 字节滞留缓冲在此还原为 {} 补进 content；累积了非空内容
+        // 却从未收到 stop=true 的（上游在参数写到一半时截断、且已无法续写）丢弃该调用，
+        // 没有其他工具调用时按 max_tokens 收尾，由客户端决定是否继续。
+        // 已有错误则保持不变。
+        if refused {
+            // A filter refusal can cut off tool arguments. Do not recover pending
+            // calls or replace the authoritative refusal with their JSON errors.
+            tool_json_error = None;
+        } else if tool_json_error.is_none() {
+            match tool_accumulator.finish(tool_name_map) {
+                Ok(recovered) => {
+                    for completed in recovered {
+                        tool_uses.push(completed.to_anthropic_block());
+                    }
+                }
+                Err(e @ super::stream::ToolJsonAccumulatorError::IncompleteJson { .. }) => {
+                    tracing::warn!("{}", e);
+                    if tool_uses.is_empty() && stop_reason == "end_turn" {
+                        stop_reason = "max_tokens".to_string();
+                    }
+                }
+                Err(e) => {
+                    tracing::error!("{}", e);
+                    tool_json_error = Some(e);
                 }
             }
-            Err(e) => {
-                tracing::error!("{}", e);
-                tool_json_error = Some(e);
-            }
         }
-    }
 
-    // 工具调用 JSON 非法：非流式路径尚未发送任何字节，直接回 502，
-    // 明确暴露上游问题，而不是把无法解析的参数当成完整调用返回。
-    if let Some(err) = tool_json_error {
-        let message = err.message();
-        if let Some(usage) = provider_token_usage {
-            let outcome = super::billing::settle(
-                &billing_policy,
-                &hook.billing_prices,
-                model,
-                usage,
-                credits,
-            );
-            hook.record_outcome(credential_id, &outcome, "error");
-            tracer.finalize(
-                "error",
-                Some(outcome::BAD_REQUEST),
-                Some(&message),
-                None,
-                TraceUsage::from_outcome(&outcome, UsageSource::Provider),
-            );
+        // 工具调用 JSON 非法：非流式路径尚未发送任何字节，直接回 502，
+        // 明确暴露上游问题，而不是把无法解析的参数当成完整调用返回。
+        if let Some(err) = tool_json_error {
+            let message = err.message();
+            if let Some(usage) = provider_token_usage {
+                let outcome = super::billing::settle(
+                    &billing_policy,
+                    &hook.billing_prices,
+                    model,
+                    usage,
+                    credits,
+                );
+                hook.record_outcome(credential_id, &outcome, "error");
+                tracer.finalize(
+                    "error",
+                    Some(outcome::BAD_REQUEST),
+                    Some(&message),
+                    None,
+                    TraceUsage::from_outcome(&outcome, UsageSource::Provider),
+                );
+            } else {
+                // metadata 缺失时保留原有错误口径，不把不完整工具输出估算成已消费量。
+                hook.record(credential_id, input_tokens, 0, 0, 0, 0.0, "error");
+                tracer.finalize(
+                    "error",
+                    Some(outcome::BAD_REQUEST),
+                    Some(&message),
+                    None,
+                    TraceUsage::zero(),
+                );
+            }
+            return Err(NonStreamExecutionError::Response(
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(ErrorResponse::new("upstream_tool_json_error", message)),
+                )
+                    .into_response(),
+            ));
+        }
+
+        // 剥离混入文本的字面 <tool_use> XML 泄漏（非流式：整段文本已就绪，一次性剥离）。
+        let text_content = crate::kiro::model::events::strip_tool_use_xml_leaks(&text_content);
+
+        let native_thinking_chars = native_thinking.chars().count() as u64;
+        let native_redacted_chars: u64 = native_redacted_thinking
+            .iter()
+            .map(|s| s.chars().count() as u64)
+            .sum();
+
+        // 构建响应内容
+        let mut content = build_non_stream_content(
+            thinking_enabled,
+            text_content,
+            native_thinking,
+            native_thinking_signature,
+            native_redacted_thinking,
+        );
+        let (returned_thinking_mode, returned_thinking_chars) = {
+            use crate::admin::trace_db::returned_thinking_mode as rtm;
+            if thinking_enabled {
+                if native_thinking_chars > 0 {
+                    (rtm::NATIVE, native_thinking_chars + native_redacted_chars)
+                } else if native_redacted_chars > 0 {
+                    let tag_chars: u64 = content
+                        .iter()
+                        .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("thinking"))
+                        .filter_map(|b| b.get("thinking").and_then(|v| v.as_str()))
+                        .map(|s| s.chars().count() as u64)
+                        .sum();
+                    (rtm::REDACTED, native_redacted_chars + tag_chars)
+                } else {
+                    let tag_chars: u64 = content
+                        .iter()
+                        .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("thinking"))
+                        .filter_map(|b| b.get("thinking").and_then(|v| v.as_str()))
+                        .map(|s| s.chars().count() as u64)
+                        .sum();
+                    if tag_chars > 0 {
+                        (rtm::TAG, tag_chars)
+                    } else {
+                        (rtm::NONE, 0)
+                    }
+                }
+            } else if native_thinking_chars > 0 || native_redacted_chars > 0 {
+                (rtm::SUPPRESSED, native_thinking_chars + native_redacted_chars)
+            } else {
+                (rtm::NONE, 0)
+            }
+        };
+        for continuation in &continuations {
+            append_non_stream_text(&mut content, continuation);
+        }
+        // 末尾文本里的字面 <invoke> 由 handle_non_stream_request 按 H2 规则捞回。
+        content.extend(tool_uses);
+
+        // 确定 stop_reason：拒答是终态，优先于同流内的 max_tokens / 上下文溢出 / tool_use。
+        // 上游明确给出 stopReason 时以它为准；没有原生信号时 contextUsage 100% 回退为上下文溢出。
+        let has_tool_use = content.iter().any(|block| block["type"] == "tool_use");
+        if refused {
+            stop_reason = super::stream::REFUSAL_STOP_REASON.to_string();
         } else {
-            // metadata 缺失时保留原有错误口径，不把不完整工具输出估算成已消费量。
-            hook.record(credential_id, input_tokens, 0, 0, 0, 0.0, "error");
-            tracer.finalize(
-                "error",
-                Some(outcome::BAD_REQUEST),
-                Some(&message),
-                None,
-                TraceUsage::zero(),
-            );
+            match native_stop_reason.as_deref() {
+                Some("MAX_TOKENS") => stop_reason = "max_tokens".to_string(),
+                Some("MODEL_CONTEXT_WINDOW_EXCEEDED") => {
+                    stop_reason = "model_context_window_exceeded".to_string()
+                }
+                Some("STOP_SEQUENCE") => stop_reason = "stop_sequence".to_string(),
+                None if context_window_full && stop_reason == "end_turn" => {
+                    stop_reason = "model_context_window_exceeded".to_string();
+                }
+                _ => {}
+            }
+            if has_tool_use && stop_reason == "end_turn" {
+                stop_reason = "tool_use".to_string();
+            }
         }
-        return Err(NonStreamExecutionError::Response(
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(ErrorResponse::new("upstream_tool_json_error", message)),
-            )
-                .into_response(),
+
+        // provider 未下发 metadataEvent 时才使用本地输出估算。
+        let fallback_output_tokens = token::estimate_output_tokens(&content);
+        let raw_usage = resolve_raw_non_stream_usage(
+            input_tokens,
+            context_input_tokens,
+            fallback_output_tokens,
+            cache_usage,
+            provider_token_usage,
+        );
+        // 一次结算：响应、用量统计、trace 共用同一份计费后结果。
+        let outcome = super::billing::settle(
+            &billing_policy,
+            &hook.billing_prices,
+            model,
+            raw_usage,
+            credits,
+        );
+        let billed = outcome.billed;
+
+        // 构建 Anthropic 响应
+        let mut usage_json = json!({
+            "input_tokens": billed.uncached_input_tokens,
+            "output_tokens": billed.output_tokens,
+            "cache_creation_input_tokens": billed.cache_write_input_tokens,
+            "cache_read_input_tokens": billed.cache_read_input_tokens
+        });
+        // 按 TTL 拆分的缓存写入量，下游按 5m / 1h 分别计价。
+        let creation_ttl = cache_usage.split_creation_ttl(billed.cache_write_input_tokens);
+        usage_json["cache_creation"] = json!({
+            "ephemeral_5m_input_tokens": creation_ttl.ephemeral_5m_input_tokens,
+            "ephemeral_1h_input_tokens": creation_ttl.ephemeral_1h_input_tokens
+        });
+        // 上游 meteringEvent 的 credit_* 字段（只在收到过 meteringEvent 时追加），
+        // 用量换成计费后 credit。
+        if let Some(m) = &metering {
+            usage_json["credit_usage"] = json!(outcome.billed_credits);
+            usage_json["credit_unit"] = json!(m.unit);
+            usage_json["credit_unit_plural"] = json!(m.unit_plural);
+        }
+        let mut response_body = json!({
+            "id": super::ids::message_id(),
+            "type": "message",
+            "role": "assistant",
+            "content": content,
+            "model": model,
+            "stop_reason": stop_reason,
+            "stop_sequence": null,
+            "usage": usage_json
+        });
+        if let Some(ref info) = refusal_info {
+            tracer.set_refusal_detail(
+                crate::kiro::model::events::MetadataEvent::format_refusal_detail(info),
+            );
+            if let Some(details) =
+                crate::kiro::model::events::MetadataEvent::anthropic_stop_details(info)
+            {
+                response_body["stop_details"] = details;
+            }
+        }
+
+        hook.record_outcome(credential_id, &outcome, "success");
+        tracer.set_returned_thinking(returned_thinking_mode, returned_thinking_chars);
+        tracer.set_stop_reason(&stop_reason);
+        tracer.finalize(
+            "success",
+            None,
+            None,
+            None,
+            TraceUsage::from_outcome(
+                &outcome,
+                UsageSource::resolve(provider_token_usage.is_some(), &cache_usage),
+            ),
+        );
+        return Ok((
+            response_body,
+            credential_id,
+            current_tool_name_map,
+            current_invoke_tool_schemas,
+            current_model,
         ));
     }
-
-    // 剥离混入文本的字面 <tool_use> XML 泄漏（非流式：整段文本已就绪，一次性剥离）。
-    let text_content = crate::kiro::model::events::strip_tool_use_xml_leaks(&text_content);
-
-    // 构建响应内容
-    let mut content = build_non_stream_content(
-        thinking_enabled,
-        text_content,
-        native_thinking,
-        native_thinking_signature,
-        native_redacted_thinking,
-    );
-    for continuation in &continuations {
-        append_non_stream_text(&mut content, continuation);
-    }
-    // 末尾文本里的字面 <invoke> 由 handle_non_stream_request 按 H2 规则捞回。
-    content.extend(tool_uses);
-
-    // 确定 stop_reason：拒答是终态，优先于同流内的 max_tokens / 上下文溢出 / tool_use。
-    // 上游明确给出 stopReason 时以它为准；没有原生信号时 contextUsage 100% 回退为上下文溢出。
-    let has_tool_use = content.iter().any(|block| block["type"] == "tool_use");
-    if refused {
-        stop_reason = super::stream::REFUSAL_STOP_REASON.to_string();
-    } else {
-        match native_stop_reason.as_deref() {
-            Some("MAX_TOKENS") => stop_reason = "max_tokens".to_string(),
-            Some("MODEL_CONTEXT_WINDOW_EXCEEDED") => {
-                stop_reason = "model_context_window_exceeded".to_string()
-            }
-            Some("STOP_SEQUENCE") => stop_reason = "stop_sequence".to_string(),
-            None if context_window_full && stop_reason == "end_turn" => {
-                stop_reason = "model_context_window_exceeded".to_string();
-            }
-            _ => {}
-        }
-        if has_tool_use && stop_reason == "end_turn" {
-            stop_reason = "tool_use".to_string();
-        }
-    }
-
-    // provider 未下发 metadataEvent 时才使用本地输出估算。
-    let fallback_output_tokens = token::estimate_output_tokens(&content);
-    let raw_usage = resolve_raw_non_stream_usage(
-        input_tokens,
-        context_input_tokens,
-        fallback_output_tokens,
-        cache_usage,
-        provider_token_usage,
-    );
-    // 一次结算：响应、用量统计、trace 共用同一份计费后结果。
-    let outcome = super::billing::settle(
-        &billing_policy,
-        &hook.billing_prices,
-        model,
-        raw_usage,
-        credits,
-    );
-    let billed = outcome.billed;
-
-    // 构建 Anthropic 响应
-    let mut usage_json = json!({
-        "input_tokens": billed.uncached_input_tokens,
-        "output_tokens": billed.output_tokens,
-        "cache_creation_input_tokens": billed.cache_write_input_tokens,
-        "cache_read_input_tokens": billed.cache_read_input_tokens
-    });
-    // 按 TTL 拆分的缓存写入量，下游按 5m / 1h 分别计价。
-    let creation_ttl = cache_usage.split_creation_ttl(billed.cache_write_input_tokens);
-    usage_json["cache_creation"] = json!({
-        "ephemeral_5m_input_tokens": creation_ttl.ephemeral_5m_input_tokens,
-        "ephemeral_1h_input_tokens": creation_ttl.ephemeral_1h_input_tokens
-    });
-    // 上游 meteringEvent 的 credit_* 字段（只在收到过 meteringEvent 时追加），
-    // 用量换成计费后 credit。
-    if let Some(m) = &metering {
-        usage_json["credit_usage"] = json!(outcome.billed_credits);
-        usage_json["credit_unit"] = json!(m.unit);
-        usage_json["credit_unit_plural"] = json!(m.unit_plural);
-    }
-    let response_body = json!({
-        "id": super::ids::message_id(),
-        "type": "message",
-        "role": "assistant",
-        "content": content,
-        "model": model,
-        "stop_reason": stop_reason,
-        "stop_sequence": null,
-        "usage": usage_json
-    });
-
-    hook.record_outcome(credential_id, &outcome, "success");
-    tracer.finalize(
-        "success",
-        None,
-        None,
-        None,
-        TraceUsage::from_outcome(
-            &outcome,
-            UsageSource::resolve(provider_token_usage.is_some(), &cache_usage),
-        ),
-    );
-    Ok((response_body, credential_id))
 }
 
 fn build_non_stream_content(
@@ -2661,12 +3224,10 @@ fn build_non_stream_content(
             "type": "text",
             "text": text_content
         }));
-    } else if has_native_thinking {
-        content.push(json!({
-            "type": "text",
-            "text": native_thinking
-        }));
     }
+    // Native reasoning must never be relabeled as ordinary text. When thinking
+    // is disabled and there is no visible output, preserve the empty content
+    // response (tool blocks are appended by the caller).
     content
 }
 
@@ -2786,6 +3347,9 @@ pub async fn post_messages_cc(
     Extension(key_ctx): Extension<KeyContext>,
     JsonExtractor(mut payload): JsonExtractor<MessagesRequest>,
 ) -> Response {
+    let request_started = Instant::now();
+    let client_effort = super::converter::describe_client_effort(&payload);
+    let state = state.snapshot_tool_compatibility_mode();
     tracing::info!(
         model = %payload.model,
         max_tokens = %payload.max_tokens,
@@ -2796,7 +3360,8 @@ pub async fn post_messages_cc(
     if let Err(error) = validate_max_tokens(payload.max_tokens) {
         return (StatusCode::BAD_REQUEST, Json(error)).into_response();
     }
-    let hook = UsageRecordHook::from_state(&state, key_ctx.key_id, payload.model.clone());
+    let original_model = payload.model.clone();
+    let hook = UsageRecordHook::from_state(&state, key_ctx.key_id, original_model.clone());
 
     // 检查 KiroProvider 是否可用
     let provider = match &state.kiro_provider {
@@ -2815,6 +3380,10 @@ pub async fn post_messages_cc(
         }
     };
 
+    // 检测模型名是否包含 "thinking" 后缀，若包含则覆写 thinking 配置（须在粘性回退改写 model 之前执行）
+    override_thinking_from_model_name(&mut payload);
+    let fallback_resolution = resolve_refusal_fallback(&state, &mut payload, &original_model);
+
     // 检查是否有可用凭据（无可用账号直接返回 401，避免创建 tracer 和写入日志）
     if request_has_no_credentials(&provider, &payload, key_ctx.group.as_deref()) {
         tracing::warn!(
@@ -2830,12 +3399,10 @@ pub async fn post_messages_cc(
             )),
         ).into_response();
         let trace_id = Uuid::new_v4().to_string();
-        attach_custom_headers(&mut resp, state.custom_headers.as_ref(), &early_header_context(&trace_id, &payload.model, &key_ctx, None));
+        attach_custom_headers(&mut resp, state.custom_headers.as_ref(), &early_header_context(&trace_id, &original_model, &key_ctx, None));
         return resp;
     }
 
-    // 检测模型名是否包含 "thinking" 后缀，若包含则覆写 thinking 配置
-    override_thinking_from_model_name(&mut payload);
     warn_structured_output_with_web_search(&payload);
 
     // 检查是否为 WebSearch 请求
@@ -2843,11 +3410,11 @@ pub async fn post_messages_cc(
         tracing::info!("检测到 WebSearch 工具，路由到 WebSearch 处理");
 
         // 估算输入 tokens
-        let input_tokens = token::count_all_tokens(
-            payload.model.clone(),
-            payload.system.clone(),
-            payload.messages.clone(),
-            payload.tools.clone(),
+        let input_tokens = token::count_all_tokens_ref(
+            &payload.model,
+            payload.system.as_deref(),
+            &payload.messages,
+            payload.tools.as_deref(),
         ) as i32;
 
         let (mut resp, outcome) = websearch::handle_websearch_request(
@@ -2874,7 +3441,7 @@ pub async fn post_messages_cc(
         attach_custom_headers(
             &mut resp,
             state.custom_headers.as_ref(),
-            &early_header_context(&trace_id, &payload.model, &key_ctx, None),
+            &early_header_context(&trace_id, &original_model, &key_ctx, None),
         );
         return resp;
     }
@@ -2888,10 +3455,30 @@ pub async fn post_messages_cc(
             &state,
             RequestTraceOptions {
                 key_ctx: key_ctx.clone(),
-                model: payload.model.clone(),
+                model: original_model.clone(),
                 is_stream: payload_stream,
+                started_at: request_started,
             },
         ));
+        tracer.set_client_effort(client_effort);
+        let ws_fallback = match fallback_resolution {
+            RefusalFallbackResolution::Sticky { target_model } => {
+                tracer.record_sticky_fallback(target_model);
+                None
+            }
+            RefusalFallbackResolution::Armed {
+                manager,
+                original_model,
+                target_model,
+                conversation_id,
+            } => Some(super::websearch_loop::WebSearchRefusalFallback {
+                manager,
+                original_model,
+                target_model,
+                conversation_id,
+            }),
+            RefusalFallbackResolution::None => None,
+        };
         return super::websearch_loop::run_web_search_loop(
             provider,
             payload,
@@ -2904,6 +3491,7 @@ pub async fn post_messages_cc(
             key_ctx.key_id,
             key_ctx.billing_policy,
             state.custom_headers.clone(),
+            ws_fallback,
         )
         .await;
     }
@@ -2941,6 +3529,7 @@ pub async fn post_messages_cc(
         &conversion_result.conversation_state,
         &conversion_result.known_tool_names,
     );
+    let upstream_thinking = conversion_result.upstream_thinking;
     let kiro_request = KiroRequest {
         conversation_state: conversion_result.conversation_state,
         profile_arn: None,
@@ -2970,11 +3559,11 @@ pub async fn post_messages_cc(
     tracing::debug!("Kiro request body: {}", request_body);
 
     // 计算总 input tokens
-    let total_input_tokens = token::count_all_tokens(
-        payload.model.clone(),
-        payload.system.clone(),
-        payload.messages.clone(),
-        payload.tools.clone(),
+    let total_input_tokens = token::count_all_tokens_ref(
+        &payload.model,
+        payload.system.as_deref(),
+        &payload.messages,
+        payload.tools.as_deref(),
     ) as i32;
 
     // 检查是否启用了thinking
@@ -2996,10 +3585,43 @@ pub async fn post_messages_cc(
         None => super::cache_metering::CacheUsage::default(),
     };
 
-    // 原始请求移交给截断续写上下文，之后只用到模型名等少数字段。
-    let model = payload.model.clone();
+    let tracer = std::sync::Arc::new(RequestTracer::new(
+        &state,
+        RequestTraceOptions {
+            key_ctx: key_ctx.clone(),
+            model: original_model.clone(),
+            is_stream: payload.stream,
+            started_at: request_started,
+        },
+    ));
+    tracer.set_thinking_request(client_effort, upstream_thinking);
+
+    let extract_thinking =
+        (state.extract_thinking || payload.output_config.is_some()) && thinking_enabled;
+    let effective_model = payload.model.clone();
     let is_stream = payload.stream;
-    let has_output_config = payload.output_config.is_some();
+    let buffer_tool_input =
+        state.tool_compatibility_mode == crate::model::config::ToolCompatibilityMode::ClaudeCode;
+    let refusal_fallback = match fallback_resolution {
+        RefusalFallbackResolution::Sticky { target_model } => {
+            tracer.record_sticky_fallback(target_model);
+            None
+        }
+        RefusalFallbackResolution::Armed {
+            manager,
+            original_model,
+            target_model,
+            conversation_id,
+        } => Some(RefusalFallbackPlan {
+            manager,
+            original_model,
+            target_model,
+            conversation_id,
+            payload: payload.clone(),
+            tool_compatibility_mode: state.tool_compatibility_mode,
+        }),
+        RefusalFallbackResolution::None => None,
+    };
     let retry = Some(TruncationRetry::new(
         provider.clone(),
         payload,
@@ -3009,20 +3631,13 @@ pub async fn post_messages_cc(
 
     if is_stream {
         // Stream content immediately; final usage arrives in message_delta.
-        let tracer = std::sync::Arc::new(RequestTracer::new(
-            &state,
-            RequestTraceOptions {
-                key_ctx: key_ctx.clone(),
-                model: model.clone(),
-                is_stream: true,
-            },
-        ));
         handle_cc_stream_request(
             provider,
             &request_body,
-            &model,
+            &effective_model,
             // L7：流式与非流式一致，遵守 extractThinking 配置。
-            (state.extract_thinking || has_output_config) && thinking_enabled,
+            extract_thinking,
+            buffer_tool_input,
             tool_name_map,
             known_tool_names,
             invoke_tool_schemas,
@@ -3035,23 +3650,15 @@ pub async fn post_messages_cc(
             retry,
             structured_schema.clone(),
             state.custom_headers.clone(),
+            refusal_fallback,
         )
         .await
     } else {
         // 非流式响应：仅在配置开启时提取 thinking 块
-        let extract_thinking = (state.extract_thinking || has_output_config) && thinking_enabled;
-        let tracer = std::sync::Arc::new(RequestTracer::new(
-            &state,
-            RequestTraceOptions {
-                key_ctx: key_ctx.clone(),
-                model: model.clone(),
-                is_stream: false,
-            },
-        ));
         handle_non_stream_request(
             provider,
             &request_body,
-            &model,
+            &effective_model,
             total_input_tokens,
             extract_thinking,
             tool_name_map,
@@ -3065,6 +3672,7 @@ pub async fn post_messages_cc(
             retry,
             structured_schema.clone(),
             state.custom_headers.clone(),
+            refusal_fallback,
         )
         .await
     }
@@ -3072,11 +3680,13 @@ pub async fn post_messages_cc(
 
 /// Claude Code uses the live stream too. Initial usage is an estimate;
 /// message_delta carries the final provider usage without delaying content.
+#[allow(clippy::too_many_arguments)]
 async fn handle_cc_stream_request(
     provider: std::sync::Arc<crate::kiro::provider::KiroProvider>,
     request_body: &str,
     model: &str,
     thinking_enabled: bool,
+    buffer_tool_input: bool,
     tool_name_map: std::collections::HashMap<String, String>,
     known_tool_names: std::collections::HashSet<String>,
     invoke_tool_schemas: super::stream::InvokeToolSchemas,
@@ -3089,6 +3699,7 @@ async fn handle_cc_stream_request(
     retry: Option<TruncationRetry>,
     structured_schema: Option<serde_json::Value>,
     custom_headers: Option<crate::model::custom_headers::CustomHeadersManager>,
+    refusal_fallback: Option<RefusalFallbackPlan>,
 ) -> Response {
     handle_stream_request(
         provider,
@@ -3096,6 +3707,8 @@ async fn handle_cc_stream_request(
         model,
         fallback_input_tokens,
         thinking_enabled,
+        false,
+        buffer_tool_input,
         tool_name_map,
         known_tool_names,
         invoke_tool_schemas,
@@ -3107,6 +3720,7 @@ async fn handle_cc_stream_request(
         retry,
         structured_schema,
         custom_headers,
+        refusal_fallback,
     )
     .await
 }
@@ -3298,6 +3912,7 @@ mod tests {
                 },
                 model: "test-model".to_string(),
                 is_stream: true,
+                started_at: Instant::now(),
             },
         ));
         let mut ctx = StreamContext::new_with_thinking(
@@ -3346,6 +3961,7 @@ mod tests {
                 },
                 model: "test-model".to_string(),
                 is_stream: true,
+                started_at: Instant::now(),
             },
         ));
         let mut ctx = StreamContext::new_with_thinking(
@@ -3398,6 +4014,12 @@ mod tests {
             first_token_at: parking_lot::Mutex::new(None),
             attempts: parking_lot::Mutex::new(Vec::new()),
             route: parking_lot::Mutex::new(None),
+            client_effort: parking_lot::Mutex::new(None),
+            upstream_effort: parking_lot::Mutex::new(None),
+            returned_thinking: parking_lot::Mutex::new(None),
+            stop_reason: parking_lot::Mutex::new(None),
+            fallback_model: parking_lot::Mutex::new(None),
+            refusal_detail: parking_lot::Mutex::new(None),
             finalized: std::sync::atomic::AtomicBool::new(false),
             upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
         };
@@ -3472,6 +4094,12 @@ mod tests {
             first_token_at: parking_lot::Mutex::new(None),
             attempts: parking_lot::Mutex::new(Vec::new()),
             route: parking_lot::Mutex::new(None),
+            client_effort: parking_lot::Mutex::new(None),
+            upstream_effort: parking_lot::Mutex::new(None),
+            returned_thinking: parking_lot::Mutex::new(None),
+            stop_reason: parking_lot::Mutex::new(None),
+            fallback_model: parking_lot::Mutex::new(None),
+            refusal_detail: parking_lot::Mutex::new(None),
             finalized: std::sync::atomic::AtomicBool::new(false),
             upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
         };
@@ -3506,6 +4134,12 @@ mod tests {
             first_token_at: parking_lot::Mutex::new(None),
             attempts: parking_lot::Mutex::new(Vec::new()),
             route: parking_lot::Mutex::new(None),
+            client_effort: parking_lot::Mutex::new(None),
+            upstream_effort: parking_lot::Mutex::new(None),
+            returned_thinking: parking_lot::Mutex::new(None),
+            stop_reason: parking_lot::Mutex::new(None),
+            fallback_model: parking_lot::Mutex::new(None),
+            refusal_detail: parking_lot::Mutex::new(None),
             finalized: std::sync::atomic::AtomicBool::new(false),
             upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
         };
@@ -3562,6 +4196,12 @@ mod tests {
                 attempts: parking_lot::Mutex::new(Vec::new()),
                 client_ip: None,
                 route: parking_lot::Mutex::new(None),
+                client_effort: parking_lot::Mutex::new(None),
+                upstream_effort: parking_lot::Mutex::new(None),
+                returned_thinking: parking_lot::Mutex::new(None),
+                stop_reason: parking_lot::Mutex::new(None),
+                fallback_model: parking_lot::Mutex::new(None),
+                refusal_detail: parking_lot::Mutex::new(None),
                 finalized: std::sync::atomic::AtomicBool::new(false),
                 upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
             };
@@ -3605,6 +4245,12 @@ mod tests {
                 attempts: parking_lot::Mutex::new(Vec::new()),
                 client_ip: None,
                 route: parking_lot::Mutex::new(None),
+                client_effort: parking_lot::Mutex::new(None),
+                upstream_effort: parking_lot::Mutex::new(None),
+                returned_thinking: parking_lot::Mutex::new(None),
+                stop_reason: parking_lot::Mutex::new(None),
+                fallback_model: parking_lot::Mutex::new(None),
+                refusal_detail: parking_lot::Mutex::new(None),
                 finalized: std::sync::atomic::AtomicBool::new(false),
                 upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
             };
@@ -3645,6 +4291,12 @@ mod tests {
                 attempts: parking_lot::Mutex::new(Vec::new()),
                 client_ip: None,
                 route: parking_lot::Mutex::new(None),
+                client_effort: parking_lot::Mutex::new(None),
+                upstream_effort: parking_lot::Mutex::new(None),
+                returned_thinking: parking_lot::Mutex::new(None),
+                stop_reason: parking_lot::Mutex::new(None),
+                fallback_model: parking_lot::Mutex::new(None),
+                refusal_detail: parking_lot::Mutex::new(None),
                 finalized: std::sync::atomic::AtomicBool::new(false),
                 upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
             };
@@ -3679,6 +4331,12 @@ mod tests {
                 first_token_at: parking_lot::Mutex::new(None),
                 attempts: parking_lot::Mutex::new(Vec::new()),
                 route: parking_lot::Mutex::new(None),
+                client_effort: parking_lot::Mutex::new(None),
+                upstream_effort: parking_lot::Mutex::new(None),
+                returned_thinking: parking_lot::Mutex::new(None),
+                stop_reason: parking_lot::Mutex::new(None),
+                fallback_model: parking_lot::Mutex::new(None),
+                refusal_detail: parking_lot::Mutex::new(None),
                 finalized: std::sync::atomic::AtomicBool::new(false),
                 upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
             };
@@ -3686,6 +4344,59 @@ mod tests {
         }
         let (_, total) = store.query_paged(&TraceQuery { limit: 10, ..Default::default() });
         assert_eq!(total, 0);
+    }
+
+    #[test]
+    fn tracer_persists_thinking_consistency_and_stop_reason() {
+        use crate::admin::trace_db::{
+            TraceQuery, TraceStore, returned_thinking_mode as rtm, thinking_match as tm,
+        };
+
+        let store = std::sync::Arc::new(TraceStore::open_in_memory().unwrap());
+        {
+            let tracer = RequestTracer {
+                store: Some(store.clone()),
+                trace_id: "thinking-trace".to_string(),
+                ts: Utc::now().to_rfc3339(),
+                key_id: 1,
+                key_source: TraceKeySource::ClientKey,
+                client_ip: None,
+                model: "claude-opus-4-6".to_string(),
+                is_stream: true,
+                started_at: Instant::now(),
+                first_token_at: parking_lot::Mutex::new(None),
+                attempts: parking_lot::Mutex::new(Vec::new()),
+                route: parking_lot::Mutex::new(None),
+                client_effort: parking_lot::Mutex::new(None),
+                upstream_effort: parking_lot::Mutex::new(None),
+                returned_thinking: parking_lot::Mutex::new(None),
+                stop_reason: parking_lot::Mutex::new(None),
+                fallback_model: parking_lot::Mutex::new(None),
+                refusal_detail: parking_lot::Mutex::new(None),
+                finalized: std::sync::atomic::AtomicBool::new(false),
+                upstream_headers_received: std::sync::atomic::AtomicBool::new(true),
+            };
+            tracer.set_thinking_request(
+                "adaptive:xhigh".to_string(),
+                "output_config:high".to_string(),
+            );
+            tracer.set_returned_thinking(rtm::NATIVE, 650);
+            tracer.set_stop_reason("end_turn");
+            tracer.finalize("success", None, None, None, TraceUsage::zero());
+        }
+
+        let (records, total) = store.query_paged(&TraceQuery {
+            only_thinking_mismatch: true,
+            limit: 10,
+            ..Default::default()
+        });
+        assert_eq!(total, 1);
+        assert_eq!(records[0].client_effort.as_deref(), Some("adaptive:xhigh"));
+        assert_eq!(records[0].upstream_effort.as_deref(), Some("output_config:high"));
+        assert_eq!(records[0].returned_thinking_mode.as_deref(), Some(rtm::NATIVE));
+        assert_eq!(records[0].returned_thinking_chars, Some(650));
+        assert_eq!(records[0].thinking_match.as_deref(), Some(tm::DOWNGRADED));
+        assert_eq!(records[0].stop_reason.as_deref(), Some("end_turn"));
     }
 
     #[test]
@@ -3845,7 +4556,7 @@ mod tests {
     }
 
     #[test]
-    fn non_stream_native_thinking_downgrades_to_text_when_thinking_disabled() {
+    fn non_stream_native_thinking_is_not_text_when_thinking_disabled() {
         let content = build_non_stream_content(
             false,
             String::new(),
@@ -3854,9 +4565,37 @@ mod tests {
             vec!["ignored-redacted".to_string()],
         );
 
-        assert_eq!(content.len(), 1);
-        assert_eq!(content[0]["type"], "text");
-        assert_eq!(content[0]["text"], "native thinking fallback");
+        assert!(content.is_empty());
+        // A client replaying these content blocks cannot reintroduce the
+        // suppressed reasoning as text on the next turn.
+        assert!(!serde_json::to_string(&content).unwrap().contains("native thinking"));
+    }
+
+    #[test]
+    fn non_stream_disabled_thinking_keeps_only_visible_answer() {
+        let content = build_non_stream_content(
+            false,
+            "answer".into(),
+            "private reasoning".into(),
+            Some("private-signature".into()),
+            vec!["private-redacted".into()],
+        );
+        assert_eq!(content, vec![json!({"type": "text", "text": "answer"})]);
+    }
+
+    #[test]
+    fn non_stream_thinking_only_preserves_type_and_signature_when_enabled() {
+        let content = build_non_stream_content(
+            true,
+            String::new(),
+            "native reasoning".into(),
+            Some("real-signature".into()),
+            Vec::new(),
+        );
+        assert_eq!(content, vec![json!({
+            "type": "thinking", "thinking": "native reasoning",
+            "signature": "real-signature"
+        })]);
     }
 
     #[test]

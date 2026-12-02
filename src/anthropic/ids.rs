@@ -4,8 +4,11 @@
 //! 22 位 base62 字符；thinking 块的 `signature` 是一段 base64 编码的不透明字节。
 //! 这里统一生成这些格式，避免客户端看到 uuid 或占位符这类明显的代理痕迹。
 
+use std::sync::OnceLock;
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 const BASE62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
@@ -60,12 +63,38 @@ pub fn tool_use_id_from_upstream(upstream_id: &str) -> String {
     format!("toolu_01{}", body)
 }
 
+const SYNTHETIC_SIG_TAG_LEN: usize = 16;
+
+fn synthetic_signature_secret() -> &'static [u8; 32] {
+    static SECRET: OnceLock<[u8; 32]> = OnceLock::new();
+    SECRET.get_or_init(|| {
+        let mut key = [0u8; 32];
+        for b in &mut key {
+            *b = fastrand::u8(..);
+        }
+        key
+    })
+}
+
+fn compute_synthetic_tag(body: &[u8]) -> [u8; SYNTHETIC_SIG_TAG_LEN] {
+    let mut hasher = Sha256::new();
+    hasher.update(synthetic_signature_secret());
+    hasher.update(body);
+    let digest = hasher.finalize();
+    let mut tag = [0u8; SYNTHETIC_SIG_TAG_LEN];
+    tag.copy_from_slice(&digest[..SYNTHETIC_SIG_TAG_LEN]);
+    tag
+}
+
 /// 生成 thinking 块的 `signature`。
 ///
 /// 官方签名是加密后的 protobuf 字节再 base64 编码，客户端只透传、不解析。
-/// 这里按相同的外形（字段 2 的 length-delimited 字节串）生成随机内容。
+/// 这里按相同的外形（字段 2 的 length-delimited 字节串）生成随机内容，末尾附带进程内
+/// 密钥计算的伪随机鉴别标签：对外部观察者与纯随机字节不可区分，同时转换器在下一轮回放时
+/// 可识别出本网关合成的签名而不误作为上游真实签名发给 Kiro。
 pub fn thinking_signature() -> String {
     let payload_len = fastrand::usize(200..=400);
+    let nonce_len = payload_len - SYNTHETIC_SIG_TAG_LEN;
     let mut bytes = Vec::with_capacity(payload_len + 4);
     bytes.push(0x12);
     let mut len = payload_len;
@@ -78,8 +107,49 @@ pub fn thinking_signature() -> String {
         }
         bytes.push(byte | 0x80);
     }
-    bytes.extend((0..payload_len).map(|_| fastrand::u8(..)));
+    let header_len = bytes.len();
+    bytes.extend((0..nonce_len).map(|_| fastrand::u8(..)));
+    let tag = compute_synthetic_tag(&bytes[header_len..]);
+    bytes.extend_from_slice(&tag);
     STANDARD.encode(bytes)
+}
+
+/// 判断 `signature` 是否为网关本地合成的占位签名（含旧版文本占位符与 `thinking_signature()`）。
+pub fn is_synthetic_thinking_signature(signature: &str) -> bool {
+    let trimmed = signature.trim();
+    if trimmed == super::stream::THINKING_SIGNATURE_PLACEHOLDER {
+        return true;
+    }
+    let Ok(bytes) = STANDARD.decode(trimmed) else {
+        return false;
+    };
+    if bytes.first().copied() != Some(0x12) {
+        return false;
+    }
+    let mut idx = 1usize;
+    let mut payload_len = 0usize;
+    let mut shift = 0u32;
+    loop {
+        let Some(&byte) = bytes.get(idx) else {
+            return false;
+        };
+        idx += 1;
+        payload_len |= ((byte & 0x7f) as usize) << shift;
+        if byte & 0x80 == 0 {
+            break;
+        }
+        shift += 7;
+        if shift >= 28 {
+            return false;
+        }
+    }
+    let payload = &bytes[idx..];
+    if payload.len() != payload_len || payload.len() <= SYNTHETIC_SIG_TAG_LEN {
+        return false;
+    }
+    let (nonce, tag) = payload.split_at(payload.len() - SYNTHETIC_SIG_TAG_LEN);
+    let expected = compute_synthetic_tag(nonce);
+    bool::from(tag.ct_eq(&expected))
 }
 
 #[cfg(test)]
@@ -126,5 +196,10 @@ mod tests {
         assert_eq!(bytes[0], 0x12);
         assert!(bytes.len() > 200);
         assert_ne!(sig, thinking_signature());
+        assert!(is_synthetic_thinking_signature(&sig));
+        assert!(is_synthetic_thinking_signature(
+            super::super::stream::THINKING_SIGNATURE_PLACEHOLDER
+        ));
+        assert!(!is_synthetic_thinking_signature("real-upstream-signature"));
     }
 }

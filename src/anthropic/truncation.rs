@@ -178,6 +178,10 @@ impl TruncationRetry {
         self.remaining > 0
     }
 
+    pub(crate) fn set_model(&mut self, model: impl Into<String>) {
+        self.payload.model = model.into();
+    }
+
     /// 发起一次续写请求。任何失败都返回 `None`，由调用方按 `max_tokens` 正常收尾。
     pub(crate) async fn resume(
         &mut self,

@@ -17,7 +17,7 @@ pub struct UsageLimitsResponse {
     pub subscription_info: Option<SubscriptionInfo>,
 
     /// 使用量明细列表
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::null_vec")]
     pub usage_breakdown_list: Vec<UsageBreakdown>,
 
     /// 超额配置（用户当前是否开启了超额；可能不存在）
@@ -81,7 +81,7 @@ pub struct UsageBreakdown {
     pub current_usage_with_precision: Option<f64>,
 
     /// 奖励额度列表
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::null_vec")]
     pub bonuses: Vec<Bonus>,
 
     /// 免费试用信息
@@ -293,6 +293,37 @@ impl UsageLimitsResponse {
             }
         }
         valid(used, limit).then_some((used, limit))
+    }
+
+    /// A redacted balance observation for the cost ledger. Values retain
+    /// the precision of the balance API model and never create cost entries.
+    pub(crate) fn cost_balance_buckets(&self, now: f64) -> Vec<serde_json::Value> {
+        use serde_json::json;
+
+        let Some(primary) = self.primary_breakdown() else {
+            return Vec::new();
+        };
+        let mut buckets = vec![json!({
+            "kind": "plan",
+            "usedCredits": primary.current_usage_with_precision.or(primary.current_usage.map(|v| v as f64)),
+            "totalCredits": primary.usage_limit_with_precision.or(primary.usage_limit.map(|v| v as f64)),
+            "expiresAt": self.next_reset_at(),
+        })];
+        if let Some(trial) = primary.free_trial_info.as_ref().filter(|trial| trial.is_active_at(now)) {
+            buckets.push(json!({
+                "kind": "trial",
+                "usedCredits": trial.current_usage_with_precision.or(trial.current_usage.map(|v| v as f64)),
+                "totalCredits": trial.usage_limit_with_precision.or(trial.usage_limit.map(|v| v as f64)),
+                "expiresAt": trial.free_trial_expiry,
+            }));
+        }
+        buckets.extend(primary.bonuses.iter().filter(|bonus| bonus.is_active_at(now)).map(|bonus| json!({
+            "kind": "bonus",
+            "usedCredits": bonus.current_usage,
+            "totalCredits": bonus.usage_limit,
+            "expiresAt": bonus.expires_on,
+        })));
+        buckets
     }
 
     pub fn credit_expiry_at(&self, now: f64) -> Option<f64> {

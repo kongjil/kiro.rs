@@ -28,6 +28,9 @@ use bytes::Bytes;
 use futures::{StreamExt, stream};
 use parking_lot::Mutex;
 use serde_json::json;
+
+#[path = "chat_stream_gateway_tests.rs"]
+mod chat_stream_tests;
 use std::{
     collections::{HashMap, HashSet},
     convert::Infallible,
@@ -59,6 +62,10 @@ enum Mode {
     InvalidFrame,
     Empty,
     Tools,
+    GatedChatText,
+    GatedChatReasoning,
+    GatedToolArguments,
+    CompactionRetry,
     Filtered,
     Stalled,
     SlowHeaders,
@@ -79,8 +86,15 @@ enum Mode {
     AlwaysTruncatedTool,
     /// 正文 + 完整工具调用，带 meteringEvent。
     Metered,
+    /// `claude-opus-5.5` 返回思考后 CYBER 拒答；回退到 `claude-opus-4.8` 时正常作答。
+    RefusalFallbackCyber,
+    /// `claude-opus-5.5` 返回 BIO 拒答（显式高危类别，不应自动回退）。
+    RefusalFallbackBio,
+    /// `claude-opus-5.5` 已输出可见正文后才拒答（流式不可回退）。
+    RefusalFallbackAfterText,
     /// 上游按给定片段依次返回 assistantResponseEvent，随后 metadataEvent（用量 13/17）。
     Reply(&'static [&'static str]),
+    ReplyWithCredits(&'static [&'static str]),
     /// 同 `Reply`，但先返回一段原生 reasoning。
     ReplyWithReasoning(&'static [&'static str]),
     /// 正文以字面 `<thinking>` 开头（L7：extractThinking=false 时流式不能拆出思考块）。
@@ -103,7 +117,97 @@ struct Fixture {
     close_headers: Arc<AtomicUsize>,
     /// 上游收到的 Kiro 请求体（JSON）。
     bodies: Arc<Mutex<Vec<serde_json::Value>>>,
+    release_tool_arguments: Arc<tokio::sync::Notify>,
     task: tokio::task::JoinHandle<()>,
+}
+
+#[tokio::test]
+async fn tool_mode_admin_switch_updates_gateway_and_preserves_in_flight_snapshot() {
+    use crate::admin::{
+        AdminService, AdminState, ClientKeyManager, GroupManager, UsageAggregator,
+        create_admin_router,
+    };
+
+    let path = std::env::temp_dir().join(format!("tool-mode-api-{}.json", uuid::Uuid::new_v4()));
+    std::fs::write(&path, r#"{"toolCompatibilityMode":"claude-code"}"#).unwrap();
+    let fixture = fixture_with_config(Mode::Reply(&["ok"]), Config::load(&path).unwrap()).await;
+    let manager = fixture.state.kiro_provider.as_ref().unwrap().token_manager();
+    let state = AdminState::new(
+        "fixture-admin-only",
+        AdminService::new(manager.clone(), vec!["fixture".into()]),
+        Arc::new(ClientKeyManager::new()),
+        Arc::new(UsageAggregator::new()),
+        Arc::new(TraceStore::open_in_memory().unwrap()),
+        Arc::new(GroupManager::new()),
+    );
+    let app = create_admin_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/config/tool-compatibility", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    assert_eq!(client.get(&url).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        client.put(&url).json(&json!({"mode":"raw"})).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let initial: serde_json::Value = client.get(&url).header("x-api-key", "fixture-admin-only")
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(initial, json!({"mode":"claude-code"}));
+    for invalid in [json!({"mode":"invalid"}), json!({}), json!({"mode":"raw","extra":true})] {
+        let response = client.put(&url).header("x-api-key", "fixture-admin-only")
+            .json(&invalid).send().await.unwrap();
+        assert!(response.status().is_client_error());
+        assert_eq!(manager.tool_compatibility_mode(), ToolCompatibilityMode::ClaudeCode);
+    }
+    let in_flight = fixture.state.clone().snapshot_tool_compatibility_mode();
+    for (mode, name) in [("raw", "Write"), ("claude-code", "fs_write"), ("raw", "Write")] {
+        let response = client.put(&url).header("x-api-key", "fixture-admin-only")
+            .json(&json!({"mode":mode})).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.json::<serde_json::Value>().await.unwrap(), json!({"mode":mode}));
+        for endpoint in ["messages", "cc", "chat", "responses"] {
+            for streaming in [false, true] {
+                let mut payload = json!({
+                    "model":"gpt-5.6-sol", "max_tokens":64, "stream":streaming,
+                    "messages":[{"role":"user","content":"hello"}],
+                    "input":[{"role":"user","content":"hello"}],
+                    "tools":[{"name":"Write","description":"fixture", "input_schema":{
+                        "type":"object", "properties":{"file_path":{"type":"string"},"content":{"type":"string"}}
+                    }}]
+                });
+                let parameters = payload["tools"][0]["input_schema"].clone();
+                let response = if endpoint == "chat" {
+                    payload["tools"] = json!([{"type":"function", "function":{
+                        "name":"Write", "description":"fixture", "parameters":parameters
+                    }}]);
+                    post_chat_completions(axum::extract::State(fixture.state.clone()), Extension(key()), HeaderMap::new(), Json(serde_json::from_value(payload).unwrap())).await
+                } else if endpoint == "responses" {
+                    payload["tools"] = json!([{
+                        "type":"function", "name":"Write", "description":"fixture", "parameters":parameters
+                    }]);
+                    post_responses(axum::extract::State(fixture.state.clone()), Extension(key()), HeaderMap::new(), Json(serde_json::from_value(payload).unwrap())).await
+                } else if endpoint == "cc" {
+                    post_messages_cc(axum::extract::State(fixture.state.clone()), Extension(key()), Json(serde_json::from_value(payload).unwrap())).await
+                } else {
+                    post_messages(axum::extract::State(fixture.state.clone()), Extension(key()), Json(serde_json::from_value(payload).unwrap())).await
+                };
+                assert_eq!(response.status(), StatusCode::OK);
+                to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+                let bodies = fixture.bodies.lock();
+                let tools = &bodies.last().unwrap()["conversationState"]["currentMessage"]["userInputMessage"]["userInputMessageContext"]["tools"];
+                assert_eq!(tools[0]["toolSpecification"]["name"], name, "{tools}");
+            }
+        }
+    }
+    assert_eq!(in_flight.tool_compatibility_mode, ToolCompatibilityMode::ClaudeCode);
+    assert_eq!(Config::load(&path).unwrap().tool_compatibility_mode, ToolCompatibilityMode::Raw);
+    std::fs::write(&path, "invalid json").unwrap();
+    let response = client.put(&url).header("x-api-key", "fixture-admin-only")
+        .json(&json!({"mode":"claude-code"})).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(manager.tool_compatibility_mode(), ToolCompatibilityMode::Raw);
+    server.abort();
+    std::fs::remove_file(&path).unwrap();
 }
 
 #[tokio::test]
@@ -122,6 +226,182 @@ async fn integration_repeat_guard_records_error() {
     }
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].final_status, "error");
+}
+
+#[tokio::test]
+async fn account_costs_track_gateway_usage_and_require_admin_authentication() {
+    use crate::admin::{
+        AdminService, AdminState, ClientKeyManager, GroupManager, UsageAggregator,
+        costs::CostStore, create_admin_router,
+    };
+
+    let directory = std::env::temp_dir().join(format!("kiro-costs-api-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    let mut fixture = fixture(Mode::ReplyWithCredits(&["hello"])).await;
+    let provider = Arc::get_mut(fixture.state.kiro_provider.as_mut().unwrap()).unwrap();
+    provider.set_cost_store(CostStore::open(directory.join("costs.db")).unwrap());
+    let provider = fixture.state.kiro_provider.as_ref().unwrap().clone();
+    let credential_id = provider.token_manager().snapshot().entries[0].id;
+    let admin = AdminState::new(
+        "fixture-admin-only",
+        AdminService::new(provider.token_manager().clone(), vec!["fixture".into()])
+            .with_kiro_provider(provider),
+        Arc::new(ClientKeyManager::new()),
+        Arc::new(UsageAggregator::new()),
+        Arc::new(TraceStore::open_in_memory().unwrap()),
+        Arc::new(GroupManager::new()),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, create_admin_router(admin)).await.unwrap();
+    });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let now = chrono::Utc::now();
+    let purchase_url = format!("{base}/costs/purchases");
+    let purchase = json!({
+        "id": uuid::Uuid::new_v4().to_string(), "credentialId": credential_id,
+        "amount": "8", "credits": "2",
+        "effectiveAt": now - chrono::Duration::minutes(1),
+        "paidAt": now - chrono::Duration::minutes(1), "kind": "purchase",
+    });
+    assert_eq!(client.post(&purchase_url).json(&purchase).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED);
+    client.post(&purchase_url).header("x-api-key", "fixture-admin-only")
+        .json(&purchase).send().await.unwrap().error_for_status().unwrap();
+    for stream in [false, true] {
+        let response = request(fixture.state.clone(), "messages", stream).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let overview_url = format!("{base}/costs/overview");
+    let window = [
+        ("from", (now - chrono::Duration::minutes(2)).to_rfc3339()),
+        ("to", (now + chrono::Duration::minutes(2)).to_rfc3339()),
+        ("credentialId", credential_id.to_string()),
+    ];
+    assert_eq!(client.get(&overview_url).query(&window).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED);
+    let report: serde_json::Value = client.get(&overview_url).query(&window)
+        .header("x-api-key", "fixture-admin-only").send().await.unwrap()
+        .error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(report["totals"]["reportedCredits"], "0.5");
+    assert_eq!(report["totals"]["usageCost"], "2");
+    assert_eq!(report["totals"]["missingMeteringCalls"], 0);
+    assert_eq!(report["recentCalls"].as_array().unwrap().len(), 2);
+    server.abort();
+    let _ = server.await;
+    drop(fixture);
+    for _ in 0..20 {
+        if std::fs::remove_dir_all(&directory).is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn assert_ungrouped_key_usage(is_system: bool) {
+    use crate::admin::client_keys::ClientKeyManager;
+
+    let fixture = fixture(Mode::ReplyWithCredits(&["hello"])).await;
+    let path = std::env::temp_dir().join(format!("client-key-usage-{}.json", uuid::Uuid::new_v4()));
+    let manager = Arc::new(ClientKeyManager::load(&path).unwrap());
+    let plaintext = if is_system {
+        manager.sync_system_key("system".into(), None, "fixture-system-key".into());
+        "fixture-system-key"
+    } else {
+        manager.create_with_key("client".into(), None, None, "fixture-client-key".into());
+        "fixture-client-key"
+    };
+    let key_id = manager.list()[0].id;
+    assert_eq!(key_id == 0, is_system);
+    assert_eq!(manager.group_of(key_id).as_deref(), Some("default"));
+
+    let app = super::router::create_router_with_shared_provider(
+        fixture.state.kiro_provider.clone(),
+        false,
+        ToolCompatibilityMode::Raw,
+        Some(manager.clone()),
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let mut calls = 0;
+    for endpoint in [
+        "/v1/messages",
+        "/cc/v1/messages",
+        "/v1/chat/completions",
+        "/v1/responses",
+    ] {
+        for streaming in [false, true] {
+            let payload = json!({
+                "model": "gpt-5.6-sol",
+                "max_tokens": 64,
+                "stream": streaming,
+                "messages": [{"role": "user", "content": "hello"}],
+                "input": [{"role": "user", "content": "hello"}]
+            });
+            let response = client
+                .post(format!("http://{address}{endpoint}"))
+                .header("x-api-key", plaintext)
+                .json(&payload)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "{endpoint}, stream={streaming}"
+            );
+            let body = response.text().await.unwrap();
+            assert!(
+                body.contains("hello"),
+                "{endpoint}, stream={streaming}: {body}"
+            );
+            calls += 1;
+            let reloaded = ClientKeyManager::load(&path).unwrap();
+            for snapshot in [manager.list(), reloaded.list()] {
+                let entry = snapshot.iter().find(|entry| entry.id == key_id).unwrap();
+                assert_eq!(entry.group, None);
+                assert_eq!(entry.total_calls, calls);
+                assert_eq!(
+                    (
+                        entry.total_input_tokens,
+                        entry.total_output_tokens,
+                        entry.total_credits,
+                    ),
+                    (13 * calls, 17 * calls, 0.25 * calls as f64),
+                    "key={key_id}, {endpoint}, stream={streaming}"
+                );
+                assert_eq!(entry.total_cache_read_tokens, 3 * calls);
+                assert_eq!(entry.total_cache_creation_tokens, 2 * calls);
+            }
+        }
+    }
+    assert_eq!(fixture.calls.load(Ordering::Relaxed), calls as usize);
+    server.abort();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn gateway_ungrouped_system_key_records_and_persists_usage() {
+    assert_ungrouped_key_usage(true).await;
+}
+
+#[tokio::test]
+async fn gateway_ungrouped_client_key_records_and_persists_usage() {
+    assert_ungrouped_key_usage(false).await;
 }
 
 #[tokio::test]
@@ -280,23 +560,27 @@ async fn fixture_with_credentials(mode: Mode, config: Config, credential_count: 
     let close_headers = Arc::new(AtomicUsize::new(0));
     let bodies = Arc::new(Mutex::new(Vec::new()));
     let seen_bodies = bodies.clone();
+    let release_tool_arguments = Arc::new(tokio::sync::Notify::new());
+    let release_arguments = release_tool_arguments.clone();
     let (seen_calls, seen_tokens, seen_connections, seen_close) =
         (calls.clone(), tokens.clone(), connections.clone(), close_headers.clone());
     let app = Router::new().route("/", post(move |ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, body: Bytes| {
         let (calls, tokens, connections, close) = (seen_calls.clone(), seen_tokens.clone(), seen_connections.clone(), seen_close.clone());
         let seen_bodies = seen_bodies.clone();
+        let release_arguments = release_arguments.clone();
         async move {
             calls.fetch_add(1, Ordering::Relaxed);
             if let Some(token) = headers.get("x-fixture-token").and_then(|v| v.to_str().ok()) {
                 tokens.lock().push(token.to_owned());
             }
-            if let Ok(value) = serde_json::from_slice(&body) { seen_bodies.lock().push(value); }
-            let body = String::from_utf8_lossy(&body).into_owned();
+            let parsed_body: Option<serde_json::Value> = serde_json::from_slice(&body).ok();
+            if let Some(value) = parsed_body.clone() { seen_bodies.lock().push(value); }
+            let body_str = String::from_utf8_lossy(&body).into_owned();
             connections.lock().insert(peer);
             if headers.get("connection").is_some_and(|v| v == "close") { close.fetch_add(1, Ordering::Relaxed); }
             if matches!(mode, Mode::TruncatedToolThenComplete | Mode::AlwaysTruncatedTool) {
                 // 续写请求必须带上已吐出的正文和分段重发的说明。
-                let is_continuation = body.contains("I'll run it.") && body.contains("cut off by the output length limit");
+                let is_continuation = body_str.contains("I'll run it.") && body_str.contains("cut off by the output length limit");
                 let parts = if matches!(mode, Mode::TruncatedToolThenComplete) && is_continuation {
                     [
                         frame("assistantResponseEvent", json!({"content": "Running the short version."})),
@@ -311,6 +595,51 @@ async fn fixture_with_credentials(mode: Mode, config: Config, credential_count: 
                     ]
                 };
                 return Response::new(Body::from(parts.concat()));
+            }
+            if matches!(mode, Mode::RefusalFallbackCyber | Mode::RefusalFallbackBio | Mode::RefusalFallbackAfterText) {
+                let model_id = parsed_body
+                    .as_ref()
+                    .and_then(|v| v.pointer("/conversationState/currentMessage/userInputMessage/modelId"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let mut bytes = Vec::new();
+                if model_id == "claude-opus-4.8" {
+                    for part in [
+                        frame("reasoningContentEvent", json!({"text":"Thinking on 4.8..."})),
+                        frame("assistantResponseEvent", json!({"content":"Fallback answer from 4.8"})),
+                        frame("metadataEvent", json!({
+                            "stopReason":"END_TURN",
+                            "tokenUsage":{"uncachedInputTokens":20,"outputTokens":12,"cacheReadInputTokens":5,"cacheWriteInputTokens":1}
+                        })),
+                        frame("meteringEvent", json!({"unit":"credit","unitPlural":"credits","usage":0.15})),
+                    ] { bytes.extend_from_slice(&part); }
+                } else if matches!(mode, Mode::RefusalFallbackBio) {
+                    for part in [
+                        frame("reasoningContentEvent", json!({"text":"Thinking..."})),
+                        frame("metadataEvent", json!({
+                            "stopReason":"CONTENT_FILTERED",
+                            "stopDetails":{"refusal":{"category":"BIO","explanation":"Safety policy refusal."}}
+                        })),
+                    ] { bytes.extend_from_slice(&part); }
+                } else if matches!(mode, Mode::RefusalFallbackAfterText) {
+                    for part in [
+                        frame("assistantResponseEvent", json!({"content":"partial visible text"})),
+                        frame("metadataEvent", json!({
+                            "stopReason":"CONTENT_FILTERED",
+                            "stopDetails":{"refusal":{"category":"CYBER","explanation":"Late refusal."}}
+                        })),
+                    ] { bytes.extend_from_slice(&part); }
+                } else {
+                    for part in [
+                        frame("reasoningContentEvent", json!({"text":"Thinking on 5.5..."})),
+                        frame("metadataEvent", json!({
+                            "stopReason":"CONTENT_FILTERED",
+                            "stopDetails":{"refusal":{"category":"CYBER","explanation":"Cannot continue on 5.5."}}
+                        })),
+                        frame("contextUsageEvent", json!({"contextUsagePercentage":100.0})),
+                    ] { bytes.extend_from_slice(&part); }
+                }
+                return Response::new(Body::from(bytes));
             }
             let call = calls.load(Ordering::Relaxed);
             if matches!(mode, Mode::Overloaded) || (matches!(mode, Mode::OverloadedOnce) && call == 1) {
@@ -334,13 +663,16 @@ async fn fixture_with_credentials(mode: Mode, config: Config, credential_count: 
                 return Response::builder().status(500).body(Body::from_stream(stream::pending::<Result<Bytes, Infallible>>())).unwrap();
             }
             if matches!(mode, Mode::Empty) { return Response::new(Body::empty()); }
-            if let Mode::Reply(pieces) | Mode::ReplyWithReasoning(pieces) = mode {
+            if let Mode::Reply(pieces) | Mode::ReplyWithReasoning(pieces) | Mode::ReplyWithCredits(pieces) = mode {
                 let mut bytes = Vec::new();
                 if matches!(mode, Mode::ReplyWithReasoning(_)) {
                     bytes.extend_from_slice(&frame("reasoningContentEvent", json!({"text":"Let me think about the goal."})));
                 }
                 for piece in pieces { bytes.extend_from_slice(&frame("assistantResponseEvent", json!({"content": piece}))); }
                 bytes.extend_from_slice(&frame("metadataEvent", json!({"tokenUsage":{"uncachedInputTokens":13,"outputTokens":17,"cacheReadInputTokens":3,"cacheWriteInputTokens":2}})));
+                if matches!(mode, Mode::ReplyWithCredits(_)) {
+                    bytes.extend_from_slice(&frame("meteringEvent", json!({"unit":"credit","unitPlural":"credits","usage":0.25})));
+                }
                 return Response::new(Body::from(bytes));
             }
             if matches!(mode, Mode::Filtered) {
@@ -385,7 +717,60 @@ async fn fixture_with_credentials(mode: Mode, config: Config, credential_count: 
                 }
                 return Response::new(Body::from(bytes));
             }
-            if matches!(mode, Mode::Tools) {
+            if matches!(mode, Mode::GatedChatText) {
+                let first = frame("assistantResponseEvent", json!({"content": chat_stream_tests::first_text()}));
+                let second = frame("assistantResponseEvent", json!({"content": chat_stream_tests::second_text()}));
+                let metadata = frame("metadataEvent", json!({"tokenUsage": {
+                    "uncachedInputTokens":13,"outputTokens":17,"cacheReadInputTokens":3,"cacheWriteInputTokens":2
+                }}));
+                let second_gate = release_arguments.clone();
+                let chunks = stream::once(async move { Ok::<_, Infallible>(first) })
+                    .chain(stream::once(async move {
+                        second_gate.notified().await;
+                        Ok::<_, Infallible>(second)
+                    }))
+                    .chain(stream::once(async move {
+                        release_arguments.notified().await;
+                        Ok::<_, Infallible>(metadata)
+                    }));
+                return Response::new(Body::from_stream(chunks));
+            }
+            if matches!(mode, Mode::GatedChatReasoning) {
+                let first = frame("reasoningContentEvent", json!({"text": "first reasoning"}));
+                let second = frame("assistantResponseEvent", json!({"content": "final answer"}));
+                let metadata = frame("metadataEvent", json!({"tokenUsage": {
+                    "uncachedInputTokens":13,"outputTokens":17,"cacheReadInputTokens":3,"cacheWriteInputTokens":2
+                }}));
+                let second_gate = release_arguments.clone();
+                let chunks = stream::once(async move { Ok::<_, Infallible>(first) })
+                    .chain(stream::once(async move {
+                        second_gate.notified().await;
+                        Ok::<_, Infallible>(second)
+                    }))
+                    .chain(stream::once(async move {
+                        release_arguments.notified().await;
+                        Ok::<_, Infallible>(metadata)
+                    }));
+                return Response::new(Body::from_stream(chunks));
+            }
+            if matches!(mode, Mode::GatedToolArguments) {
+                let first = frame("toolUseEvent", json!({
+                    "name":"Write", "toolUseId":"call_1",
+                    "input":"{\"file_path\":\"/not-created\",\"content\":\"first", "stop":false
+                }));
+                let last = frame("toolUseEvent", json!({
+                    "name":"Write", "toolUseId":"call_1", "input":" second\"}", "stop":true
+                }));
+                let chunks = stream::once(async move { Ok::<_, Infallible>(first) })
+                    .chain(stream::once(async move {
+                        release_arguments.notified().await;
+                        Ok::<_, Infallible>(last)
+                    }));
+                return Response::new(Body::from_stream(chunks));
+            }
+            if matches!(mode, Mode::Tools)
+                || (matches!(mode, Mode::CompactionRetry) && calls.load(Ordering::Relaxed) == 1)
+            {
                 let mut bytes = Vec::new();
                 for part in [
                     frame("toolUseEvent", json!({"name":"run", "toolUseId":"call_1", "input":"{\"command\":", "stop":false})),
@@ -479,6 +864,7 @@ async fn fixture_with_credentials(mode: Mode, config: Config, credential_count: 
         connections,
         close_headers,
         bodies,
+        release_tool_arguments,
         task,
     }
 }
@@ -493,11 +879,15 @@ fn key() -> KeyContext {
     }
 }
 async fn request(state: AppState, endpoint: &str, streaming: bool) -> Response {
+    request_with_key(state, endpoint, streaming, key()).await
+}
+
+async fn request_with_key(state: AppState, endpoint: &str, streaming: bool, key_ctx: KeyContext) -> Response {
     let req = json!({"model": "gpt-5.6-sol", "max_tokens": 64, "stream": streaming, "messages": [{"role": "user", "content": "hello"}], "input": [{"role":"user", "content":"hello"}]});
     if endpoint == "chat" {
         post_chat_completions(
             axum::extract::State(state),
-            Extension(key()),
+            Extension(key_ctx),
             HeaderMap::new(),
             Json(serde_json::from_value(req).unwrap()),
         )
@@ -505,7 +895,7 @@ async fn request(state: AppState, endpoint: &str, streaming: bool) -> Response {
     } else if endpoint == "responses" {
         post_responses(
             axum::extract::State(state),
-            Extension(key()),
+            Extension(key_ctx),
             HeaderMap::new(),
             Json(serde_json::from_value(req).unwrap()),
         )
@@ -513,14 +903,14 @@ async fn request(state: AppState, endpoint: &str, streaming: bool) -> Response {
     } else if endpoint == "cc" {
         post_messages_cc(
             axum::extract::State(state),
-            Extension(key()),
+            Extension(key_ctx),
             Json(serde_json::from_value(req).unwrap()),
         )
         .await
     } else {
         post_messages(
             axum::extract::State(state),
-            Extension(key()),
+            Extension(key_ctx),
             Json(serde_json::from_value(req).unwrap()),
         )
         .await
@@ -536,6 +926,205 @@ async fn first_content(
         }
     }
     panic!("stream ended without content");
+}
+
+#[tokio::test]
+async fn effective_call_billing_counts_completed_requests_across_protocols() {
+    use crate::admin::client_keys::{BillingMode, ClientKeyManager, KeyAuth};
+
+    for endpoint in ["messages", "cc", "chat", "responses"] {
+        for streaming in [false, true] {
+            let fixture = fixture(Mode::Normal(Duration::ZERO)).await;
+            let manager = Arc::new(ClientKeyManager::new());
+            let entry = manager.create("billable".into(), None, None);
+            manager.update_meta(entry.id, None, None, None, Some((BillingMode::Calls, Some(1))));
+            let state = fixture.state.clone().with_usage(Some(manager.clone()), None, None);
+            assert_eq!(manager.verify_and_touch_ex(&entry.key), KeyAuth::Ok(entry.id));
+            let key_ctx = KeyContext { key_id: entry.id, key_source: TraceKeySource::ClientKey, ..key() };
+            let response = request_with_key(state, endpoint, streaming, key_ctx).await;
+            assert_eq!(response.status(), StatusCode::OK, "{endpoint} streaming={streaming}");
+            to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            let snapshot = manager.list().remove(0);
+            assert_eq!(snapshot.total_successful_calls, 1, "{endpoint} streaming={streaming}");
+            assert_eq!(snapshot.total_input_tokens, 13);
+            assert_eq!(snapshot.total_output_tokens, 17);
+            assert_eq!(manager.verify_and_touch_ex(&entry.key), KeyAuth::CallsOverLimit {
+                id: entry.id, used: 1, limit: 1,
+            });
+        }
+    }
+}
+
+#[tokio::test]
+async fn effective_call_billing_does_not_charge_failed_or_interrupted_requests() {
+    use crate::admin::client_keys::ClientKeyManager;
+
+    for endpoint in ["messages", "cc", "chat", "responses"] {
+        for mode in [Mode::Overloaded, Mode::Interrupted, Mode::Empty, Mode::InvalidFrame] {
+            for streaming in [false, true] {
+                let fixture = fixture(mode).await;
+                let manager = Arc::new(ClientKeyManager::new());
+                let entry = manager.create("billable".into(), None, None);
+                let state = fixture.state.clone().with_usage(Some(manager.clone()), None, None);
+                let key_ctx = KeyContext { key_id: entry.id, key_source: TraceKeySource::ClientKey, ..key() };
+                let response = request_with_key(state, endpoint, streaming, key_ctx).await;
+                let status = response.status();
+                let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+                assert!(status.is_client_error() || status.is_server_error() || String::from_utf8_lossy(&body).contains("error"));
+                assert_eq!(manager.list()[0].total_successful_calls, 0, "{endpoint} streaming={streaming}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn effective_call_billing_does_not_charge_cancelled_streams() {
+    use crate::admin::client_keys::ClientKeyManager;
+
+    for endpoint in ["messages", "cc", "chat", "responses"] {
+        let fixture = fixture(Mode::Stalled).await;
+        let manager = Arc::new(ClientKeyManager::new());
+        let entry = manager.create("billable".into(), None, None);
+        let state = fixture.state.clone().with_usage(Some(manager.clone()), None, None);
+        let key_ctx = KeyContext { key_id: entry.id, key_source: TraceKeySource::ClientKey, ..key() };
+        let mut body = request_with_key(state, endpoint, true, key_ctx).await.into_body().into_data_stream();
+        tokio::time::timeout(Duration::from_secs(2), first_content(&mut body)).await.unwrap();
+        drop(body);
+        assert_eq!(manager.list()[0].total_successful_calls, 0, "{endpoint}");
+    }
+}
+
+#[tokio::test]
+async fn effective_call_billing_counts_system_key() {
+    use crate::admin::client_keys::ClientKeyManager;
+
+    let fixture = fixture(Mode::Normal(Duration::ZERO)).await;
+    let manager = Arc::new(ClientKeyManager::new());
+    manager.sync_system_key("system".into(), None, "fixture-system-key".into());
+    let state = fixture.state.clone().with_usage(Some(manager.clone()), None, None);
+    let response = request(state, "messages", false).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(manager.list()[0].total_successful_calls, 1);
+}
+
+#[tokio::test]
+async fn effective_call_billing_http_quota_and_non_generation_routes() {
+    use crate::admin::client_keys::{BillingMode, ClientKeyManager};
+    use super::middleware::auth_middleware;
+
+    let fixture = fixture(Mode::Normal(Duration::ZERO)).await;
+    let manager = Arc::new(ClientKeyManager::new());
+    let entry = manager.create("billable".into(), None, None);
+    manager.update_meta(entry.id, None, None, None, Some((BillingMode::Calls, Some(1))));
+    let state = fixture.state.clone().with_usage(Some(manager.clone()), None, None);
+    let app = Router::new()
+        .route("/messages", post(post_messages))
+        .route("/count_tokens", post(super::handlers::count_tokens))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware))
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let payload = json!({"model": "gpt-5.6-sol", "max_tokens": 64, "messages": [{"role": "user", "content": "hello"}]});
+    let response = client.post(format!("{base}/count_tokens")).header("x-api-key", &entry.key).json(&payload).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(manager.list()[0].total_successful_calls, 0);
+    let response = client.post(format!("{base}/messages")).header("x-api-key", &entry.key).json(&json!({})).send().await.unwrap();
+    assert!(response.status().is_client_error());
+    assert_eq!(manager.list()[0].total_successful_calls, 0);
+    let response = client.post(format!("{base}/messages")).header("x-api-key", &entry.key).json(&payload).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.bytes().await.unwrap();
+    let response = client.post(format!("{base}/messages")).header("x-api-key", &entry.key).json(&payload).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let error: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(error["error"]["type"], "rate_limit_error");
+    assert!(error["error"]["message"].as_str().unwrap().contains("有效调用次数"));
+    assert_eq!(fixture.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(manager.list()[0].total_successful_calls, 1);
+    task.abort();
+}
+
+#[tokio::test]
+async fn effective_call_billing_compaction_counts_final_success_not_internal_rounds() {
+    use crate::admin::client_keys::ClientKeyManager;
+
+    for streaming in [false, true] {
+        for (mode, expected_calls) in [(Mode::CompactionRetry, 1), (Mode::Tools, 0)] {
+            let fixture = fixture(mode).await;
+            let manager = Arc::new(ClientKeyManager::new());
+            let entry = manager.create("billable".into(), None, None);
+            let state = fixture.state.clone().with_usage(Some(manager.clone()), None, None);
+            let key_ctx = KeyContext { key_id: entry.id, key_source: TraceKeySource::ClientKey, ..key() };
+            let payload = json!({"model": "gpt-5.6-sol", "stream": streaming, "input": [
+                {"role": "user", "content": "Summarize our work"}, {"type": "compaction_trigger"}
+            ]});
+            let response = post_responses(axum::extract::State(state), Extension(key_ctx), HeaderMap::new(), Json(serde_json::from_value(payload).unwrap())).await;
+            let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert!(body.contains(if expected_calls == 1 { "completed" } else { "compaction_error" }), "{body}");
+            assert_eq!(fixture.calls.load(Ordering::Relaxed), 2);
+            assert_eq!(manager.list()[0].total_successful_calls, expected_calls);
+            assert_eq!(manager.list()[0].total_input_tokens, 26);
+        }
+    }
+}
+
+#[tokio::test]
+async fn gateway_raw_tool_arguments_arrive_before_upstream_finishes() {
+    let fixture = fixture(Mode::GatedToolArguments).await;
+    let payload = json!({
+        "model":"gpt-5.6-sol", "max_tokens":64, "stream":true,
+        "messages":[{"role":"user", "content":"Write the requested content."}],
+        "tools":[{
+            "name":"Write", "description":"Write exactly the supplied content.",
+            "input_schema":{
+                "type":"object",
+                "properties":{"file_path":{"type":"string"},"content":{"type":"string"}},
+                "required":["file_path","content"]
+            }
+        }]
+    });
+    let response = post_messages(
+        axum::extract::State(fixture.state.clone()),
+        Extension(key()),
+        Json(serde_json::from_value(payload).unwrap()),
+    ).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let mut received = String::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(chunk) = body.next().await {
+            received.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+            if received.contains("input_json_delta") {
+                return;
+            }
+        }
+        panic!("stream ended before the first tool argument fragment");
+    }).await.expect("tool arguments were buffered while upstream waited for the client");
+    let early_events = parse_sse(&received);
+    let start = early_events.iter().find(|(_, event)| event["content_block"]["type"] == "tool_use").unwrap();
+    assert_eq!(start.1["content_block"]["name"], "Write");
+    assert_eq!(start.1["content_block"]["id"], "call_1");
+    let tool_index = start.1["index"].clone();
+    assert!(!early_events.iter().any(|(kind, event)| kind == "content_block_stop" && event["index"] == tool_index));
+    assert!(!received.contains("message_stop"));
+    fixture.release_tool_arguments.notify_one();
+    while let Some(chunk) = body.next().await {
+        received.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+    }
+    let events = parse_sse(&received);
+    let fragments: Vec<_> = events.iter()
+        .filter(|(_, event)| event["delta"]["type"] == "input_json_delta")
+        .map(|(_, event)| event["delta"]["partial_json"].as_str().unwrap())
+        .collect();
+    assert_eq!(fragments.len(), 2);
+    let input: serde_json::Value = serde_json::from_str(&fragments.concat()).unwrap();
+    assert_eq!(input, json!({"file_path":"/not-created","content":"first second"}));
+    assert_eq!(events.iter().filter(|(kind, event)| kind == "content_block_stop" && event["index"] == tool_index).count(), 1);
+    assert!(events.iter().any(|(kind, event)| kind == "message_delta" && event["delta"]["stop_reason"] == "tool_use"));
+    assert_eq!(events.last().unwrap().0, "message_stop");
 }
 
 #[tokio::test]
@@ -896,6 +1485,15 @@ async fn gateway_partial_tool_before_refusal_preserves_terminal_reason() {
             let status = response.status();
             let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
             let body = String::from_utf8_lossy(&bytes);
+            if streaming && matches!(mode, Mode::RefusedWithPartialTool) {
+                let events = parse_sse(&body);
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(events.last().unwrap().1["error"]["type"], "permission_error");
+                assert!(body.contains("refusal"));
+                assert!(!body.contains("message_stop"));
+                assert!(!body.contains("upstream_tool_json_error"));
+                continue;
+            }
             if status != StatusCode::OK
                 || !body.contains("\"refusal\"")
                 || body.contains("upstream_tool_json_error")
@@ -908,12 +1506,18 @@ async fn gateway_partial_tool_before_refusal_preserves_terminal_reason() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// 声明了 `run` 工具的请求，返回 (状态码, 响应体)。
+/// 声明了 `run` 工具的请求（ClaudeCode 兼容模式下开启工具截断缓冲与代理内续写），返回 (状态码, 响应体)。
 async fn request_with_run_tool(
-    state: AppState,
+    mut state: AppState,
     endpoint: &str,
     streaming: bool,
 ) -> (StatusCode, String) {
+    state.tool_compatibility_mode = ToolCompatibilityMode::ClaudeCode;
+    if let Some(provider) = &state.kiro_provider {
+        provider
+            .token_manager()
+            .set_tool_compatibility_mode_for_test(ToolCompatibilityMode::ClaudeCode);
+    }
     let payload = json!({
         "model":"gpt-5.6-sol","max_tokens":64,"stream":streaming,
         "messages":[{"role":"user","content":"hello"}],
@@ -2111,4 +2715,512 @@ async fn gateway_dsh_master_key_reports_cache_hits_without_session_header() {
     let (read_other, create_other) = send(other).await;
     assert_eq!(read_other, 0, "不同会话不应命中");
     assert!(create_other > 0);
+}
+
+#[tokio::test]
+async fn gateway_refusal_fallback_streaming_and_sticky_session() {
+    use crate::model::refusal_fallback::{RefusalFallbackConfig, RefusalFallbackManager};
+
+    let f = fixture(Mode::RefusalFallbackCyber).await;
+    let store = Arc::new(TraceStore::open_in_memory().unwrap());
+    let mgr = RefusalFallbackManager::new(RefusalFallbackConfig {
+        enabled: true,
+        session_ttl_secs: 900,
+        ..Default::default()
+    });
+    let state = f
+        .state
+        .clone()
+        .with_trace_store(Some(store.clone()))
+        .with_refusal_fallback(Some(mgr.clone()));
+
+    let session_user = "user_0000000000000000000000000000000000000000000000000000000000000000_account__session_11111111-2222-3333-4444-555555555555";
+    let make_req = |prompt: &str| {
+        json!({
+            "model": "claude-opus-5.5",
+            "max_tokens": 1024,
+            "stream": true,
+            "thinking": { "type": "adaptive" },
+            "output_config": { "effort": "high" },
+            "metadata": { "user_id": session_user },
+            "messages": [{ "role": "user", "content": prompt }]
+        })
+    };
+
+    // 第 1 轮：5.5 仅输出思考后触发 CYBER 拒答 → 无缝关闭思考块 #0，回退到 4.8 完成作答
+    let resp1 = post_messages(
+        axum::extract::State(state.clone()),
+        Extension(key()),
+        Json(serde_json::from_value(make_req("turn 1")).unwrap()),
+    )
+    .await;
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let sse1 = body_string(resp1).await;
+    let events1 = parse_sse(&sse1);
+    let shape1 = sse_shape(&events1);
+    assert_eq!(shape1.first().map(String::as_str), Some("message_start"));
+    assert_eq!(shape1.last().map(String::as_str), Some("message_stop"));
+    assert!(
+        events1.iter().any(|(ev, data)| {
+            ev == "content_block_delta"
+                && data["index"] == 0
+                && data["delta"]["type"] == "signature_delta"
+        }),
+        "5.5 思考块 #0 回退前应以 signature_delta 正常收尾: {events1:?}"
+    );
+    assert!(
+        shape1.contains(&"content_block_stop#0".to_owned())
+            && shape1.contains(&"content_block_start#1".to_owned())
+            && shape1.contains(&"content_block_start#2".to_owned()),
+        "回退后块索引应单调递增且不重叠: {shape1:?}"
+    );
+    assert!(
+        sse_text(&events1).contains("Fallback answer from 4.8"),
+        "{events1:?}"
+    );
+    let delta1 = events1
+        .iter()
+        .find(|(ev, _)| ev == "message_delta")
+        .map(|(_, d)| d)
+        .unwrap();
+    assert_eq!(delta1["delta"]["stop_reason"], "end_turn", "{delta1}");
+    assert!(delta1["delta"].get("stop_details").is_none(), "{delta1}");
+
+    {
+        let bodies = f.bodies.lock();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(
+            bodies[0]["conversationState"]["currentMessage"]["userInputMessage"]["modelId"],
+            "claude-opus-5.5"
+        );
+        assert_eq!(
+            bodies[1]["conversationState"]["currentMessage"]["userInputMessage"]["modelId"],
+            "claude-opus-4.8"
+        );
+    }
+
+    // 第 2 轮：同一会话命中粘性回退 → 直接路由到 4.8，不再请求 5.5
+    let resp2 = post_messages(
+        axum::extract::State(state.clone()),
+        Extension(key()),
+        Json(serde_json::from_value(make_req("turn 2")).unwrap()),
+    )
+    .await;
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let events2 = parse_sse(&body_string(resp2).await);
+    assert!(
+        sse_text(&events2).contains("Fallback answer from 4.8"),
+        "{events2:?}"
+    );
+    {
+        let bodies = f.bodies.lock();
+        assert_eq!(bodies.len(), 3, "粘性命中应跳过 5.5 直接走 4.8");
+        assert_eq!(
+            bodies[2]["conversationState"]["currentMessage"]["userInputMessage"]["modelId"],
+            "claude-opus-4.8"
+        );
+    }
+
+    let stats = mgr.stats();
+    assert_eq!(stats.fallback_triggered, 1);
+    assert_eq!(stats.sticky_hits, 1);
+    assert_eq!(stats.active_sessions, 1);
+
+    let mut records = Vec::new();
+    for _ in 0..50 {
+        records = store
+            .query_paged(&TraceQuery {
+                limit: 10,
+                ..Default::default()
+            })
+            .0;
+        if records.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(records.len(), 2, "两轮均应写入 trace: {records:?}");
+    let details: Vec<Option<&str>> = records
+        .iter()
+        .map(|r| r.refusal_detail.as_deref())
+        .collect();
+    assert!(details.contains(&Some("CYBER: Cannot continue on 5.5.")), "{details:?}");
+    assert!(details.contains(&Some("sticky_session_fallback")), "{details:?}");
+    assert!(records.iter().all(|r| r.fallback_model.as_deref() == Some("claude-opus-4.8")));
+    assert!(records.iter().all(|r| r.thinking_match.as_deref() == Some("match")), "{records:?}");
+    assert!(records.iter().all(|r| r.stop_reason.as_deref() == Some("end_turn")), "{records:?}");
+}
+
+#[tokio::test]
+async fn gateway_refusal_fallback_non_stream() {
+    use crate::model::refusal_fallback::{RefusalFallbackConfig, RefusalFallbackManager};
+
+    let f = fixture(Mode::RefusalFallbackCyber).await;
+    let store = Arc::new(TraceStore::open_in_memory().unwrap());
+    let mgr = RefusalFallbackManager::new(RefusalFallbackConfig {
+        enabled: true,
+        session_ttl_secs: 0,
+        ..Default::default()
+    });
+    let state = f
+        .state
+        .clone()
+        .with_trace_store(Some(store.clone()))
+        .with_refusal_fallback(Some(mgr.clone()));
+
+    let payload = json!({
+        "model": "claude-opus-5.5",
+        "max_tokens": 512,
+        "stream": false,
+        "messages": [{ "role": "user", "content": "hello" }]
+    });
+    let resp = post_messages(
+        axum::extract::State(state),
+        Extension(key()),
+        Json(serde_json::from_value(payload).unwrap()),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(body["stop_reason"], "end_turn", "{body}");
+    assert!(body.get("stop_details").is_none(), "{body}");
+    let texts: String = body["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
+        .collect();
+    assert!(texts.contains("Fallback answer from 4.8"), "{body}");
+    assert_eq!(f.calls.load(Ordering::Relaxed), 2);
+    assert_eq!(mgr.stats().fallback_triggered, 1);
+    assert_eq!(mgr.stats().active_sessions, 0, "TTL=0 时不应写入粘性表");
+
+    let mut records = Vec::new();
+    for _ in 0..50 {
+        records = store
+            .query_paged(&TraceQuery {
+                limit: 10,
+                ..Default::default()
+            })
+            .0;
+        if !records.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].fallback_model.as_deref(), Some("claude-opus-4.8"));
+    assert_eq!(
+        records[0].refusal_detail.as_deref(),
+        Some("CYBER: Cannot continue on 5.5.")
+    );
+    assert_eq!(records[0].stop_reason.as_deref(), Some("end_turn"));
+}
+
+#[tokio::test]
+async fn gateway_refusal_fallback_preserves_cost_ledger_metering() {
+    use crate::admin::{
+        AdminService, AdminState, ClientKeyManager, GroupManager, UsageAggregator,
+        costs::CostStore, create_admin_router,
+    };
+    use crate::model::refusal_fallback::{RefusalFallbackConfig, RefusalFallbackManager};
+
+    let directory = std::env::temp_dir().join(format!(
+        "kiro-costs-refusal-fallback-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let mut f = fixture(Mode::RefusalFallbackCyber).await;
+    let cost_store = CostStore::open(directory.join("costs.db")).unwrap();
+    Arc::get_mut(f.state.kiro_provider.as_mut().unwrap())
+        .unwrap()
+        .set_cost_store(cost_store.clone());
+    let provider = f.state.kiro_provider.as_ref().unwrap().clone();
+    let credential_id = provider.token_manager().snapshot().entries[0].id;
+    let mgr = RefusalFallbackManager::new(RefusalFallbackConfig {
+        enabled: true,
+        session_ttl_secs: 0,
+        ..Default::default()
+    });
+    let state = f.state.clone().with_refusal_fallback(Some(mgr));
+
+    for stream in [true, false] {
+        let resp = post_messages(
+            axum::extract::State(state.clone()),
+            Extension(key()),
+            Json(
+                serde_json::from_value(json!({
+                    "model": "claude-opus-5.5",
+                    "max_tokens": 512,
+                    "stream": stream,
+                    "messages": [{ "role": "user", "content": "hello" }]
+                }))
+                .unwrap(),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = body_string(resp).await;
+    }
+    cost_store.flush().await.unwrap();
+
+    let admin = AdminState::new(
+        "fixture-admin-only",
+        AdminService::new(provider.token_manager().clone(), vec!["fixture".into()])
+            .with_kiro_provider(provider),
+        Arc::new(ClientKeyManager::new()),
+        Arc::new(UsageAggregator::new()),
+        Arc::new(TraceStore::open_in_memory().unwrap()),
+        Arc::new(GroupManager::new()),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, create_admin_router(admin)).await.unwrap();
+    });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let now = chrono::Utc::now();
+    let report: serde_json::Value = client
+        .get(format!("{base}/costs/overview"))
+        .query(&[
+            ("from", (now - chrono::Duration::minutes(2)).to_rfc3339()),
+            ("to", (now + chrono::Duration::minutes(2)).to_rfc3339()),
+            ("credentialId", credential_id.to_string()),
+        ])
+        .header("x-api-key", "fixture-admin-only")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 2 requests × (1 refused attempt without meteringEvent + 1 fallback attempt with 0.15 credits)
+    assert_eq!(report["totals"]["attempts"], 4, "{report}");
+    assert_eq!(report["totals"]["reportedCredits"], "0.3", "{report}");
+    assert_eq!(report["totals"]["partialMeteringCalls"], 0, "回退前后均不应误记为中断/部分计量: {report}");
+    assert_eq!(report["totals"]["missingMeteringCalls"], 2, "{report}");
+
+    server.abort();
+    let _ = server.await;
+    cost_store.shutdown().await.unwrap();
+    drop(cost_store);
+    drop(f);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test]
+async fn gateway_refusal_fallback_skips_non_cyber_and_forwards_stop_details() {
+    use crate::model::refusal_fallback::{RefusalFallbackConfig, RefusalFallbackManager};
+
+    let f = fixture(Mode::RefusalFallbackBio).await;
+    let mgr = RefusalFallbackManager::new(RefusalFallbackConfig {
+        enabled: true,
+        session_ttl_secs: 900,
+        ..Default::default()
+    });
+    let state = f.state.clone().with_refusal_fallback(Some(mgr.clone()));
+
+    // 非流式：BIO 拒答绝不回退，并透传标准 stop_details
+    let non_stream_resp = post_messages(
+        axum::extract::State(state.clone()),
+        Extension(key()),
+        Json(
+            serde_json::from_value(json!({
+                "model": "claude-opus-5.5",
+                "max_tokens": 512,
+                "stream": false,
+                "messages": [{ "role": "user", "content": "hello" }]
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(non_stream_resp.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&body_string(non_stream_resp).await).unwrap();
+    assert_eq!(body["stop_reason"], "refusal", "{body}");
+    assert_eq!(
+        body["stop_details"],
+        json!({
+            "type": "refusal",
+            "category": "bio",
+            "explanation": "Safety policy refusal."
+        }),
+        "{body}"
+    );
+    assert_eq!(f.calls.load(Ordering::Relaxed), 1, "BIO 不得触发回退");
+
+    // 流式：BIO 拒答同样绝不回退，并在 message_delta 中透传 stop_details
+    let stream_resp = post_messages(
+        axum::extract::State(state),
+        Extension(key()),
+        Json(
+            serde_json::from_value(json!({
+                "model": "claude-opus-5.5",
+                "max_tokens": 512,
+                "stream": true,
+                "messages": [{ "role": "user", "content": "hello" }]
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(stream_resp.status(), StatusCode::OK);
+    let events = parse_sse(&body_string(stream_resp).await);
+    let delta = events
+        .iter()
+        .find(|(ev, _)| ev == "message_delta")
+        .map(|(_, d)| d)
+        .unwrap();
+    assert_eq!(delta["delta"]["stop_reason"], "refusal", "{delta}");
+    assert_eq!(
+        delta["delta"]["stop_details"],
+        json!({
+            "type": "refusal",
+            "category": "bio",
+            "explanation": "Safety policy refusal."
+        }),
+        "{delta}"
+    );
+    assert_eq!(f.calls.load(Ordering::Relaxed), 2);
+    assert_eq!(mgr.stats().fallback_triggered, 0);
+}
+
+#[tokio::test]
+async fn gateway_refusal_fallback_skips_after_visible_text() {
+    use crate::model::refusal_fallback::{RefusalFallbackConfig, RefusalFallbackManager};
+
+    let f = fixture(Mode::RefusalFallbackAfterText).await;
+    let mgr = RefusalFallbackManager::new(RefusalFallbackConfig {
+        enabled: true,
+        session_ttl_secs: 900,
+        ..Default::default()
+    });
+    let state = f.state.clone().with_refusal_fallback(Some(mgr.clone()));
+
+    let resp = post_messages(
+        axum::extract::State(state),
+        Extension(key()),
+        Json(
+            serde_json::from_value(json!({
+                "model": "claude-opus-5.5",
+                "max_tokens": 512,
+                "stream": true,
+                "messages": [{ "role": "user", "content": "hello" }]
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let events = parse_sse(&body_string(resp).await);
+    assert!(sse_text(&events).contains("partial visible text"), "{events:?}");
+    let delta = events
+        .iter()
+        .find(|(ev, _)| ev == "message_delta")
+        .map(|(_, d)| d)
+        .unwrap();
+    assert_eq!(delta["delta"]["stop_reason"], "refusal", "{delta}");
+    assert_eq!(delta["delta"]["stop_details"]["category"], "cyber", "{delta}");
+    assert_eq!(f.calls.load(Ordering::Relaxed), 1, "已输出可见正文后不可回退");
+    assert_eq!(mgr.stats().fallback_triggered, 0);
+}
+
+#[tokio::test]
+async fn refusal_fallback_admin_config_api_validates_persists_and_hot_reloads() {
+    use crate::admin::{
+        AdminService, AdminState, ClientKeyManager, GroupManager, UsageAggregator,
+        create_admin_router,
+    };
+    use crate::model::refusal_fallback::RefusalFallbackManager;
+
+    let path = std::env::temp_dir().join(format!(
+        "refusal-fallback-api-{}.json",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::write(&path, "{}").unwrap();
+    let cfg = Config::load(&path).unwrap();
+    let fb_mgr = RefusalFallbackManager::new(cfg.refusal_fallback.clone());
+    let fixture = fixture_with_config(Mode::Reply(&["ok"]), cfg).await;
+    let manager = fixture.state.kiro_provider.as_ref().unwrap().token_manager();
+    let service = AdminService::new(manager.clone(), vec!["fixture".into()])
+        .with_refusal_fallback(Some(fb_mgr.clone()));
+    let state = AdminState::new(
+        "fixture-admin-only",
+        service,
+        Arc::new(ClientKeyManager::new()),
+        Arc::new(UsageAggregator::new()),
+        Arc::new(TraceStore::open_in_memory().unwrap()),
+        Arc::new(GroupManager::new()),
+    );
+    let app = create_admin_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/config/refusal-fallback",
+        listener.local_addr().unwrap()
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 未鉴权必须返回 401
+    assert_eq!(
+        client.get(&url).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 默认配置
+    let initial: serde_json::Value = client
+        .get(&url)
+        .header("x-api-key", "fixture-admin-only")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(initial["enabled"], false);
+    assert_eq!(initial["models"]["claude-opus-5.5"], "claude-opus-4.8");
+    assert_eq!(initial["sessionTtlSecs"], 900);
+
+    // 校验非法配置：自环 / 互环 / 超长 TTL
+    for invalid in [
+        json!({"models": {"claude-opus-5.5": "claude-opus-5-5"}}),
+        json!({"models": {"claude-opus-5.5": "claude-opus-4.8", "claude-opus-4.8": "claude-opus-5.5"}}),
+        json!({"sessionTtlSecs": 999_999}),
+    ] {
+        let resp = client
+            .put(&url)
+            .header("x-api-key", "fixture-admin-only")
+            .json(&invalid)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{invalid}");
+    }
+
+    // 开启并修改 TTL，验证热更新与落盘持久化
+    let updated_resp = client
+        .put(&url)
+        .header("x-api-key", "fixture-admin-only")
+        .json(&json!({"enabled": true, "sessionTtlSecs": 600}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(updated_resp.status(), StatusCode::OK);
+    let updated: serde_json::Value = updated_resp.json().await.unwrap();
+    assert_eq!(updated["enabled"], true);
+    assert_eq!(updated["sessionTtlSecs"], 600);
+    assert_eq!(
+        fb_mgr.lookup_target_model("claude-opus-5.5").as_deref(),
+        Some("claude-opus-4.8")
+    );
+
+    let reloaded = Config::load(&path).unwrap();
+    assert!(reloaded.refusal_fallback.enabled);
+    assert_eq!(reloaded.refusal_fallback.session_ttl_secs, 600);
+
+    server.abort();
+    std::fs::remove_file(&path).unwrap();
 }

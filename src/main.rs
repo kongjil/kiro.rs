@@ -8,6 +8,9 @@ mod kiro;
 mod model;
 pub mod token;
 
+#[cfg(test)]
+mod credential_startup_tests;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -40,6 +43,20 @@ async fn main() {
         .credentials
         .unwrap_or_else(|| KiroCredentials::default_credentials_path().to_string());
 
+    if args.deduplicate_credentials {
+        match kiro::credential_dedup::run(
+            std::path::Path::new(&credentials_path),
+            args.apply_credential_dedup,
+        ) {
+            Ok(report) => println!("{}", serde_json::to_string_pretty(&report).unwrap()),
+            Err(error) => {
+                eprintln!("凭据去重失败：{error:#}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     // 文件不存在时自动初始化（Docker 首次部署友好）
     ensure_config_files(&config_path, &credentials_path);
 
@@ -69,18 +86,15 @@ async fn main() {
 
     // 检查 KIRO_API_KEY 环境变量，自动创建 API Key 凭据
     if let Ok(kiro_api_key) = std::env::var("KIRO_API_KEY") {
-        if kiro_api_key.is_empty() {
-            tracing::warn!("KIRO_API_KEY 环境变量已设置但为空，视为未配置");
-        } else {
-            tracing::info!("检测到 KIRO_API_KEY 环境变量，添加 API Key 凭据（最高优先级）");
-            let api_key_cred = KiroCredentials {
-                kiro_api_key: Some(kiro_api_key),
-                auth_method: Some("api_key".to_string()),
-                priority: 0,
-                ..Default::default()
-            };
-            credentials_list.insert(0, api_key_cred);
-        }
+        merge_environment_api_key(&mut credentials_list, kiro_api_key);
+    }
+
+    let duplicate_groups = kiro::credential_dedup::duplicate_groups(&credentials_list);
+    if !duplicate_groups.is_empty() {
+        tracing::warn!(
+            groups = duplicate_groups.len(),
+            "发现历史重复凭据；停止服务后使用 --deduplicate-credentials 预览，确认后加 --apply-credential-dedup 清理"
+        );
     }
 
     tracing::info!("已加载 {} 个凭据配置", credentials_list.len());
@@ -170,11 +184,19 @@ async fn main() {
     });
     let token_manager = Arc::new(token_manager);
     token_manager.start_model_cache_warmer();
-    let kiro_provider = Arc::new(KiroProvider::new(
+    let mut kiro_provider = KiroProvider::new(
         token_manager.clone(),
         endpoints,
         config.default_endpoint.clone(),
-    ));
+    );
+    if config.cost_tracking_enabled {
+        let dir = token_manager.cache_dir().unwrap_or_else(|| ".".into());
+        match admin::costs::CostStore::open(dir.join("costs.db")) {
+            Ok(store) => kiro_provider.set_cost_store(store),
+            Err(error) => tracing::error!(%error, "账号成本账本无法打开"),
+        }
+    }
+    let kiro_provider = Arc::new(kiro_provider);
 
     // 初始化自定义模型注册表（启动时装载一次，运行期只读）
     model::custom_models::init(config.custom_models.clone());
@@ -356,19 +378,44 @@ async fn main() {
     let custom_headers_manager = model::custom_headers::CustomHeadersManager::new(
         config.custom_headers.clone(),
     );
+    let refusal_fallback_manager = model::refusal_fallback::RefusalFallbackManager::new(
+        config.refusal_fallback.clone(),
+    );
+    {
+        let fb_cfg = refusal_fallback_manager.config();
+        if fb_cfg.enabled {
+            tracing::info!(
+                rules = fb_cfg.models.len(),
+                session_ttl_secs = fb_cfg.session_ttl_secs,
+                "内容过滤拒答自动回退已开启"
+            );
+        }
+        let mgr = refusal_fallback_manager.clone();
+        tokio::spawn(async move {
+            let interval = std::time::Duration::from_secs(300);
+            loop {
+                tokio::time::sleep(interval).await;
+                mgr.evict_expired();
+            }
+        });
+    }
 
-    let anthropic_app = anthropic::create_router_with_shared_provider_and_shared_billing_prices(
-        Some(kiro_provider.clone()),
+    let anthropic_state = anthropic::middleware::AppState::new(
         config.extract_thinking,
         config.tool_compatibility_mode,
+    )
+    .with_shared_kiro_provider(kiro_provider.clone())
+    .with_usage(
         Some(client_key_manager.clone()),
         Some(usage_recorder.clone()),
         Some(usage_aggregator.clone()),
-        Some(cache_meter.clone()),
-        trace_store.clone(),
-        billing_prices.clone(),
-        Some(custom_headers_manager.clone()),
-    );
+    )
+    .with_cache_meter(Some(cache_meter.clone()))
+    .with_trace_store(trace_store.clone())
+    .with_shared_billing_prices(billing_prices.clone())
+    .with_custom_headers(Some(custom_headers_manager.clone()))
+    .with_refusal_fallback(Some(refusal_fallback_manager.clone()));
+    let anthropic_app = anthropic::router::create_router_with_state(anthropic_state);
 
     // 构建 Admin API 路由（配置了非空 adminApiKey 时启用）
     // 安全检查：空字符串被视为未配置，防止空 key 绕过认证
@@ -393,7 +440,8 @@ async fn main() {
                         Some(usage_recorder.clone()),
                     )
                     .with_cache_meter(cache_meter.clone())
-                    .with_custom_headers(Some(custom_headers_manager.clone()));
+                    .with_custom_headers(Some(custom_headers_manager.clone()))
+                    .with_refusal_fallback(Some(refusal_fallback_manager.clone()));
             let admin_state = admin::AdminState::new(
                 admin_key,
                 admin_service,
@@ -454,12 +502,62 @@ async fn main() {
 
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
     // with_connect_info：把 TCP 对端地址注入请求扩展，直连部署下作为客户端 IP 的兜底
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .await
-    .unwrap();
+    let (stopping, stopped) = tokio::sync::oneshot::channel();
+    let server = async move {
+        axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+            .with_graceful_shutdown(async move {
+                shutdown_signal().await;
+                tracing::info!("收到退出信号，停止接单并等待在途请求");
+                let _ = stopping.send(());
+            }).await
+    };
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => {
+            if let Err(error) = result { tracing::error!(%error, "HTTP 服务退出"); }
+        }
+        _ = stopped => {
+            match tokio::time::timeout(std::time::Duration::from_secs(30), &mut server).await {
+                Ok(Ok(())) => {},
+                Ok(Err(error)) => tracing::error!(%error, "HTTP 服务退出"),
+                Err(_) => tracing::warn!("在途请求未在 30 秒内结束，将记录未完成的成本采集"),
+            }
+        }
+    }
+    if let Some(store) = kiro_provider.cost_store()
+        && let Err(error) = store.shutdown().await {
+            tracing::error!(%error, "成本账本未能完成停机排空");
+    }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("安装 SIGTERM 处理器失败");
+        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
+    }
+    #[cfg(not(unix))]
+    { let _ = tokio::signal::ctrl_c().await; }
+}
+
+fn merge_environment_api_key(credentials: &mut Vec<KiroCredentials>, api_key: String) {
+    if api_key.trim().is_empty() {
+        tracing::warn!("KIRO_API_KEY 环境变量已设置但为空，视为未配置");
+        return;
+    }
+    if credentials.iter().any(|credential| credential.kiro_api_key.as_deref() == Some(&api_key)) {
+        tracing::info!("KIRO_API_KEY 已存在于凭据文件，沿用原记录及其配置");
+        return;
+    }
+    tracing::info!("检测到新的 KIRO_API_KEY，添加 API Key 凭据");
+    credentials.insert(0, KiroCredentials {
+        kiro_api_key: Some(api_key),
+        auth_method: Some("api_key".to_string()),
+        priority: 0,
+        created_at: Some(chrono::Utc::now().to_rfc3339()),
+        ..Default::default()
+    });
 }
 
 /// 文件不存在时初始化配置/凭证文件

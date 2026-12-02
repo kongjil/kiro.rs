@@ -20,7 +20,9 @@ use super::{
         get_account_throttle_config, get_all_credentials, get_billing_prices,
         get_credential_balance, get_credential_metadata_schema, get_credential_models,
         get_current_models, get_global_proxy, get_custom_models, get_custom_headers,
+        get_refusal_fallback_config, set_refusal_fallback_config,
         get_api_domain, get_cache_metering_config, get_session_affinity_config,
+        get_tool_compatibility_mode, set_tool_compatibility_mode,
         get_load_balancing_mode, get_log_governance_config, get_model_api_retry_config,
         get_proxy_failover_config, get_proxy_pool, get_quota_reset_recovery_config,
         get_self_heal_config, rotate_credential_proxies, set_proxy_failover_config,
@@ -39,7 +41,8 @@ use super::{
         set_log_governance_config, set_model_api_retry_config, set_proxy_enabled, set_quota_reset_recovery_config,
         set_self_heal_config, set_update_config, start_idc_login, start_idc_relogin,
         start_social_login, start_social_relogin,
-        stats_by_credential, stats_by_key, stats_by_model, stats_overview, stats_timeseries,
+        stats_by_credential, stats_by_key, stats_by_model, stats_credential_activity, stats_overview,
+        stats_timeseries,
         test_model,
         trace_failure_stats, update_admin_key, update_client_key, update_credential, update_group,
         update_refresh_token,
@@ -77,6 +80,7 @@ const MAX_ADMIN_BODY_SIZE: usize = 50 * 1024 * 1024;
 pub fn create_admin_router(state: AdminState) -> Router {
     // 需要登录API密钥认证的路由
     let authenticated = Router::new()
+        .merge(super::costs::router())
         .route("/config/quota-alerts", get(get_alerts).put(update_alerts))
         .route("/config/quota-alerts/test", post(test_alerts))
         .route(
@@ -141,6 +145,10 @@ pub fn create_admin_router(state: AdminState) -> Router {
             get(get_api_domain).put(set_api_domain),
         )
         .route(
+            "/config/tool-compatibility",
+            get(get_tool_compatibility_mode).put(set_tool_compatibility_mode),
+        )
+        .route(
             "/config/account-throttle",
             get(get_account_throttle_config).put(set_account_throttle_config),
         )
@@ -199,6 +207,10 @@ pub fn create_admin_router(state: AdminState) -> Router {
         .route(
             "/config/custom-headers",
             get(get_custom_headers).put(set_custom_headers),
+        )
+        .route(
+            "/config/refusal-fallback",
+            get(get_refusal_fallback_config).put(set_refusal_fallback_config),
         )
         .route(
             "/config/update",
@@ -262,6 +274,7 @@ pub fn create_admin_router(state: AdminState) -> Router {
         .route("/stats/timeseries", get(stats_timeseries))
         .route("/stats/by-model", get(stats_by_model))
         .route("/stats/by-credential", get(stats_by_credential))
+        .route("/stats/credential-activity", get(stats_credential_activity))
         .route("/stats/by-key", get(stats_by_key))
         .route("/traces/failure-stats", get(trace_failure_stats))
         .route("/traces", get(list_traces))

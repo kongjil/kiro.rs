@@ -582,6 +582,8 @@ export type PollSocialLoginResponse = PollIdcLoginResponse
 
 // ============ 客户端 API Key 分发 ============
 
+export type ClientKeyBillingMode = 'credits' | 'calls'
+
 export interface ClientKeyItem {
   id: number
   /** 脱敏后的 Key（仅展示） */
@@ -592,6 +594,9 @@ export interface ClientKeyItem {
   createdAt: string
   lastUsedAt?: string
   totalCalls: number
+  totalSuccessfulCalls: number
+  billingMode: ClientKeyBillingMode
+  maxCalls?: number
   totalInputTokens: number
   totalOutputTokens: number
   totalCacheCreationTokens: number
@@ -638,6 +643,8 @@ export interface CreateClientKeyRequest {
   /** 下游计费策略（不传表示原始模式） */
   billing?: BillingPolicy
   sellMultiplier?: number
+  billingMode?: ClientKeyBillingMode
+  maxCalls?: number
 }
 
 /** 创建响应：明文 Key 仅在此处返回一次 */
@@ -656,6 +663,8 @@ export interface UpdateClientKeyRequest {
   /** 下游计费策略（不传表示不修改；传入则整体替换） */
   billing?: BillingPolicy
   sellMultiplier?: number | null
+  billingMode?: ClientKeyBillingMode
+  maxCalls?: number | null
 }
 
 /**
@@ -758,14 +767,22 @@ export interface ModelDistribution {
   credits: number
 }
 
+export interface CredentialActivity {
+  todayCalls: number
+  rpm: number
+}
+
+export type CredentialActivityResponse = Record<string, CredentialActivity>
+
 export interface CredentialDistribution {
   credentialId: number
   email?: string
   calls: number
   inputTokens: number
   outputTokens: number
-  cacheCreationTokens: number
-  cacheReadTokens: number
+  /** Older servers may not provide cache counters. Missing values mean unknown. */
+  cacheCreationTokens?: number
+  cacheReadTokens?: number
   credits: number
   errors: number
   accountCost: number
@@ -858,11 +875,29 @@ export interface TraceRecord {
   usageSource?: UsageSource | null
   /** 客户端 IP（X-Forwarded-For / X-Real-IP 优先，回落到 TCP 对端）；老记录为 null */
   clientIp?: string | null
+  /** 客户端请求的思考配置（规范化前），如 adaptive:xhigh / enabled:20000 / effort:high / disabled / none */
+  clientEffort?: string | null
+  /** 实际下发给上游的思考控制，如 output_config:high / reasoning:xhigh / prompt:adaptive:high / none */
+  upstreamEffort?: string | null
+  /** 上游实际返回的思考形式：native / redacted / tag / suppressed / none */
+  returnedThinkingMode?: ReturnedThinkingMode | null
+  /** 上游实际返回的思考字符数（Unicode 字符数） */
+  returnedThinkingChars?: number | null
+  /** 思考强度三段式一致性判定：match / downgraded / mismatch */
+  thinkingMatch?: ThinkingMatch | null
+  /** 最终终止原因（end_turn / tool_use / refusal / max_tokens 等） */
+  stopReason?: string | null
+  /** 触发拒答自动回退或会话粘性回退时实际执行的上游模型 */
+  fallbackModel?: string | null
+  /** 上游内容过滤拒答说明或粘性回退标记（如 CYBER: ... / sticky_session_fallback） */
+  refusalDetail?: string | null
   attempts: TraceAttempt[]
 }
 
 export type StickyOutcome = 'hit' | 'miss_first' | 'miss_unavailable' | 'off'
 export type UsageSource = 'provider' | 'simulated' | 'none'
+export type ThinkingMatch = 'match' | 'downgraded' | 'mismatch'
+export type ReturnedThinkingMode = 'native' | 'redacted' | 'tag' | 'suppressed' | 'none'
 
 /** 链路查询参数 */
 export interface TraceQuery {
@@ -881,6 +916,10 @@ export interface TraceQuery {
   sessionId?: string
   /** 仅返回换号请求（previousCredentialId 非空且 != finalCredentialId） */
   onlySwitched?: boolean
+  /** 仅返回思考强度不一致 / 降级改写 / 思考被吞的请求 */
+  onlyThinkingMismatch?: boolean
+  /** 仅返回上游内容过滤拒答（stop_reason = refusal）的请求 */
+  onlyRefusal?: boolean
   /** 客户端 IP 精确匹配 */
   clientIp?: string
   /** 时间窗口起点（Unix 秒，含）。与后端 traces.ts_epoch 同单位 */
@@ -995,3 +1034,18 @@ export interface UpdateGroupRequest {
   /** 重置优先级反转为继承全局 */
   resetInvertPriority?: boolean
 }
+
+// ============ 内容过滤拒答自动回退 ============
+
+export interface RefusalFallbackConfig {
+  enabled: boolean
+  models: Record<string, string>
+  sessionTtlSecs: number
+  fallbackTriggered: number
+  stickyHits: number
+  activeSessions: number
+}
+
+export type RefusalFallbackConfigPatch = Partial<
+  Pick<RefusalFallbackConfig, 'enabled' | 'models' | 'sessionTtlSecs'>
+>

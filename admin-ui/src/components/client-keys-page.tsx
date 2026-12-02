@@ -8,7 +8,7 @@ import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import {
-  Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
+  Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue,
 } from '@/components/ui/select'
 import {
   DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem,
@@ -24,7 +24,7 @@ import {
 import { useGroupOptions } from '@/hooks/use-groups'
 import { listClientKeys } from '@/api/client-keys'
 import { GroupMultiSelect } from '@/components/group-select'
-import type { ClientKeyItem, CreateClientKeyResponse, ClientKeyQueryParams, SortDir } from '@/types/api'
+import type { ClientKeyItem, ClientKeyBillingMode, CreateClientKeyResponse, ClientKeyQueryParams, SortDir } from '@/types/api'
 import { extractErrorMessage, formatCredits } from '@/lib/utils'
 import { useConfirm } from '@/components/ui/confirm-dialog'
 import { ConsoleTable, type ConsoleColumn } from '@/components/console/data-table'
@@ -59,6 +59,62 @@ function parseSellMultiplier(raw: string): number | undefined {
   if (!raw.trim()) return undefined
   const n = Number(raw)
   return Number.isFinite(n) && n >= 0 ? n : undefined
+}
+
+function parseMaxCallsInput(raw: string): number | null | 'invalid' {
+  const value = parseMaxCreditsInput(raw)
+  if (value === null || value === 'invalid') return value
+  return Number.isSafeInteger(value) ? value : 'invalid'
+}
+
+function BillingFields({ id, mode, onModeChange, limit, onLimitChange, disabled }: {
+  id: string
+  mode: ClientKeyBillingMode
+  onModeChange: (mode: ClientKeyBillingMode) => void
+  limit: string
+  onLimitChange: (value: string) => void
+  disabled: boolean
+}) {
+  const byCalls = mode === 'calls'
+  return (
+    <div className="flex flex-col gap-3">
+      <div>
+        <label htmlFor={`${id}-mode`} className="text-[12px] text-muted-foreground">额度计费方式</label>
+        <Select value={mode} onValueChange={(value) => onModeChange(value === 'calls' ? 'calls' : 'credits')} disabled={disabled}>
+          <SelectTrigger id={`${id}-mode`}><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectGroup>
+              <SelectItem value="credits">按积分计费</SelectItem>
+              <SelectItem value="calls">按有效调用次数计费</SelectItem>
+            </SelectGroup>
+          </SelectContent>
+        </Select>
+      </div>
+      <div>
+        <label htmlFor={`${id}-limit`} className="text-[12px] text-muted-foreground">
+          {byCalls ? '有效调用次数上限（可选）' : '积分上限（可选）'}
+        </label>
+        <Input
+          id={`${id}-limit`}
+          type="number"
+          min="0"
+          max={byCalls ? Number.MAX_SAFE_INTEGER : undefined}
+          step={byCalls ? '1' : 'any'}
+          inputMode={byCalls ? 'numeric' : 'decimal'}
+          placeholder="留空表示不限制"
+          value={limit}
+          onChange={(event) => onLimitChange(event.target.value)}
+          disabled={disabled}
+        />
+        <p className="mt-1 text-[11px] text-muted-foreground">
+          {byCalls
+            ? '成功完成的请求计 1 次，失败、中断、内部重试不额外计次。达到上限后拒绝新请求（HTTP 429）；已放行的并发请求仍会结算，可能超过上限。'
+            : '累计 credit 达到上限后拒绝新请求（HTTP 429）。'}
+          留空表示不限制，0 表示禁止调用。切换计费方式保留统计，重置统计后重新计费。
+        </p>
+      </div>
+    </div>
+  )
 }
 
 /** 渲染「已用积分 / 上限」列。无上限时仅显示已用量。 */
@@ -134,6 +190,8 @@ export function ClientKeysPage() {
   const [createMaxCredits, setCreateMaxCredits] = useState('')
   const [createBilling, setCreateBilling] = useState<BillingDraft>(emptyBillingDraft)
   const [createSellMultiplier, setCreateSellMultiplier] = useState('1')
+  const [createBillingMode, setCreateBillingMode] = useState<ClientKeyBillingMode>('credits')
+  const [createMaxCalls, setCreateMaxCalls] = useState('')
   const [createdKey, setCreatedKey] = useState<CreateClientKeyResponse | null>(null)
   const [showCreatedPlain, setShowCreatedPlain] = useState(true)
 
@@ -145,6 +203,8 @@ export function ClientKeysPage() {
   const [editMaxCredits, setEditMaxCredits] = useState('')
   const [editBilling, setEditBilling] = useState<BillingDraft>(emptyBillingDraft)
   const [editSellMultiplier, setEditSellMultiplier] = useState('1')
+  const [editBillingMode, setEditBillingMode] = useState<ClientKeyBillingMode>('credits')
+  const [editMaxCalls, setEditMaxCalls] = useState('')
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -153,9 +213,14 @@ export function ClientKeysPage() {
       toast.error('请填写名称')
       return
     }
-    const maxCredits = parseMaxCreditsInput(createMaxCredits)
+    const maxCredits = createBillingMode === 'credits' ? parseMaxCreditsInput(createMaxCredits) : null
     if (maxCredits === 'invalid') {
       toast.error('积分上限必须是非负数')
+      return
+    }
+    const maxCalls = createBillingMode === 'calls' ? parseMaxCallsInput(createMaxCalls) : null
+    if (maxCalls === 'invalid') {
+      toast.error('调用次数上限必须是非负安全整数')
       return
     }
     let billing
@@ -171,6 +236,8 @@ export function ClientKeysPage() {
         description: createDesc.trim() || undefined,
         groups: createGroups,
         maxCredits: maxCredits ?? undefined,
+        billingMode: createBillingMode,
+        maxCalls: maxCalls ?? undefined,
         billing,
         sellMultiplier: parseSellMultiplier(createSellMultiplier) ?? 1,
       })
@@ -180,6 +247,8 @@ export function ClientKeysPage() {
       setCreateDesc('')
       setCreateGroups(['default'])
       setCreateMaxCredits('')
+      setCreateBillingMode('credits')
+      setCreateMaxCalls('')
       setCreateBilling(emptyBillingDraft())
       setCreateSellMultiplier('1')
       setShowCreatedPlain(true)
@@ -266,15 +335,22 @@ export function ClientKeysPage() {
     setEditMaxCredits(item.maxCredits != null ? String(item.maxCredits) : '')
     setEditBilling(draftFromPolicy(item.billing))
     setEditSellMultiplier(String(item.sellMultiplier ?? 1))
+    setEditBillingMode(item.billingMode)
+    setEditMaxCalls(item.maxCalls != null ? String(item.maxCalls) : '')
     setEditOpen(true)
   }
 
   const handleEditSave = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!editTarget) return
-    const maxCredits = parseMaxCreditsInput(editMaxCredits)
+    const maxCredits = editBillingMode === 'credits' ? parseMaxCreditsInput(editMaxCredits) : (editTarget.maxCredits ?? null)
     if (maxCredits === 'invalid') {
       toast.error('积分上限必须是非负数')
+      return
+    }
+    const maxCalls = editBillingMode === 'calls' ? parseMaxCallsInput(editMaxCalls) : (editTarget.maxCalls ?? null)
+    if (maxCalls === 'invalid') {
+      toast.error('调用次数上限必须是非负安全整数')
       return
     }
     // 仍是旧版分类倍率（未改选新模式）时不提交，保持原配置
@@ -294,6 +370,8 @@ export function ClientKeysPage() {
           name: editName.trim(),
           description: editDesc.trim(),
           groups: editGroups,
+          billingMode: editBillingMode,
+          maxCalls,
           billing,
           sellMultiplier: parseSellMultiplier(editSellMultiplier) ?? null,
         },
@@ -566,6 +644,12 @@ export function ClientKeysPage() {
         cell: (k) => <span className="console-num">{k.totalCalls}</span>,
       },
       {
+        id: 'successfulCalls',
+        header: '有效调用',
+        align: 'right',
+        cell: (item) => <span className="console-num">{item.totalSuccessfulCalls}</span>,
+      },
+      {
         id: 'inputTokens',
         header: '输入',
         align: 'right',
@@ -579,9 +663,13 @@ export function ClientKeysPage() {
       },
       {
         id: 'credits',
-        header: '积分 / 上限',
+        header: '计费 / 上限',
         align: 'right',
-        cell: (k) => <CreditsUsage used={k.totalCredits} max={k.maxCredits} />,
+        cell: (item) => item.billingMode === 'calls' ? (
+          <span className="console-num" title={`有效调用 ${item.totalSuccessfulCalls} 次；上游累计 ${formatCredits(item.totalCredits)} credits`}>
+            {item.totalSuccessfulCalls} / {item.maxCalls ?? '无限制'} 次
+          </span>
+        ) : <CreditsUsage used={item.totalCredits} max={item.maxCredits} />,
       },
       {
         id: 'lastUsed',
@@ -923,22 +1011,14 @@ export function ClientKeysPage() {
                   default 始终生效；额外分组会扩大可调用账号范围。未分组账号按 default 处理。
                 </p>
               </div>
-              <div>
-                <label className="text-[12px] text-muted-foreground">积分上限（可选）</label>
-                <Input
-                  type="number"
-                  min="0"
-                  step="any"
-                  inputMode="decimal"
-                  placeholder="留空表示不限制"
-                  value={createMaxCredits}
-                  onChange={(e) => setCreateMaxCredits(e.target.value)}
-                  disabled={createKey.isPending}
-                />
-                <p className="mt-1 text-[11px] text-muted-foreground">
-                  累计使用的 credit 达到上限后，该 Key 的请求会被拒绝（HTTP 429）。重置统计后重新计费。
-                </p>
-              </div>
+              <BillingFields
+                id="create-billing"
+                mode={createBillingMode}
+                onModeChange={setCreateBillingMode}
+                limit={createBillingMode === 'calls' ? createMaxCalls : createMaxCredits}
+                onLimitChange={createBillingMode === 'calls' ? setCreateMaxCalls : setCreateMaxCredits}
+                disabled={createKey.isPending}
+              />
               <BillingPolicyFields
                 draft={createBilling}
                 onChange={setCreateBilling}
@@ -1019,11 +1099,11 @@ export function ClientKeysPage() {
 
       {/* 编辑对话框 */}
       {editOpen && (
-        <Dialog open={editOpen} onOpenChange={(o) => !updateKey.isPending && setEditOpen(o)}>
+        <Dialog open={editOpen} onOpenChange={(o) => !updateKey.isPending && !setMaxCredits.isPending && setEditOpen(o)}>
           <DialogContent className="sm:max-w-md">
             <DialogHeader>
               <DialogTitle>编辑 Key</DialogTitle>
-              <DialogDescription>修改名称与描述（不影响 Key 值与统计）</DialogDescription>
+              <DialogDescription>修改名称、分组与计费设置（不影响 Key 值与累计统计）</DialogDescription>
             </DialogHeader>
             <form onSubmit={handleEditSave} className="space-y-3 py-2">
               <div>
@@ -1046,22 +1126,14 @@ export function ClientKeysPage() {
                   default 始终生效；选择 A 后可调用 default 或 A 账号。
                 </p>
               </div>
-              <div>
-                <label className="text-[12px] text-muted-foreground">积分上限</label>
-                <Input
-                  type="number"
-                  min="0"
-                  step="any"
-                  inputMode="decimal"
-                  placeholder="留空表示不限制"
-                  value={editMaxCredits}
-                  onChange={(e) => setEditMaxCredits(e.target.value)}
-                  disabled={updateKey.isPending || setMaxCredits.isPending}
-                />
-                <p className="mt-1 text-[11px] text-muted-foreground">
-                  累计 credit 达到上限后该 Key 请求会被拒绝（HTTP 429）。清空则取消限制；重置统计可清零已用量。
-                </p>
-              </div>
+              <BillingFields
+                id="edit-billing"
+                mode={editBillingMode}
+                onModeChange={setEditBillingMode}
+                limit={editBillingMode === 'calls' ? editMaxCalls : editMaxCredits}
+                onLimitChange={editBillingMode === 'calls' ? setEditMaxCalls : setEditMaxCredits}
+                disabled={updateKey.isPending || setMaxCredits.isPending}
+              />
               <BillingPolicyFields
                 draft={editBilling}
                 onChange={setEditBilling}
@@ -1073,7 +1145,7 @@ export function ClientKeysPage() {
                 <p className="mt-1 text-[11px] text-muted-foreground">只用于内部「卖出消费」统计，不影响发给下游的用量。</p>
               </div>
               <DialogFooter>
-                <Button type="button" variant="outline" onClick={() => setEditOpen(false)}>取消</Button>
+                <Button type="button" variant="outline" onClick={() => setEditOpen(false)} disabled={updateKey.isPending || setMaxCredits.isPending}>取消</Button>
                 <Button type="submit" disabled={updateKey.isPending || setMaxCredits.isPending}>
                   {updateKey.isPending || setMaxCredits.isPending ? '保存中…' : '保存'}
                 </Button>

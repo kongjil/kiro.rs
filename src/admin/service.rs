@@ -9,6 +9,10 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[cfg(test)]
+#[path = "service_credential_dedup_tests.rs"]
+mod credential_dedup_tests;
+
 use crate::admin::types::GlobalProxyResponse;
 use crate::http_client::ProxyConfig;
 use crate::kiro::auth::idc::{self, BUILDER_ID_START_URL};
@@ -35,7 +39,10 @@ use crate::kiro::token_manager::{
 use crate::model::config::{BillingPrice, Config, SharedBillingPrices};
 
 use super::error::AdminServiceError;
-use super::quota_alerts::{BalanceRound, BalanceSample, QuotaAlerts};
+use super::quota_alerts::{
+    BalanceRound, BalanceSample, QuotaAlerts, UNKNOWN_CYCLE_QUOTA_EXCEEDED_MAX_SECS,
+    parse_quota_exceeded_timestamp, quota_exceeded_episode, valid_reset_timestamp,
+};
 use super::proxy_pool::{mask_proxy_url, GetUrlResult, ProxyAvailability, ProxyPoolManager};
 use super::types::{
     AccountConcurrencyConfigResponse, AccountRpmLimitConfigResponse,
@@ -53,16 +60,17 @@ use super::types::{
     ModelTestRequest, ModelTestResponse, PollIdcLoginResponse, ProxyCheckAllResponse,
     ProxyCheckResponse, ProxyFailoverConfigResponse, ProxyPoolEntry, ProxyPoolResponse,
     ProxyQualityConfigResponse, ProxyQualityRunResponse, ProxyRotationResponse,
-    QuotaExceededResult, QuotaResetRecoveryConfigResponse, SelfHealConfigResponse,
-    SessionAffinityConfigResponse, SetAccountConcurrencyConfigRequest,
+    QuotaExceededResult, QuotaResetRecoveryConfigResponse, RefusalFallbackConfigResponse,
+    SelfHealConfigResponse, SessionAffinityConfigResponse, SetAccountConcurrencyConfigRequest,
     SetAccountRpmLimitConfigRequest, SetAccountThrottleConfigRequest,
     SetCacheMeteringConfigRequest, SetCustomHeadersRequest, SetCustomModelsRequest,
     SetLoadBalancingModeRequest, SetLogGovernanceConfigRequest, SetModelApiRetryConfigRequest,
-    SetProxyFailoverConfigRequest,
-    SetQuotaResetRecoveryConfigRequest, SetSelfHealConfigRequest, SetSessionAffinityConfigRequest,
-    SetProxyQualityConfigRequest, SetUpdateConfigRequest, StartIdcLoginRequest, StartIdcLoginResponse, StartSocialLoginRequest,
+    SetProxyFailoverConfigRequest, SetProxyQualityConfigRequest,
+    SetQuotaResetRecoveryConfigRequest, SetRefusalFallbackConfigRequest, SetSelfHealConfigRequest,
+    SetSessionAffinityConfigRequest, SetUpdateConfigRequest, StartIdcLoginRequest,
+    StartIdcLoginResponse, StartSocialLoginRequest,
     StartSocialLoginResponse, UpdateCheckInfo, UpdateConfigResponse, UpdateCredentialRequest,
-    UpdateRefreshTokenRequest,
+    ToolCompatibilityConfig, UpdateRefreshTokenRequest,
 };
 
 /// 余额缓存过期时间（秒），5 分钟
@@ -212,6 +220,15 @@ struct CachedBalance {
     cached_at: f64,
     /// 缓存的余额数据
     data: BalanceResponse,
+    /// 当前生效试用/奖励额度的最早到期时间（Unix 秒）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    valid_until: Option<f64>,
+    /// 若该快照已在对应的 `QuotaExceeded` 禁用周期内采集确认，记录其 episode 标识
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirmed_quota_exceeded_episode: Option<String>,
+    /// 若已确认对应的 `QuotaExceeded` 耗尽周期已结束且凭据仍保持禁用，记录其 episode 标识以避免重复请求上游
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retired_quota_exceeded_episode: Option<String>,
 }
 
 fn available_models_response(
@@ -388,6 +405,9 @@ pub struct AdminService {
     /// 自定义响应头管理器（热重载）
     custom_headers: Option<crate::model::custom_headers::CustomHeadersManager>,
     custom_headers_update_lock: Mutex<()>,
+    /// 上游内容过滤拒答自动回退管理器（热重载）
+    refusal_fallback: Option<crate::model::refusal_fallback::RefusalFallbackManager>,
+    refusal_fallback_update_lock: Mutex<()>,
     quota_alerts: Result<Arc<QuotaAlerts>, String>,
 }
 
@@ -746,6 +766,8 @@ impl AdminService {
             billing_prices,
             custom_headers: None,
             custom_headers_update_lock: Mutex::new(()),
+            refusal_fallback: None,
+            refusal_fallback_update_lock: Mutex::new(()),
             quota_alerts: Err("额度告警服务尚未初始化".into()),
         };
 
@@ -765,6 +787,10 @@ impl AdminService {
         }
 
         svc
+    }
+
+    pub fn cost_store(&self) -> Option<&super::costs::CostStore> {
+        self.kiro_provider.as_ref()?.cost_store()
     }
 
     pub fn with_kiro_provider(mut self, provider: Arc<KiroProvider>) -> Self {
@@ -851,6 +877,15 @@ impl AdminService {
         custom_headers: Option<crate::model::custom_headers::CustomHeadersManager>,
     ) -> Self {
         self.custom_headers = custom_headers;
+        self
+    }
+
+    /// 注入上游内容过滤拒答自动回退管理器
+    pub fn with_refusal_fallback(
+        mut self,
+        refusal_fallback: Option<crate::model::refusal_fallback::RefusalFallbackManager>,
+    ) -> Self {
+        self.refusal_fallback = refusal_fallback;
         self
     }
 
@@ -1532,16 +1567,47 @@ impl AdminService {
         }
 
         // 缓存未命中或已过期，从上游获取
-        let (balance, _) = self.fetch_balance(id).await?;
+        let pre_episode = self.current_quota_exceeded_episode(id);
+        let (balance, valid_until) = self.fetch_balance(id).await?;
+        let post_episode = self.current_quota_exceeded_episode(id);
 
-        // 更新缓存
+        // 更新缓存：若查询前后凭据始终处于同一 QuotaExceeded 周期且未跨过重置点，保留/标记禁用后确认快照
         {
+            let now_ts = Utc::now().timestamp() as f64;
             let mut cache = self.balance_cache.lock();
+            let previous = cache.get(&id);
+            let same_episode = pre_episode
+                .filter(|episode| post_episode.as_ref() == Some(episode));
+            let confirmed_quota_exceeded_episode = same_episode.as_ref().and_then(|episode| {
+                let reset_due =
+                    quota_reset_is_due(valid_reset_timestamp(balance.next_reset_at), now_ts);
+                let already_retired = previous.is_some_and(|prev| {
+                    prev.retired_quota_exceeded_episode.as_deref() == Some(episode.as_str())
+                });
+                let had_relevant_reset = previous
+                    .and_then(|prev| quota_exceeded_relevant_reset_at(prev, episode))
+                    .is_some();
+                let untouched_new_cycle = !had_relevant_reset
+                    && balance.current_usage == 0.0
+                    && balance.remaining > 0.0;
+                (!reset_due && !already_retired && !untouched_new_cycle)
+                    .then(|| episode.clone())
+            });
+            let retired_quota_exceeded_episode = same_episode.and_then(|episode| {
+                previous
+                    .filter(|prev| {
+                        prev.retired_quota_exceeded_episode.as_deref() == Some(episode.as_str())
+                    })
+                    .map(|_| episode)
+            });
             cache.insert(
                 id,
                 CachedBalance {
-                    cached_at: Utc::now().timestamp() as f64,
+                    cached_at: now_ts,
                     data: balance.clone(),
+                    valid_until,
+                    confirmed_quota_exceeded_episode,
+                    retired_quota_exceeded_episode,
                 },
             );
         }
@@ -1550,13 +1616,27 @@ impl AdminService {
         Ok(balance)
     }
 
+    fn current_quota_exceeded_episode(&self, id: u64) -> Option<String> {
+        self.token_manager
+            .snapshot()
+            .entries
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .and_then(|entry| quota_exceeded_episode(&entry))
+    }
+
     /// 从上游获取余额（无缓存）
     async fn fetch_balance(&self, id: u64) -> Result<(BalanceResponse, Option<f64>), AdminServiceError> {
         let usage = self
             .token_manager
             .get_usage_limits_for(id)
             .await
-            .map_err(|e| self.classify_balance_error(e, id))?;
+            .map_err(|e| {
+                if e.downcast_ref::<RefreshTokenInvalidError>().is_some() {
+                    self.token_manager.mark_quota_exceeded_refresh_token_invalid(id);
+                }
+                self.classify_balance_error(e, id)
+            })?;
 
         let now = Utc::now().timestamp() as f64;
         let (current_usage, usage_limit) = usage
@@ -1565,6 +1645,16 @@ impl AdminService {
         // 允许 remaining 显示为负值：开启超额后实际使用可能超过限额，
         // 直接保留差值便于在 UI 中体现"已欠多少"。
         let remaining = usage_limit - current_usage;
+        if let Some(store) = self.cost_store() {
+            store.observe_balance(id, serde_json::json!({
+                "usedCredits": current_usage,
+                "totalCredits": usage_limit,
+                "remainingCredits": remaining,
+                "nextResetAt": usage.next_reset_at(),
+                "overageEnabled": usage.overage_enabled(),
+                "buckets": usage.cost_balance_buckets(now),
+            }));
+        }
         // usage_percentage 同理保留真实值，超额时 > 100%。
         let usage_percentage = if usage_limit > 0.0 {
             current_usage / usage_limit * 100.0
@@ -1661,59 +1751,47 @@ impl AdminService {
         .map_err(|error| AdminServiceError::InternalError(error.to_string()))?;
 
         let started = std::time::Instant::now();
-        let (credential_id, bytes) =
+        let (credential_id, response_text, credit_usage, credit_unit) =
             tokio::time::timeout(std::time::Duration::from_secs(90), async {
-                let call = provider.call_api(&body, None, None).await?;
-                let credential_id = call.credential_id;
-                let bytes = call.response.bytes().await?;
-                Ok::<_, anyhow::Error>((credential_id, bytes))
-            })
-            .await
-            .map_err(|_| AdminServiceError::UpstreamError("模型测试请求超时".to_string()))?
-            .map_err(|error| AdminServiceError::UpstreamError(error.to_string()))?;
-
-        let mut decoder = EventStreamDecoder::new();
-        decoder
-            .feed(&bytes)
-            .map_err(|error| AdminServiceError::UpstreamError(error.to_string()))?;
-        let mut response_text = String::new();
-        let mut credit_usage = 0.0_f64;
-        let mut credit_unit = None;
-
-        for frame in decoder.decode_iter() {
-            let frame = frame.map_err(|error| {
-                AdminServiceError::UpstreamError(format!("模型响应解析失败: {error}"))
-            })?;
-            let event = Event::from_frame(frame).map_err(|error| {
-                AdminServiceError::UpstreamError(format!("模型事件解析失败: {error}"))
-            })?;
-            match event {
-                Event::AssistantResponse(response) => response_text.push_str(&response.content),
-                Event::Metering(metering) => {
-                    credit_usage += metering.usage;
-                    if !metering.unit.is_empty() {
-                        credit_unit = Some(metering.unit);
+                let mut call = provider.call_api(&body, None, None).await
+                    .map_err(|error| AdminServiceError::UpstreamError(error.to_string()))?;
+                let mut decoder = EventStreamDecoder::new().with_cost_meter(call.cost_meter.take());
+                let mut text = String::new();
+                let mut credits = 0.0;
+                let mut unit = None;
+                while let Some(chunk) = call.response.chunk().await
+                    .map_err(|error| AdminServiceError::UpstreamError(error.to_string()))? {
+                    decoder.feed(&chunk)
+                        .map_err(|error| AdminServiceError::UpstreamError(error.to_string()))?;
+                    for frame in decoder.decode_iter() {
+                        let frame = frame.map_err(|error| AdminServiceError::UpstreamError(
+                            format!("模型响应解析失败: {error}")))?;
+                        let event = Event::from_frame(frame).map_err(|error| AdminServiceError::UpstreamError(
+                            format!("模型事件解析失败: {error}")))?;
+                        match event {
+                            Event::AssistantResponse(response) => text.push_str(&response.content),
+                            Event::Metering(metering) => {
+                                credits += metering.usage;
+                                if !metering.unit.is_empty() {
+                                    unit = Some(metering.unit);
+                                }
+                            }
+                            Event::Error { error_code, error_message } =>
+                                return Err(AdminServiceError::UpstreamError(format!("{error_code}: {error_message}"))),
+                            Event::Exception { exception_type, message } =>
+                                return Err(AdminServiceError::UpstreamError(format!("{exception_type}: {message}"))),
+                            _ => {}
+                        }
                     }
                 }
-                Event::Error {
-                    error_code,
-                    error_message,
-                } => {
-                    return Err(AdminServiceError::UpstreamError(format!(
-                        "{error_code}: {error_message}"
-                    )));
+                if decoder.has_pending_data() {
+                    return Err(AdminServiceError::UpstreamError("模型事件流不完整".into()));
                 }
-                Event::Exception {
-                    exception_type,
-                    message,
-                } => {
-                    return Err(AdminServiceError::UpstreamError(format!(
-                        "{exception_type}: {message}"
-                    )));
-                }
-                _ => {}
-            }
-        }
+                decoder.finish_cost(true).await;
+                Ok((call.credential_id, text, credits, unit))
+            })
+            .await
+            .map_err(|_| AdminServiceError::UpstreamError("模型测试请求超时".to_string()))??;
 
         let response_text = strip_tool_use_xml_leaks(&response_text);
         if response_text.trim().is_empty() {
@@ -1732,92 +1810,261 @@ impl AdminService {
         })
     }
 
-    /// 批量刷新所有非禁用凭据的余额（用于后台调度）
+    /// 批量刷新凭据余额（用于后台调度）
     ///
-    /// 串行执行以避免对上游产生瞬时高并发，每次成功的查询都会更新内存缓存
-    /// 与磁盘缓存。失败的条目不会清空旧缓存，调用方可在下次轮询时重试。
+    /// - 启用凭据每轮常规刷新；
+    /// - 因 `QuotaExceeded` 暂停调度的凭据：在本周期内仅补采一次禁用后确认快照，后续轮次直接复用封存快照计入池统计，
+    ///   直至 `valid_until`（试用/奖励到期）或 `nextResetAt`（计费周期重置）；
+    /// - 到达 `nextResetAt` 后：若开启 `quota_reset_recovery_enabled` 则探测并在额度恢复为正数时重新启用；
+    ///   若未开启自动恢复，则跨周期后自动退出池统计且不再轮询上游。
     pub async fn refresh_all_balances(&self) -> (usize, usize) {
         let mut alert_round = BalanceRound::default();
         let snapshot = self.token_manager.snapshot();
         let now_ts = Utc::now().timestamp() as f64;
         let quota_recovery_enabled = self.token_manager.quota_reset_recovery_enabled();
-        // 优先使用凭据自身缓存的上游 nextResetAt。极少数没有本地余额缓存的
-        // QuotaExceeded 凭据，才回退使用同一计费周期中其它凭据的 reset 时间。
-        // 这让到期探测按凭据进行，不会因为一个账号到期而查询全部禁用账号。
-        // 普通 UI/读取路径仍各自执行 5 分钟 TTL 校验。
-        let quota_reset_times: HashMap<u64, Option<f64>> = {
+        let (cache_snapshot, fallback_reset_at) = {
             let cache = self.balance_cache.lock();
-            let fallback = cache.values().find_map(|cached| cached.data.next_reset_at);
-            snapshot
-                .entries
-                .iter()
-                .filter(|entry| {
-                    entry.disabled && entry.disabled_reason.as_deref() == Some("QuotaExceeded")
-                })
-                .map(|entry| {
-                    let reset_at = quota_recovery_reset_at(&cache, entry.id, fallback);
-                    (entry.id, reset_at)
-                })
-                .collect()
+            let fallback = cache
+                .values()
+                .find_map(|cached| valid_reset_timestamp(cached.data.next_reset_at));
+            (cache.clone(), fallback)
         };
         let mut success = 0_usize;
         let mut failure = 0_usize;
 
         for entry in snapshot.entries.into_iter() {
-            let quota_recovery_probe = quota_recovery_enabled
-                && entry.disabled
-                && entry.disabled_reason.as_deref() == Some("QuotaExceeded")
-                && quota_reset_times
-                    .get(&entry.id)
-                    .copied()
-                    .flatten()
-                    .is_some_and(|reset_at| quota_reset_is_due(Some(reset_at), now_ts));
-            if entry.disabled && !quota_recovery_probe {
+            if entry.disabled {
+                let Some(episode) = quota_exceeded_episode(&entry) else {
+                    continue;
+                };
+                let qe_ts = parse_quota_exceeded_timestamp(&episode);
+                let cached = cache_snapshot.get(&entry.id);
+                let relevant_reset_at =
+                    cached.and_then(|cached| quota_exceeded_relevant_reset_at(cached, &episode));
+                let recovery_reset_at = quota_recovery_reset_at(
+                    &cache_snapshot,
+                    entry.id,
+                    &episode,
+                    fallback_reset_at,
+                );
+                let retired_by_cache = cached.is_some_and(|cached| {
+                    cached.retired_quota_exceeded_episode.as_deref() == Some(episode.as_str())
+                });
+                let reset_due = quota_reset_is_due(relevant_reset_at, now_ts);
+                let unknown_cycle_expired = relevant_reset_at.is_none()
+                    && qe_ts.is_some_and(|ts| now_ts - ts >= UNKNOWN_CYCLE_QUOTA_EXCEEDED_MAX_SECS);
+                let cycle_ended = retired_by_cache || reset_due || unknown_cycle_expired;
+                let recovery_ready_in_cache = retired_by_cache
+                    && cached.is_some_and(|cached| {
+                        cached.data.remaining > 0.0
+                            || quota_reset_is_due(
+                                valid_reset_timestamp(cached.data.next_reset_at),
+                                now_ts,
+                            )
+                    });
+                let quota_recovery_probe = quota_recovery_enabled
+                    && (recovery_ready_in_cache || quota_reset_is_due(recovery_reset_at, now_ts));
+
+                if cycle_ended && !quota_recovery_probe {
+                    alert_round.retired_quota_exceeded.insert(entry.id, episode);
+                    continue;
+                }
+
+                if !cycle_ended && !quota_recovery_probe {
+                    if let Some(cached) = cached.filter(|cached| {
+                        cached.confirmed_quota_exceeded_episode.as_deref()
+                            == Some(episode.as_str())
+                            && cached
+                                .valid_until
+                                .is_none_or(|expiry| expiry.is_finite() && expiry > now_ts)
+                    }) {
+                        alert_round.balances.insert(
+                            entry.id,
+                            BalanceSample {
+                                queried_at: cached.cached_at as i64,
+                                balance: Some(cached.data.clone()),
+                                valid_until: cached.valid_until,
+                                invalid_quota: false,
+                                confirmed_quota_exceeded_at: Some(episode),
+                            },
+                        );
+                        continue;
+                    }
+                }
+
+                match self.fetch_balance(entry.id).await {
+                    Ok((balance, valid_until)) => {
+                        let queried_i64 = Utc::now().timestamp();
+                        let queried_ts = queried_i64 as f64;
+                        let untouched_new_cycle = relevant_reset_at.is_none()
+                            && balance.current_usage == 0.0
+                            && balance.remaining > 0.0;
+                        let fetched_reset_due = quota_reset_is_due(
+                            valid_reset_timestamp(balance.next_reset_at),
+                            queried_ts,
+                        );
+
+                        // 此路径只恢复此前因额度耗尽而被禁用的账号。即使超额开关
+                        // 仍为开启，也不能证明超额额度尚未耗尽；只有订阅额度在新
+                        // 计费周期恢复为正数时才重新加入调度。
+                        if (quota_recovery_probe || untouched_new_cycle)
+                            && quota_recovery_enabled
+                            && balance.remaining > 0.0
+                        {
+                            let remaining = balance.remaining;
+                            let recovered = match self.token_manager.recover_quota_exceeded(entry.id)
+                            {
+                                Ok(true) => {
+                                    tracing::info!(
+                                        credential_id = entry.id,
+                                        remaining,
+                                        "上游计费周期已重置，QuotaExceeded 凭据已恢复可用"
+                                    );
+                                    true
+                                }
+                                Ok(false) => {
+                                    tracing::debug!(
+                                        credential_id = entry.id,
+                                        "额度恢复探测期间凭据状态已变化，跳过自动恢复"
+                                    );
+                                    false
+                                }
+                                Err(error) => {
+                                    tracing::warn!(
+                                        credential_id = entry.id,
+                                        error = %error,
+                                        "额度恢复探测确认余额可用，但恢复凭据失败"
+                                    );
+                                    false
+                                }
+                            };
+                            {
+                                let mut cache = self.balance_cache.lock();
+                                cache.insert(
+                                    entry.id,
+                                    CachedBalance {
+                                        cached_at: queried_ts,
+                                        data: balance.clone(),
+                                        valid_until,
+                                        confirmed_quota_exceeded_episode: None,
+                                        retired_quota_exceeded_episode: (!recovered)
+                                            .then(|| episode.clone()),
+                                    },
+                                );
+                            }
+                            if recovered {
+                                alert_round.balances.insert(
+                                    entry.id,
+                                    BalanceSample {
+                                        queried_at: queried_i64,
+                                        balance: Some(balance),
+                                        valid_until,
+                                        invalid_quota: false,
+                                        confirmed_quota_exceeded_at: None,
+                                    },
+                                );
+                            } else {
+                                alert_round.retired_quota_exceeded.insert(entry.id, episode);
+                            }
+                        } else if cycle_ended || untouched_new_cycle || fetched_reset_due {
+                            // 耗尽所属计费周期已结束但凭据仍保持禁用（如未开启自动恢复，或上游新周期可用额度仍非正数）：
+                            // 若上游已给出未来新周期的 nextResetAt（!fetched_reset_due），持久化 retired 标记避免后续重复请求；
+                            // 若上游 nextResetAt 仍停留在过去（短暂延迟未翻篇），仅本轮排除，保留下轮探测机会。
+                            {
+                                let mut cache = self.balance_cache.lock();
+                                cache.insert(
+                                    entry.id,
+                                    CachedBalance {
+                                        cached_at: queried_ts,
+                                        data: balance,
+                                        valid_until,
+                                        confirmed_quota_exceeded_episode: None,
+                                        retired_quota_exceeded_episode: (!fetched_reset_due)
+                                            .then(|| episode.clone()),
+                                    },
+                                );
+                            }
+                            alert_round.retired_quota_exceeded.insert(entry.id, episode);
+                        } else {
+                            {
+                                let mut cache = self.balance_cache.lock();
+                                cache.insert(
+                                    entry.id,
+                                    CachedBalance {
+                                        cached_at: queried_ts,
+                                        data: balance.clone(),
+                                        valid_until,
+                                        confirmed_quota_exceeded_episode: Some(episode.clone()),
+                                        retired_quota_exceeded_episode: None,
+                                    },
+                                );
+                            }
+                            alert_round.balances.insert(
+                                entry.id,
+                                BalanceSample {
+                                    queried_at: queried_i64,
+                                    balance: Some(balance),
+                                    valid_until,
+                                    invalid_quota: false,
+                                    confirmed_quota_exceeded_at: Some(episode),
+                                },
+                            );
+                        }
+                        success += 1;
+                    }
+                    Err(e) => {
+                        tracing::warn!("后台刷新凭据 #{} 余额失败: {}", entry.id, e);
+                        if cycle_ended {
+                            alert_round.retired_quota_exceeded.insert(entry.id, episode);
+                        } else if self.current_quota_exceeded_episode(entry.id).as_deref()
+                            == Some(episode.as_str())
+                        {
+                            alert_round.balances.insert(
+                                entry.id,
+                                BalanceSample {
+                                    queried_at: Utc::now().timestamp(),
+                                    balance: None,
+                                    valid_until: None,
+                                    invalid_quota: matches!(
+                                        e,
+                                        AdminServiceError::InvalidBalance { .. }
+                                    ),
+                                    confirmed_quota_exceeded_at: Some(episode),
+                                },
+                            );
+                        }
+                        failure += 1;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
                 continue;
             }
+
             match self.fetch_balance(entry.id).await {
                 Ok((balance, valid_until)) => {
+                    let queried_i64 = Utc::now().timestamp();
                     alert_round.balances.insert(
                         entry.id,
                         BalanceSample {
-                            queried_at: Utc::now().timestamp(),
+                            queried_at: queried_i64,
                             balance: Some(balance.clone()),
                             valid_until,
                             invalid_quota: false,
+                            confirmed_quota_exceeded_at: None,
                         },
                     );
-                    // 此路径只恢复此前因额度耗尽而被禁用的账号。即使超额开关
-                    // 仍为开启，也不能证明超额额度尚未耗尽；只有订阅额度在新
-                    // 计费周期恢复为正数时才重新加入调度。
-                    let quota_recovered = quota_recovery_probe && balance.remaining > 0.0;
-                    let remaining = balance.remaining;
                     {
                         let mut cache = self.balance_cache.lock();
                         cache.insert(
                             entry.id,
                             CachedBalance {
-                                cached_at: Utc::now().timestamp() as f64,
+                                cached_at: queried_i64 as f64,
                                 data: balance,
+                                valid_until,
+                                confirmed_quota_exceeded_episode: None,
+                                retired_quota_exceeded_episode: None,
                             },
                         );
-                    }
-                    if quota_recovered {
-                        match self.token_manager.recover_quota_exceeded(entry.id) {
-                            Ok(true) => tracing::info!(
-                                credential_id = entry.id,
-                                remaining,
-                                "上游计费周期已重置，QuotaExceeded 凭据已恢复可用"
-                            ),
-                            Ok(false) => tracing::debug!(
-                                credential_id = entry.id,
-                                "额度恢复探测期间凭据状态已变化，跳过自动恢复"
-                            ),
-                            Err(error) => tracing::warn!(
-                                credential_id = entry.id,
-                                error = %error,
-                                "额度恢复探测确认余额可用，但恢复凭据失败"
-                            ),
-                        }
                     }
                     success += 1;
                 }
@@ -1830,6 +2077,7 @@ impl AdminService {
                             balance: None,
                             valid_until: None,
                             invalid_quota: matches!(e, AdminServiceError::InvalidBalance { .. }),
+                            confirmed_quota_exceeded_at: None,
                         },
                     );
                     failure += 1;
@@ -2156,6 +2404,7 @@ impl AdminService {
             proxy_temporary_direct: false,
             disabled: wait_for_proxy_precheck,
             disabled_reason: wait_for_proxy_precheck.then(|| "ProxyPrecheck".to_string()),
+            quota_exceeded_at: None,
             self_heal_consecutive_rounds: 0,
             self_heal_total_count: 0,
             last_self_heal_at: None,
@@ -2179,8 +2428,7 @@ impl AdminService {
             .await
             .map_err(|e| self.classify_add_error(e))?;
 
-        // 主动获取余额（含订阅等级 / 邮箱）并写入缓存，添加后立即可见，
-        // 同时避免首次请求时 Free 账号绕过 Opus 模型过滤。
+        // 主动获取余额（含订阅等级 / 邮箱）并写入缓存，添加后立即可见。
         // 仅验活路径需要；"直接导入"路径跳过以省掉这次上游往返。
         if fetch_balance {
             if let Err(e) = self.get_balance(credential_id).await {
@@ -2550,6 +2798,73 @@ impl AdminService {
         Ok(self.get_custom_models())
     }
 
+    /// 获取内容过滤拒答自动回退配置与运行期统计
+    pub fn get_refusal_fallback_config(&self) -> RefusalFallbackConfigResponse {
+        if let Some(mgr) = &self.refusal_fallback {
+            let cfg = mgr.config();
+            let stats = mgr.stats();
+            RefusalFallbackConfigResponse {
+                enabled: cfg.enabled,
+                models: cfg.models,
+                session_ttl_secs: cfg.session_ttl_secs,
+                fallback_triggered: stats.fallback_triggered,
+                sticky_hits: stats.sticky_hits,
+                active_sessions: stats.active_sessions,
+            }
+        } else {
+            let cfg = self.token_manager.config().refusal_fallback.clone();
+            RefusalFallbackConfigResponse {
+                enabled: cfg.enabled,
+                models: cfg.models,
+                session_ttl_secs: cfg.session_ttl_secs,
+                fallback_triggered: 0,
+                sticky_hits: 0,
+                active_sessions: 0,
+            }
+        }
+    }
+
+    /// 更新内容过滤拒答自动回退配置（校验 → 持久化 config.json → 热更新内存配置）
+    pub fn set_refusal_fallback_config(
+        &self,
+        req: SetRefusalFallbackConfigRequest,
+    ) -> Result<RefusalFallbackConfigResponse, AdminServiceError> {
+        use crate::model::refusal_fallback::{RefusalFallbackConfig, RefusalFallbackManager};
+
+        let _guard = self.refusal_fallback_update_lock.lock();
+        let current = self
+            .refusal_fallback
+            .as_ref()
+            .map(RefusalFallbackManager::config)
+            .unwrap_or_else(|| self.token_manager.config().refusal_fallback.clone());
+
+        let next = RefusalFallbackManager::sanitized_config(RefusalFallbackConfig {
+            enabled: req.enabled.unwrap_or(current.enabled),
+            models: req.models.unwrap_or(current.models),
+            session_ttl_secs: req.session_ttl_secs.unwrap_or(current.session_ttl_secs),
+        });
+        RefusalFallbackManager::validate_config(&next)
+            .map_err(|e| AdminServiceError::InvalidCredential(e.to_string()))?;
+
+        let cfg_for_disk = next.clone();
+        self.token_manager
+            .update_config_file(move |c| {
+                c.refusal_fallback = cfg_for_disk;
+            })
+            .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
+
+        if let Some(mgr) = &self.refusal_fallback {
+            mgr.set_config(next.clone());
+        }
+        tracing::info!(
+            enabled = next.enabled,
+            rules = next.models.len(),
+            session_ttl_secs = next.session_ttl_secs,
+            "内容过滤拒答自动回退配置已更新"
+        );
+        Ok(self.get_refusal_fallback_config())
+    }
+
     /// 获取当前配置的自定义响应头列表
     pub fn get_custom_headers(&self) -> CustomHeadersConfigResponse {
         let headers = if let Some(mgr) = &self.custom_headers {
@@ -2721,7 +3036,7 @@ impl AdminService {
         let (proxy, token) = {
             let runtime = self.update_config.lock();
             (
-                self.token_manager.proxy().map(|p| p.url.clone()),
+                self.token_manager.proxy(),
                 runtime.github_token.clone(),
             )
         };
@@ -2735,7 +3050,7 @@ impl AdminService {
         if !reused {
             super::binary_update::download_release_binary(
                 &version,
-                proxy.as_deref(),
+                proxy.as_ref(),
                 token.as_deref(),
                 &staged,
             )
@@ -2769,7 +3084,7 @@ impl AdminService {
         let (proxy, token) = {
             let runtime = self.update_config.lock();
             (
-                self.token_manager.proxy().map(|p| p.url.clone()),
+                self.token_manager.proxy(),
                 runtime.github_token.clone(),
             )
         };
@@ -2782,7 +3097,7 @@ impl AdminService {
         if !reused {
             super::binary_update::download_release_binary(
                 &version,
-                proxy.as_deref(),
+                proxy.as_ref(),
                 token.as_deref(),
                 &staged,
             )
@@ -2959,7 +3274,9 @@ impl AdminService {
             GITHUB_RELEASES_REPO
         );
         let token = self.update_config.lock().github_token.clone();
-        let mut req = reqwest::Client::new()
+        let proxy = self.token_manager.proxy();
+        let client = super::binary_update::build_http_client(proxy.as_ref())?;
+        let mut req = client
             .get(&url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
@@ -3033,8 +3350,8 @@ impl AdminService {
             });
         let authenticated = token.is_some();
 
-        let proxy = self.token_manager.proxy().map(|p| p.url.clone());
-        let client = match super::binary_update::build_http_client(proxy.as_deref()) {
+        let proxy = self.token_manager.proxy();
+        let client = match super::binary_update::build_http_client(proxy.as_ref()) {
             Ok(c) => c,
             Err(e) => {
                 return GitHubRateLimitInfo {
@@ -3244,6 +3561,23 @@ impl AdminService {
         Ok(self.get_api_domain())
     }
 
+    pub fn get_tool_compatibility_mode(&self) -> ToolCompatibilityConfig {
+        ToolCompatibilityConfig {
+            mode: self.token_manager.tool_compatibility_mode(),
+        }
+    }
+
+    pub fn set_tool_compatibility_mode(
+        &self,
+        req: ToolCompatibilityConfig,
+    ) -> Result<ToolCompatibilityConfig, AdminServiceError> {
+        let mode = self
+            .token_manager
+            .set_tool_compatibility_mode(req.mode)
+            .map_err(|error| AdminServiceError::InternalError(error.to_string()))?;
+        Ok(ToolCompatibilityConfig { mode })
+    }
+
     /// 获取会话粘性路由配置与运行时统计
     pub fn get_session_affinity_config(&self) -> SessionAffinityConfigResponse {
         let stats = self.token_manager.session_affinity().stats();
@@ -3279,6 +3613,9 @@ impl AdminService {
         AccountThrottleConfigResponse {
             failover: self.token_manager.get_account_throttle_failover(),
             cooldown_secs: self.token_manager.get_account_throttle_cooldown_secs(),
+            min_hits: self.token_manager.get_account_throttle_min_hits(),
+            retry_delay_ms: self.token_manager.get_account_throttle_retry_delay_ms(),
+            hit_window_secs: self.token_manager.get_account_throttle_hit_window_secs(),
         }
     }
 
@@ -3287,14 +3624,25 @@ impl AdminService {
         &self,
         req: SetAccountThrottleConfigRequest,
     ) -> Result<AccountThrottleConfigResponse, AdminServiceError> {
-        if req.failover.is_none() && req.cooldown_secs.is_none() {
+        if req.failover.is_none()
+            && req.cooldown_secs.is_none()
+            && req.min_hits.is_none()
+            && req.retry_delay_ms.is_none()
+            && req.hit_window_secs.is_none()
+        {
             return Err(AdminServiceError::InvalidCredential(
-                "至少提供 failover 或 cooldownSecs 一个字段".to_string(),
+                "至少提供一个配置字段".to_string(),
             ));
         }
 
         self.token_manager
-            .set_account_throttle_config(req.failover, req.cooldown_secs)
+            .set_account_throttle_config(
+                req.failover,
+                req.cooldown_secs,
+                req.min_hits,
+                req.retry_delay_ms,
+                req.hit_window_secs,
+            )
             .map_err(|e| AdminServiceError::InvalidCredential(e.to_string()))?;
 
         Ok(self.get_account_throttle_config())
@@ -5109,20 +5457,43 @@ impl AdminService {
 /// `nextResetAt` 是上游 Usage Limits 响应的 Unix 秒时间戳。只有到期后才对
 /// QuotaExceeded 凭据发起一次恢复探测，避免把被禁用账号持续查询上游。
 fn quota_reset_is_due(reset_at: Option<f64>, now_ts: f64) -> bool {
-    reset_at.is_some_and(|reset_at| reset_at <= now_ts)
+    valid_reset_timestamp(reset_at).is_some_and(|reset_at| (reset_at as i64) <= now_ts as i64)
 }
 
-/// 返回某个 QuotaExceeded 凭据的恢复检查时间。优先取它自己的
-/// `nextResetAt`；只有完全没有时才使用调用方提供的同周期备用时间。
+/// 返回缓存中与本次 `QuotaExceeded` 耗尽周期相匹配的上游 `nextResetAt`；
+/// 若缓存的 `nextResetAt` 早于本次 `QuotaExceeded` 发生时间（旧周期残留缓存），返回 `None`。
+fn quota_exceeded_relevant_reset_at(cached: &CachedBalance, episode: &str) -> Option<f64> {
+    let reset_at = valid_reset_timestamp(cached.data.next_reset_at)?;
+    let confirmed_same = cached.confirmed_quota_exceeded_episode.as_deref() == Some(episode);
+    let qe_ts = parse_quota_exceeded_timestamp(episode);
+    (confirmed_same || qe_ts.is_none_or(|ts| ts < reset_at)).then_some(reset_at)
+}
+
+/// 返回某个 QuotaExceeded 凭据的恢复检查时间。优先取它自身匹配当前耗尽周期的
+/// `nextResetAt`；只有凭据自身完全没有 `nextResetAt` 缓存时才使用同池备用时间。
 fn quota_recovery_reset_at(
     cache: &HashMap<u64, CachedBalance>,
     credential_id: u64,
+    episode: &str,
     fallback: Option<f64>,
 ) -> Option<f64> {
-    cache
-        .get(&credential_id)
-        .and_then(|cached| cached.data.next_reset_at)
-        .or(fallback)
+    let cached = cache.get(&credential_id);
+    quota_exceeded_relevant_reset_at_opt(cached, episode).or_else(|| {
+        let qe_ts = parse_quota_exceeded_timestamp(episode);
+        cached
+            .is_none_or(|c| c.data.next_reset_at.is_none())
+            .then_some(fallback)
+            .flatten()
+            .and_then(|reset_at| valid_reset_timestamp(Some(reset_at)))
+            .filter(|reset_at| qe_ts.is_none_or(|ts| ts < *reset_at))
+    })
+}
+
+fn quota_exceeded_relevant_reset_at_opt(
+    cached: Option<&CachedBalance>,
+    episode: &str,
+) -> Option<f64> {
+    cached.and_then(|cached| quota_exceeded_relevant_reset_at(cached, episode))
 }
 
 fn classify_rate_limit(error: &anyhow::Error) -> Option<AdminServiceError> {
@@ -5230,12 +5601,29 @@ mod tests {
                 overage_capable: None,
                 overage_capability_raw: None,
             },
+            valid_until: None,
+            confirmed_quota_exceeded_episode: None,
+            retired_quota_exceeded_episode: None,
         };
         let cache = HashMap::from([(1, balance(Some(200.0))), (2, balance(Some(100.0)))]);
 
-        assert_eq!(quota_recovery_reset_at(&cache, 1, Some(100.0)), Some(200.0));
-        assert_eq!(quota_recovery_reset_at(&cache, 3, Some(100.0)), Some(100.0));
-        assert_eq!(quota_recovery_reset_at(&cache, 3, None), None);
+        assert_eq!(
+            quota_recovery_reset_at(&cache, 1, "1970-01-01T00:00:50Z", Some(100.0)),
+            Some(200.0)
+        );
+        assert_eq!(
+            quota_recovery_reset_at(&cache, 3, "1970-01-01T00:00:50Z", Some(100.0)),
+            Some(100.0)
+        );
+        assert_eq!(
+            quota_recovery_reset_at(&cache, 3, "1970-01-01T00:00:50Z", None),
+            None
+        );
+        // 若缓存中的 nextResetAt 早于本次 QuotaExceeded 发生时间（旧周期残留缓存），不得误判为已到期
+        assert_eq!(
+            quota_recovery_reset_at(&cache, 1, "1970-01-01T00:04:10Z", Some(100.0)),
+            None
+        );
     }
 
     #[test]
@@ -6340,5 +6728,119 @@ mod cache_metering_config_tests {
             .unwrap();
         assert_eq!(updated_mode.mode, "balanced");
         assert!(updated_mode.invert_priority);
+    }
+
+    #[tokio::test]
+    async fn refresh_all_balances_reuses_frozen_quota_exceeded_snapshot_until_reset() {
+        let cred = KiroCredentials {
+            id: Some(1),
+            email: Some("quota@example.com".to_string()),
+            ..KiroCredentials::default()
+        };
+        let manager = Arc::new(
+            MultiTokenManager::new(Config::default(), vec![cred], None, None, false).unwrap(),
+        );
+        manager.report_quota_exhausted_for_request(1, None, None);
+        let episode = manager
+            .snapshot()
+            .entries
+            .into_iter()
+            .find(|entry| entry.id == 1)
+            .and_then(|entry| quota_exceeded_episode(&entry))
+            .unwrap();
+
+        let service = AdminService::new(manager, Vec::new());
+        let now = Utc::now().timestamp();
+
+        // 1. 仅有禁用前旧缓存（confirmed_quota_exceeded_episode = None）时，必须触发一次补采；
+        //    此测试凭据无 access_token，补采立即返回失败，池概况应标记 failed_accounts=1 并暂停整体判断
+        service.balance_cache.lock().insert(
+            1,
+            CachedBalance {
+                cached_at: (now - 60) as f64,
+                data: BalanceResponse {
+                    id: 1,
+                    subscription_title: None,
+                    current_usage: 60.0,
+                    usage_limit: 100.0,
+                    remaining: 40.0,
+                    usage_percentage: 60.0,
+                    next_reset_at: Some((now + 86400) as f64),
+                    overage_enabled: Some(false),
+                    overage_capable: Some(false),
+                    overage_capability_raw: None,
+                },
+                valid_until: None,
+                confirmed_quota_exceeded_episode: None,
+                retired_quota_exceeded_episode: None,
+            },
+        );
+        let (ok, err) = service.refresh_all_balances().await;
+        assert_eq!((ok, err), (0, 1));
+        if let Ok(alerts) = service.quota_alerts() {
+            let overview = alerts.response().overview;
+            assert_eq!(overview.quota_exceeded_accounts, 1);
+            assert_eq!(overview.failed_accounts, 1);
+            assert!(!overview.complete);
+            assert_eq!(overview.percentage, None);
+        }
+
+        // 2. 写入禁用后确认快照：refresh_all_balances 应零上游请求复用封存快照并计入池概况
+        service.balance_cache.lock().insert(
+            1,
+            CachedBalance {
+                cached_at: (now - 3600) as f64,
+                data: BalanceResponse {
+                    id: 1,
+                    subscription_title: None,
+                    current_usage: 100.0,
+                    usage_limit: 100.0,
+                    remaining: 0.0,
+                    usage_percentage: 100.0,
+                    next_reset_at: Some((now + 86400) as f64),
+                    overage_enabled: Some(false),
+                    overage_capable: Some(false),
+                    overage_capability_raw: None,
+                },
+                valid_until: None,
+                confirmed_quota_exceeded_episode: Some(episode.clone()),
+                retired_quota_exceeded_episode: None,
+            },
+        );
+        let (ok, err) = service.refresh_all_balances().await;
+        assert_eq!((ok, err), (0, 0));
+        if let Ok(alerts) = service.quota_alerts() {
+            let overview = alerts.response().overview;
+            assert_eq!(overview.enabled_accounts, 0);
+            assert_eq!(overview.quota_exceeded_accounts, 1);
+            assert!(overview.complete);
+            assert_eq!(overview.percentage, Some(100.0));
+        }
+
+        // 3. 周期中途试用/奖励到期（valid_until <= now < next_reset_at）：不得继续复用旧总额度，需触发重采
+        service
+            .balance_cache
+            .lock()
+            .get_mut(&1)
+            .unwrap()
+            .valid_until = Some((now - 1) as f64);
+        let (ok, err) = service.refresh_all_balances().await;
+        assert_eq!((ok, err), (0, 1));
+
+        // 4. 到达 next_reset_at 且未开启自动恢复（默认 false）：零上游请求自动退出新周期池统计
+        {
+            let mut cache = service.balance_cache.lock();
+            let entry = cache.get_mut(&1).unwrap();
+            entry.valid_until = None;
+            entry.data.next_reset_at = Some((now - 10) as f64);
+        }
+        let (ok, err) = service.refresh_all_balances().await;
+        assert_eq!((ok, err), (0, 0));
+        if let Ok(alerts) = service.quota_alerts() {
+            let overview = alerts.response().overview;
+            assert_eq!(overview.enabled_accounts, 0);
+            assert_eq!(overview.quota_exceeded_accounts, 0);
+            assert!(!overview.complete);
+        }
     }
 }

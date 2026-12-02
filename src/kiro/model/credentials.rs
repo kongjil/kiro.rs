@@ -538,6 +538,11 @@ pub struct KiroCredentials {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled_reason: Option<String>,
 
+    /// 最近一次因额度耗尽被标记为 `QuotaExceeded` 的时间（RFC3339）。
+    /// 用于跨重启判定其耗尽所属计费周期以及余额快照是否为禁用后采样。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_exceeded_at: Option<String>,
+
     /// 当前凭据连续执行自愈的轮数。成功调用后清零。
     #[serde(default, skip_serializing_if = "is_zero")]
     pub self_heal_consecutive_rounds: u32,
@@ -665,6 +670,7 @@ impl std::fmt::Debug for KiroCredentials {
             .field("proxy_auto_assigned", &self.proxy_auto_assigned)
             .field("disabled", &self.disabled)
             .field("disabled_reason", &self.disabled_reason)
+            .field("quota_exceeded_at", &self.quota_exceeded_at)
             .field(
                 "self_heal_consecutive_rounds",
                 &self.self_heal_consecutive_rounds,
@@ -984,21 +990,6 @@ impl KiroCredentials {
         }
     }
 
-    /// 检查凭据是否支持 Opus 模型
-    ///
-    /// Free 账号不支持 Opus 模型，需要 PRO 或更高等级订阅
-    pub fn supports_opus(&self) -> bool {
-        match &self.subscription_title {
-            Some(title) => {
-                let title_upper = title.to_uppercase();
-                // 如果包含 FREE，则不支持 Opus
-                !title_upper.contains("FREE")
-            }
-            // 如果还没有获取订阅信息，暂时允许（首次使用时会获取）
-            None => true,
-        }
-    }
-
     /// 检查是否为 API Key 凭据
     ///
     /// API Key 凭据直接使用 kiro_api_key 作为 Bearer Token，无需 refreshToken
@@ -1299,6 +1290,7 @@ mod tests {
             proxy_temporary_direct: false,
             disabled: false,
             disabled_reason: None,
+            quota_exceeded_at: None,
             self_heal_consecutive_rounds: 0,
             self_heal_total_count: 0,
             last_self_heal_at: None,
@@ -1581,6 +1573,7 @@ mod tests {
             proxy_temporary_direct: false,
             disabled: false,
             disabled_reason: None,
+            quota_exceeded_at: None,
             self_heal_consecutive_rounds: 0,
             self_heal_total_count: 0,
             last_self_heal_at: None,
@@ -1631,6 +1624,7 @@ mod tests {
             proxy_temporary_direct: false,
             disabled: false,
             disabled_reason: None,
+            quota_exceeded_at: None,
             self_heal_consecutive_rounds: 0,
             self_heal_total_count: 0,
             last_self_heal_at: None,
@@ -1764,6 +1758,7 @@ mod tests {
             proxy_temporary_direct: false,
             disabled: false,
             disabled_reason: None,
+            quota_exceeded_at: None,
             self_heal_consecutive_rounds: 0,
             self_heal_total_count: 0,
             last_self_heal_at: None,

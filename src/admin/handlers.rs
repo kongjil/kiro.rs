@@ -33,11 +33,12 @@ use super::{
         SetLoadBalancingModeRequest, SetLoadFactorRequest, SetLogGovernanceConfigRequest, SetPriorityRequest,
         SetModelApiRetryConfigRequest, SetProxyFailoverConfigRequest,
         SetQuotaResetRecoveryConfigRequest,
+        SetRefusalFallbackConfigRequest,
         SetSelfHealConfigRequest,
         SetProxyQualityConfigRequest,
         SetUpdateConfigRequest, StartIdcLoginRequest, StartSocialLoginRequest, SuccessResponse,
         UpdateAdminKeyRequest, UpdateClientKeyRequest, UpdateCredentialRequest,
-        UpdateRefreshTokenRequest,
+        ToolCompatibilityConfig, UpdateRefreshTokenRequest,
         SetCustomHeadersRequest,
         SetCustomModelsRequest,
     },
@@ -673,6 +674,20 @@ pub async fn set_api_domain(
     }
 }
 
+pub async fn get_tool_compatibility_mode(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(state.service.get_tool_compatibility_mode())
+}
+
+pub async fn set_tool_compatibility_mode(
+    State(state): State<AdminState>,
+    Json(payload): Json<ToolCompatibilityConfig>,
+) -> impl IntoResponse {
+    match state.service.set_tool_compatibility_mode(payload) {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => (error.status_code(), Json(error.into_response())).into_response(),
+    }
+}
+
 /// GET /api/admin/config/account-throttle
 /// 获取账号级 429 限流故障转移配置
 pub async fn get_account_throttle_config(State(state): State<AdminState>) -> impl IntoResponse {
@@ -963,6 +978,24 @@ pub async fn set_custom_models(
     }
 }
 
+/// GET /api/admin/config/refusal-fallback
+/// 获取上游内容过滤拒答自动回退配置与运行统计
+pub async fn get_refusal_fallback_config(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(state.service.get_refusal_fallback_config())
+}
+
+/// PUT /api/admin/config/refusal-fallback
+/// 更新上游内容过滤拒答自动回退配置（运行时生效 + 持久化 config.json）
+pub async fn set_refusal_fallback_config(
+    State(state): State<AdminState>,
+    Json(payload): Json<SetRefusalFallbackConfigRequest>,
+) -> impl IntoResponse {
+    match state.service.set_refusal_fallback_config(payload) {
+        Ok(response) => Json(response).into_response(),
+        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+    }
+}
+
 /// GET /api/admin/config/custom-headers
 /// 获取自定义响应头规则配置
 pub async fn get_custom_headers(State(state): State<AdminState>) -> impl IntoResponse {
@@ -1161,6 +1194,9 @@ fn key_to_item(k: &super::client_keys::ClientKey) -> ClientKeyItem {
         created_at: k.created_at.clone(),
         last_used_at: k.last_used_at.clone(),
         total_calls: k.total_calls,
+        total_successful_calls: k.total_successful_calls,
+        billing_mode: k.billing_mode,
+        max_calls: k.max_calls,
         total_input_tokens: k.total_input_tokens,
         total_output_tokens: k.total_output_tokens,
         total_cache_creation_tokens: k.total_cache_creation_tokens,
@@ -1353,6 +1389,13 @@ pub async fn create_client_key(
         group_scope,
     );
     // 创建后若指定了上限则应用
+    state.client_keys.update_meta(
+        entry.id,
+        None,
+        None,
+        None,
+        Some((payload.billing_mode, payload.max_calls)),
+    );
     if let Some(v) = payload.max_credits {
         state.client_keys.set_max_credits(entry.id, Some(v));
     }
@@ -1446,6 +1489,15 @@ pub async fn update_client_key(
     Json(payload): Json<UpdateClientKeyRequest>,
 ) -> impl IntoResponse {
     use axum::http::StatusCode;
+    if payload.max_calls.is_some() && payload.billing_mode.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(super::types::AdminErrorResponse::invalid_request(
+                "设置 maxCalls 时必须同时提供 billingMode",
+            )),
+        )
+            .into_response();
+    }
     let billing = match parse_billing_payload(
         payload.billing.as_ref(),
         payload.sell_multiplier.flatten(),
@@ -1472,7 +1524,13 @@ pub async fn update_client_key(
     };
     if state
         .client_keys
-        .update_meta(id, payload.name, description, group)
+        .update_meta(
+            id,
+            payload.name,
+            description,
+            group,
+            payload.billing_mode.map(|mode| (mode, payload.max_calls)),
+        )
     {
         if let Some(policy) = &billing {
             state.client_keys.set_billing_policy(id, policy);
@@ -1719,6 +1777,10 @@ pub async fn stats_overview(
     Json(response).into_response()
 }
 
+pub async fn stats_credential_activity(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(state.usage_aggregator.query_credential_activity())
+}
+
 /// GET /api/admin/stats/timeseries?range=24h|7d|30d&granularity=hour|day&group=...
 pub async fn stats_timeseries(
     State(state): State<AdminState>,
@@ -1923,6 +1985,14 @@ pub async fn list_traces(
             .get("onlySwitched")
             .map(|s| s == "true" || s == "1")
             .unwrap_or(false),
+        only_thinking_mismatch: params
+            .get("onlyThinkingMismatch")
+            .map(|s| s == "true" || s == "1")
+            .unwrap_or(false),
+        only_refusal: params
+            .get("onlyRefusal")
+            .map(|s| s == "true" || s == "1")
+            .unwrap_or(false),
         client_ip: params
             .get("clientIp")
             .map(|s| s.trim().to_string())
@@ -2025,6 +2095,14 @@ pub async fn list_traces(
                 "previousCredentialId": r.previous_credential_id,
                 "usageSource": r.usage_source,
                 "clientIp": r.client_ip,
+                "clientEffort": r.client_effort,
+                "upstreamEffort": r.upstream_effort,
+                "returnedThinkingMode": r.returned_thinking_mode,
+                "returnedThinkingChars": r.returned_thinking_chars,
+                "thinkingMatch": r.thinking_match,
+                "stopReason": r.stop_reason,
+                "fallbackModel": r.fallback_model,
+                "refusalDetail": r.refusal_detail,
                 "attempts": attempts,
             })
         })

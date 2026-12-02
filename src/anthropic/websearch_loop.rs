@@ -97,6 +97,8 @@ struct RoundOutcome {
     last_metering: Option<MeteringEvent>,
     /// stop_reason override (refusal / max_tokens / model_context_window_exceeded)
     stop_reason_override: Option<String>,
+    /// 上游内容过滤拒答的结构化信息（若有）
+    refusal_info: Option<crate::kiro::model::events::Refusal>,
     /// Upstream body-read error, if any. Content decoded before this error is
     /// partial and must not be treated as a successful round.
     stream_error: Option<String>,
@@ -316,12 +318,13 @@ fn empty_tool_result_disposition(
 /// Buffer-decode one round of the upstream streaming response
 async fn decode_round(
     response: reqwest::Response,
+    cost_meter: Option<crate::admin::costs::CallMeter>,
     model: &str,
     tool_name_map: &std::collections::HashMap<String, String>,
     tracer: &RequestTracer,
 ) -> RoundOutcome {
     let mut body_stream = response.bytes_stream();
-    let mut decoder = EventStreamDecoder::new();
+    let mut decoder = EventStreamDecoder::new().with_cost_meter(cost_meter);
 
     let mut text = String::new();
     let mut thinking = String::new();
@@ -338,6 +341,7 @@ async fn decode_round(
     let mut credits = 0.0;
     let mut last_metering: Option<MeteringEvent> = None;
     let mut stop_reason_override: Option<String> = None;
+    let mut refusal_info: Option<crate::kiro::model::events::Refusal> = None;
     let mut native_stop_reason: Option<String> = None;
     let mut context_window_full = false;
     let mut stream_error = None;
@@ -402,9 +406,13 @@ async fn decode_round(
                         // 单条流内重复 metadata 是快照，取最后一份。
                         provider_token_usage = Some(usage.sanitized());
                     }
-                    if let Some(refusal) = metadata.content_filter_refusal() {
-                        tracing::warn!("上游内容过滤拒答: {}", refusal);
+                    if let Some(info) = metadata.content_filter_refusal_info() {
+                        tracing::warn!(
+                            "上游内容过滤拒答: {}",
+                            crate::kiro::model::events::MetadataEvent::format_refusal_detail(&info)
+                        );
                         stop_reason_override = Some(REFUSAL_STOP_REASON.to_string());
+                        refusal_info = Some(info);
                     }
                 }
                 Event::ContextUsage(cu) => {
@@ -444,6 +452,8 @@ async fn decode_round(
             }
         }
     }
+
+    decoder.finish_cost(stream_error.is_none()).await;
 
     if !is_refusal(&stop_reason_override) {
         match native_stop_reason.as_deref() {
@@ -513,6 +523,7 @@ async fn decode_round(
         credits,
         last_metering,
         stop_reason_override,
+        refusal_info,
         stream_error,
         // Populated by the caller (run_round) from the conversation state sent upstream.
         invoke_tool_schemas: super::stream::InvokeToolSchemas::new(),
@@ -562,6 +573,9 @@ async fn run_round(
             });
         }
     };
+
+    // 记录首轮实际发给上游的思考控制描述
+    tracer.set_upstream_effort_if_unset(conversion.upstream_thinking);
 
     // H2: schemas of the tools declared upstream, taken before conversation_state is moved.
     let invoke_tool_schemas = super::stream::invoke_tool_schemas_from_state(
@@ -621,6 +635,7 @@ async fn run_round(
     let _in_flight = call_result._in_flight;
     let mut outcome = decode_round(
         call_result.response,
+        call_result.cost_meter,
         &payload.model,
         &conversion.tool_name_map,
         tracer,
@@ -1608,9 +1623,18 @@ async fn execute_web_search(
     result
 }
 
+/// web_search 循环中的拒答自动回退上下文
+pub(super) struct WebSearchRefusalFallback {
+    pub manager: crate::model::refusal_fallback::RefusalFallbackManager,
+    pub original_model: String,
+    pub target_model: String,
+    pub conversation_id: String,
+}
+
 /// web_search loop entry point
 ///
 /// `stream_client`: whether the client wants SSE (true) or a single JSON response (false).
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_web_search_loop(
     provider: Arc<KiroProvider>,
     payload: MessagesRequest,
@@ -1623,6 +1647,7 @@ pub(super) async fn run_web_search_loop(
     key_id: u64,
     billing_policy: BillingPolicy,
     custom_headers: Option<crate::model::custom_headers::CustomHeadersManager>,
+    refusal_fallback: Option<WebSearchRefusalFallback>,
 ) -> Response {
     if !stream_client {
         let mut resp = run_web_search_loop_inner(
@@ -1636,6 +1661,7 @@ pub(super) async fn run_web_search_loop(
             key_id,
             billing_policy,
             None,
+            refusal_fallback,
         )
         .await;
         super::handlers::attach_custom_headers(
@@ -1646,11 +1672,11 @@ pub(super) async fn run_web_search_loop(
         return resp;
     }
 
-    let initial_input_tokens = token::count_all_tokens(
-        payload.model.clone(),
-        payload.system.clone(),
-        payload.messages.clone(),
-        payload.tools.clone(),
+    let initial_input_tokens = token::count_all_tokens_ref(
+        &payload.model,
+        payload.system.as_deref(),
+        &payload.messages,
+        payload.tools.as_deref(),
     ) as i32;
     let initial_event = initial_stream_event(
         &payload.model,
@@ -1682,6 +1708,7 @@ pub(super) async fn run_web_search_loop(
                 key_id,
                 billing_policy,
                 Some(&mut emitter),
+                refusal_fallback,
             ))
             .catch_unwind(),
         )
@@ -1720,6 +1747,7 @@ pub(super) async fn run_web_search_loop(
     resp
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_web_search_loop_inner(
     provider: Arc<KiroProvider>,
     mut payload: MessagesRequest,
@@ -1731,6 +1759,7 @@ async fn run_web_search_loop_inner(
     key_id: u64,
     billing_policy: BillingPolicy,
     mut emitter: Option<&mut WebSearchSseEmitter>,
+    mut refusal_fallback: Option<WebSearchRefusalFallback>,
 ) -> Response {
     let mut presentation: Vec<Value> = Vec::new();
     let mut settlement = WebSearchUsageSettlement::new(
@@ -1745,11 +1774,11 @@ async fn run_web_search_loop_inner(
     for round_idx in 0..=MAX_WEB_SEARCH_ROUNDS {
         let mut empty_retries = 0usize;
         let mut round = loop {
-            let round_fallback_input_tokens = token::count_all_tokens(
-                payload.model.clone(),
-                payload.system.clone(),
-                payload.messages.clone(),
-                payload.tools.clone(),
+            let round_fallback_input_tokens = token::count_all_tokens_ref(
+                &payload.model,
+                payload.system.as_deref(),
+                &payload.messages,
+                payload.tools.as_deref(),
             ) as i32;
             let round_cache_usage = match cache_meter.as_ref() {
                 Some(cache) => {
@@ -1846,6 +1875,45 @@ async fn run_web_search_loop_inner(
                         )),
                     )
                         .into_response();
+                }
+            }
+
+            // 若本轮命中内容过滤拒答且允许自动回退（且尚未向客户端输出正文），切目标模型重跑本轮
+            if is_refusal(&round.stop_reason_override) {
+                let category = round
+                    .refusal_info
+                    .as_ref()
+                    .and_then(|r| r.category.as_deref());
+                if crate::model::refusal_fallback::RefusalFallbackManager::is_fallback_eligible_category(category) {
+                    if let Some(fb) = refusal_fallback.take() {
+                        let detail = round
+                            .refusal_info
+                            .as_ref()
+                            .map(crate::kiro::model::events::MetadataEvent::format_refusal_detail)
+                            .unwrap_or_else(|| {
+                                crate::kiro::model::events::CONTENT_FILTERED_STOP_REASON.to_string()
+                            });
+                        tracing::warn!(
+                            original_model = %fb.original_model,
+                            fallback_model = %fb.target_model,
+                            refusal = %detail,
+                            "web_search 循环命中内容过滤拒答，自动回退至目标模型重跑本轮"
+                        );
+                        fb.manager.record_session_fallback(
+                            &fb.conversation_id,
+                            &fb.original_model,
+                            &fb.target_model,
+                        );
+                        tracer.record_refusal_fallback(&fb.target_model, detail);
+                        tracer.clear_upstream_effort();
+                        payload.model = fb.target_model;
+                        continue;
+                    }
+                }
+                if let Some(ref info) = round.refusal_info {
+                    tracer.set_refusal_detail(
+                        crate::kiro::model::events::MetadataEvent::format_refusal_detail(info),
+                    );
                 }
             }
 
@@ -1947,6 +2015,18 @@ async fn run_web_search_loop_inner(
         let final_usage = settlement.usage();
         let final_metering = settlement.response_metering(latest_metering.as_ref());
         let final_creation_ttl = settlement.creation_ttl;
+        if !all_thinking.is_empty() {
+            tracer.set_returned_thinking(
+                crate::admin::trace_db::returned_thinking_mode::NATIVE,
+                all_thinking.chars().count() as u64,
+            );
+        } else {
+            tracer.set_returned_thinking(
+                crate::admin::trace_db::returned_thinking_mode::NONE,
+                0,
+            );
+        }
+        tracer.set_stop_reason(&stop_reason);
         settlement.finish("success", "success", None, None);
 
         return if let Some(emitter) = emitter.as_deref_mut() {
@@ -2487,6 +2567,7 @@ mod tests {
             started_at: std::time::Instant::now(),
             billing_prices: Arc::new(std::collections::HashMap::new()),
             token_manager: None,
+            count_call: true,
         };
         let (sender, receiver) = mpsc::channel::<Bytes>(1);
         let in_flight = async move {
@@ -2666,6 +2747,7 @@ mod tests {
             credits: 0.0,
             last_metering: None,
             stop_reason_override: None,
+            refusal_info: None,
             stream_error: None,
             invoke_tool_schemas: super::super::stream::InvokeToolSchemas::new(),
             tool_name_map: std::collections::HashMap::new(),
@@ -3850,6 +3932,7 @@ mod tests {
             started_at: std::time::Instant::now(),
             billing_prices: Arc::new(std::collections::HashMap::new()),
             token_manager: None,
+            count_call: true,
         };
         let mut settlement = WebSearchUsageSettlement::without_trace(hook);
         settlement.note_source(UsageSource::Provider);
@@ -3989,6 +4072,7 @@ mod tests {
             started_at: std::time::Instant::now(),
             billing_prices: Arc::new(std::collections::HashMap::new()),
             token_manager: None,
+            count_call: true,
         };
         let mut settlement = WebSearchUsageSettlement::without_trace(hook);
         settlement.add(1, token_usage(10, 2), 0.25);
@@ -4055,6 +4139,7 @@ mod tests {
             started_at: std::time::Instant::now(),
             billing_prices: Arc::new(std::collections::HashMap::new()),
             token_manager: None,
+            count_call: true,
         };
         let mut settlement = WebSearchUsageSettlement::without_trace(hook);
         settlement.billing_policy = BillingPolicy {
@@ -4082,6 +4167,37 @@ mod tests {
         assert!((billed.credits - expected).abs() < 1e-12);
         assert_eq!(raw.input_tokens, 30);
         assert!((raw.credits - 0.75).abs() < 1e-12);
+    }
+
+    #[test]
+    fn effective_call_billing_websearch_settles_once_for_multiple_rounds() {
+        use crate::admin::client_keys::ClientKeyManager;
+
+        for status in ["success", "error"] {
+            let manager = Arc::new(ClientKeyManager::new());
+            let entry = manager.create("billable".into(), None, None);
+            let hook = UsageRecordHook {
+                recorder: None,
+                aggregator: None,
+                client_keys: Some(manager.clone()),
+                key_id: entry.id,
+                model: "gpt-5.6-sol".into(),
+                started_at: std::time::Instant::now(),
+                billing_prices: Arc::new(std::collections::HashMap::new()),
+                token_manager: None,
+                count_call: true,
+            };
+            let mut settlement = WebSearchUsageSettlement::without_trace(hook);
+            settlement.add(1, token_usage(10, 2), 0.25);
+            settlement.add(1, token_usage(20, 3), 0.50);
+            assert_eq!(manager.list()[0].total_successful_calls, 0);
+            settlement.finish(status, status, None, None);
+            settlement.finish(status, status, None, None);
+            drop(settlement);
+            let snapshot = manager.list().remove(0);
+            assert_eq!(snapshot.total_successful_calls, u64::from(status == "success"));
+            assert_eq!(snapshot.total_credits, if status == "success" { 0.75 } else { 0.0 });
+        }
     }
 
     #[test]

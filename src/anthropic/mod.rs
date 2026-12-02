@@ -25,14 +25,14 @@
 pub mod cache_metering;
 pub mod billing;
 mod claude_wire;
-mod converter;
+pub(crate) mod converter;
 mod handlers;
 mod ids;
-mod middleware;
+pub(crate) mod middleware;
 mod openai;
 mod pdf_text;
 mod responses;
-mod router;
+pub(crate) mod router;
 mod structured_output;
 mod structured_rewrite;
 pub mod stream;
@@ -46,6 +46,12 @@ mod websearch_loop;
 #[cfg(test)]
 mod gateway_tests;
 
+#[cfg(test)]
+mod live_tool_tests;
+
+#[cfg(test)]
+mod tool_stream_tests;
+
 // `create_router_with_provider` 是公开扩展点（允许外部以自定义 provider 构造路由），
 // 项目内默认走 `create_router_with_shared_provider`，因此本身不会触发该函数。
 #[allow(unused_imports)]
@@ -54,4 +60,7 @@ pub use router::create_router_with_provider;
 pub use router::{create_router, create_router_with_shared_provider};
 #[allow(unused_imports)]
 pub use router::create_router_with_shared_provider_and_billing_prices;
+#[allow(unused_imports)]
 pub use router::create_router_with_shared_provider_and_shared_billing_prices;
+#[allow(unused_imports)]
+pub use router::create_router_with_state;
