@@ -1106,7 +1106,10 @@ async fn gateway_raw_tool_arguments_arrive_before_upstream_finishes() {
     let early_events = parse_sse(&received);
     let start = early_events.iter().find(|(_, event)| event["content_block"]["type"] == "tool_use").unwrap();
     assert_eq!(start.1["content_block"]["name"], "Write");
-    assert_eq!(start.1["content_block"]["id"], "call_1");
+    assert_eq!(
+        start.1["content_block"]["id"],
+        super::ids::tool_use_id_from_upstream("call_1")
+    );
     let tool_index = start.1["index"].clone();
     assert!(!early_events.iter().any(|(kind, event)| kind == "content_block_stop" && event["index"] == tool_index));
     assert!(!received.contains("message_stop"));
@@ -1679,25 +1682,49 @@ async fn gateway_claude_wire_orders_keys_and_keeps_billing_fields() {
         let status = response.status();
         let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         let body = String::from_utf8_lossy(&bytes);
-        let ordered = body.contains(r#"{"input_tokens":"#);
+        let normalized: String = if streaming {
+            body.split_inclusive('\n')
+                .map(|line| {
+                    let (content, end) = match line.strip_suffix('\n') {
+                        Some(content) => (content, "\n"),
+                        None => (line, ""),
+                    };
+                    if content.starts_with("data: ") && content.ends_with('}') {
+                        let trimmed = content[..content.len() - 1].trim_end_matches(' ');
+                        format!("{trimmed}}}{end}")
+                    } else {
+                        line.to_string()
+                    }
+                })
+                .collect()
+        } else {
+            body.into_owned()
+        };
+        let ordered = normalized.contains(r#"{"input_tokens":"#);
         let ok = if streaming {
             ordered
-                && body.contains(r#"data: {"type":"message_start","message":{"id":"msg_"#)
-                && body.contains(r#""content_block":{"type":"tool_use","id":"#)
-                && body.contains(r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"input_tokens":"#)
+                && normalized.contains(r#"data: {"type":"message_start","message":{"model":"gpt-5.6-sol","id":"msg_"#)
+                && normalized.contains(r#""service_tier":"standard","inference_geo":"not_available","speed":"standard"}}}"#)
+                && normalized.contains("event: ping\ndata: {\"type\": \"ping\"}\n\n")
+                && normalized.contains(r#""content_block":{"type":"tool_use","id":"#)
+                && normalized.contains(r#""caller":{"type":"direct"}}}"#)
+                && normalized.contains(r#""delta":{"type":"input_json_delta","partial_json":""}}"#)
+                && normalized.contains(r#""delta":{"type":"input_json_delta","partial_json":"{\"command\": \"ls\"}"}}"#)
+                && normalized.contains(r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"stop_details":null},"usage":{"input_tokens":"#)
         } else {
             ordered
-                && body.starts_with(r#"{"id":"msg_"#)
-                && body.contains(r#","type":"message","role":"assistant","model":"gpt-5.6-sol","content":[{"type":"text","text":"Running it."},{"type":"tool_use","id":"#)
-                && body.contains(r#""stop_reason":"tool_use","stop_sequence":null,"usage":{"input_tokens":"#)
+                && normalized.starts_with(r#"{"id":"msg_"#)
+                && normalized.contains(r#","type":"message","role":"assistant","model":"gpt-5.6-sol","content":[{"type":"text","text":"Running it."},{"type":"tool_use","id":"#)
+                && normalized.contains(r#""caller":{"type":"direct"}}],"stop_reason":"tool_use","stop_sequence":null,"stop_details":null,"context_management":null,"usage":{"input_tokens":"#)
+                && normalized.contains(r#""service_tier":"standard","inference_geo":"not_available","speed":"standard","#)
         };
         // 计费字段必须原样到达客户端
-        let billing = body.contains(r#""credit_usage":0.42"#)
-            && body.contains(r#""credit_unit":"credit""#)
-            && body.contains(r#""credit_unit_plural":"credits""#)
-            && body.contains(r#""cache_creation":{"ephemeral_5m_input_tokens":"#);
+        let billing = normalized.contains(r#""credit_usage":0.42"#)
+            && normalized.contains(r#""credit_unit":"credit""#)
+            && normalized.contains(r#""credit_unit_plural":"credits""#)
+            && normalized.contains(r#""cache_creation":{"ephemeral_5m_input_tokens":"#);
         if status != StatusCode::OK || !ok || !billing {
-            failures.push(format!("{endpoint} stream={streaming}: status={status}, body={body}"));
+            failures.push(format!("{endpoint} stream={streaming}: status={status}, body={normalized}"));
         }
     }
 

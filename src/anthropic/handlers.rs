@@ -30,7 +30,7 @@ use chrono::Utc;
 use futures::{Stream, StreamExt, stream};
 use serde_json::json;
 use std::time::Duration;
-use tokio::time::interval;
+use tokio::time::interval_at;
 use uuid::Uuid;
 
 use super::billing::BillingOutcome;
@@ -1732,7 +1732,12 @@ fn create_sse_stream(
         ctx,
         decoder,
         finished: false,
-        ping_interval: interval(Duration::from_secs(PING_INTERVAL_SECS)),
+        // 首个保活 ping 在静默满一个周期后才发：开头的 ping 由 claude_wire 按官方顺序
+        // 补在第一个 content_block_start 之后，这里不再于 message_start 后立即补发。
+        ping_interval: interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(PING_INTERVAL_SECS),
+            Duration::from_secs(PING_INTERVAL_SECS),
+        ),
         settlement,
         sent_bytes: 0,
         attempt_bytes: 0,

@@ -55,8 +55,8 @@ fn raw_interleaved_tool_fragments_keep_ids_names_and_json_boundaries() {
         "{\"enabled\":tr",
         false,
     )));
-    let first = tool_index(&events, "first");
-    let second = tool_index(&events, "second");
+    let first = tool_index(&events, &super::ids::tool_use_id_from_upstream("first"));
+    let second = tool_index(&events, &super::ids::tool_use_id_from_upstream("second"));
     assert_ne!(first, second);
     assert!(
         events
@@ -122,7 +122,7 @@ fn streamed_invalid_or_truncated_tool_never_signals_completion() {
         let mut context = context(HashMap::new());
         let mut events =
             context.process_kiro_event(&tool("broken", "PowerShell", "{\"command\":", false));
-        let index = tool_index(&events, "broken");
+        let index = tool_index(&events, &super::ids::tool_use_id_from_upstream("broken"));
         if let Some(end) = end {
             events.extend(context.process_kiro_event(&tool("broken", "", end, true)));
         }
@@ -149,7 +149,7 @@ fn transport_failure_does_not_complete_streamed_tool_arguments() {
     let mut context = context(HashMap::new());
     let mut events =
         context.process_kiro_event(&tool("broken", "PowerShell", "{\"command\":\"wait", false));
-    let index = tool_index(&events, "broken");
+    let index = tool_index(&events, &super::ids::tool_use_id_from_upstream("broken"));
     events.extend(context.generate_error_events("api_error", "upstream disconnected"));
     assert!(
         !events
@@ -164,7 +164,7 @@ fn refusal_after_partial_tool_does_not_complete_or_execute_the_call() {
     let mut context = context(HashMap::new());
     let mut events =
         context.process_kiro_event(&tool("refused", "PowerShell", "{\"command\":\"wait", false));
-    let index = tool_index(&events, "refused");
+    let index = tool_index(&events, &super::ids::tool_use_id_from_upstream("refused"));
     events.extend(context.process_kiro_event(&Event::Metadata(
         serde_json::from_value(json!({"stopReason":"CONTENT_FILTERED"})).unwrap(),
     )));
@@ -206,7 +206,7 @@ fn late_tool_name_and_empty_stop_preserve_all_input_once() {
             .is_empty()
     );
     let mut events = context.process_kiro_event(&tool("late", "custom_tool", "123}", false));
-    let index = tool_index(&events, "late");
+    let index = tool_index(&events, &super::ids::tool_use_id_from_upstream("late"));
     events.extend(context.process_kiro_event(&tool("late", "", "", true)));
     events.extend(context.generate_final_events());
     assert_eq!(input_for(&events, &index), json!({"value":123}));

@@ -188,7 +188,10 @@ async fn issue98_http_tool_arguments_arrive_incrementally_before_completion() {
         .iter()
         .filter_map(|chunk| chunk.pointer("/choices/0/delta/tool_calls/0"))
         .collect();
-    assert_eq!(calls[0]["id"], "call_1");
+    assert_eq!(
+        calls[0]["id"],
+        crate::anthropic::ids::tool_use_id_from_upstream("call_1")
+    );
     assert_eq!(calls[0]["function"]["name"], "Write");
     assert!(calls.iter().all(|call| call["index"] == 0));
     let arguments: Vec<_> = calls

@@ -2783,11 +2783,12 @@ impl StreamContext {
 
     fn start_tool_use(&mut self, id: &str, name: &str) -> (i32, Vec<SseEvent>) {
         self.emitted_visible_output = true;
-        if let Some(&index) = self.tool_block_indices.get(id) {
+        let client_id = super::ids::tool_use_id_from_upstream(id);
+        if let Some(&index) = self.tool_block_indices.get(&client_id) {
             return (index, Vec::new());
         }
         let block_index = self.state_manager.next_block_index();
-        self.tool_block_indices.insert(id.to_string(), block_index);
+        self.tool_block_indices.insert(client_id.clone(), block_index);
         let events = self.state_manager.handle_content_block_start(
             block_index,
             "tool_use",
@@ -2796,7 +2797,7 @@ impl StreamContext {
                 "index": block_index,
                 "content_block": {
                     "type": "tool_use",
-                    "id": id,
+                    "id": client_id,
                     "name": name,
                     "input": {}
                 }
@@ -2903,6 +2904,7 @@ impl StreamContext {
             events.extend(self.create_text_delta_events(&buffered));
         }
 
+        let client_id = super::ids::tool_use_id_from_upstream(&tool_use.tool_use_id);
         let pending = self.tool_json_accumulator.buffers.get(&tool_use.tool_use_id);
         let kiro_name = pending
             .map(|(name, _)| name.as_str())
@@ -2914,7 +2916,7 @@ impl StreamContext {
             && !super::converter::tool_input_needs_rewrite(&kiro_name, &self.tool_name_map);
         let empty_input = pending.is_none_or(|(_, input)| input.trim().is_empty())
             && tool_use.input.trim().is_empty();
-        let buffered_prefix = if stream_input && !self.tool_block_indices.contains_key(&tool_use.tool_use_id) {
+        let buffered_prefix = if stream_input && !self.tool_block_indices.contains_key(&client_id) {
             pending.map(|(_, input)| input.clone()).unwrap_or_default()
         } else {
             String::new()
@@ -2934,7 +2936,7 @@ impl StreamContext {
 
         if stream_input && (!empty_input || completed.is_some()) {
             let client_name = self.tool_name_map.get(&kiro_name).unwrap_or(&kiro_name).clone();
-            let (index, start_events) = self.start_tool_use(&tool_use.tool_use_id, &client_name);
+            let (index, start_events) = self.start_tool_use(&client_id, &client_name);
             events.extend(start_events);
             events.extend(self.emit_tool_input_fragment(index, &buffered_prefix));
             events.extend(self.emit_tool_input_fragment(index, &tool_use.input));
@@ -6760,5 +6762,63 @@ mod tests {
             crate::kiro::model::events::strip_tool_use_xml_leaks(content),
             "  缩进开头\n\n"
         );
+    }
+
+    #[test]
+    fn streamed_raw_tool_use_maps_id_consistently_across_fragments_and_completion() {
+        let raw_id = "tooluse_abcXYZ123";
+        let expected_id = super::super::ids::tool_use_id_from_upstream(raw_id);
+        assert!(expected_id.starts_with("toolu_01") && expected_id.len() == 30);
+
+        let mut ctx = StreamContext::new_with_thinking(
+            "claude-sonnet-4-5",
+            1,
+            false,
+            HashMap::new(),
+            std::collections::HashSet::new(),
+        );
+        let mut all = ctx.generate_initial_events();
+        all.extend(ctx.process_kiro_event(&Event::ToolUse(tool_evt(
+            raw_id,
+            "get_weather",
+            "{\"city\":",
+            false,
+        ))));
+        all.extend(ctx.process_kiro_event(&Event::ToolUse(tool_evt(
+            raw_id,
+            "get_weather",
+            "\"Paris\"}",
+            true,
+        ))));
+        all.extend(ctx.generate_final_events());
+
+        let starts: Vec<_> = all
+            .iter()
+            .filter(|e| {
+                e.event == "content_block_start" && e.data["content_block"]["type"] == "tool_use"
+            })
+            .collect();
+        assert_eq!(starts.len(), 1, "should open exactly one tool_use block");
+        assert_eq!(starts[0].data["content_block"]["id"], expected_id);
+        let idx = starts[0].data["index"].as_i64().unwrap();
+
+        let partial: String = all
+            .iter()
+            .filter(|e| {
+                e.event == "content_block_delta"
+                    && e.data["index"].as_i64() == Some(idx)
+                    && e.data["delta"]["type"] == "input_json_delta"
+            })
+            .map(|e| e.data["delta"]["partial_json"].as_str().unwrap())
+            .collect();
+        assert_eq!(partial, "{\"city\":\"Paris\"}");
+        assert_eq!(
+            all.iter()
+                .filter(|e| e.event == "content_block_stop" && e.data["index"].as_i64() == Some(idx))
+                .count(),
+            1
+        );
+        assert_eq!(ctx.tool_block_indices.get(&expected_id).copied(), Some(idx as i32));
+        assert!(!ctx.tool_block_indices.contains_key(raw_id));
     }
 }
