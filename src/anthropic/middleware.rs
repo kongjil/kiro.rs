@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use axum::{
     body::Body,
     extract::State,
-    http::{Request, StatusCode},
+    http::{HeaderName, HeaderValue, Request, StatusCode},
     middleware::Next,
     response::{IntoResponse, Json, Response},
 };
@@ -156,6 +156,18 @@ impl AppState {
     }
 }
 
+/// 构造鉴权或限流失败响应，并附上与响应体 `request_id` 一致的 `request-id` 头。
+fn auth_error_response(status: StatusCode, error: ErrorResponse) -> Response {
+    let request_id = error.request_id.clone();
+    let mut response = (status, Json(error)).into_response();
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static("request-id"), value);
+    }
+    response
+}
+
 /// API Key 认证中间件
 ///
 /// 所有入口 Key 统一按已存储的完整值精确匹配，不限制前缀。命中后向请求扩展注入
@@ -168,8 +180,10 @@ pub async fn auth_middleware(
     let presented = match auth::extract_api_key(&request) {
         Some(k) => k,
         None => {
-            let error = ErrorResponse::authentication_error();
-            return (StatusCode::UNAUTHORIZED, Json(error)).into_response();
+            return auth_error_response(
+                StatusCode::UNAUTHORIZED,
+                ErrorResponse::authentication_error(),
+            );
         }
     };
 
@@ -196,7 +210,7 @@ pub async fn auth_middleware(
                         used, limit
                     ),
                 );
-                return (StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response();
+                return auth_error_response(StatusCode::TOO_MANY_REQUESTS, error);
             }
             KeyAuth::CallsOverLimit { used, limit, .. } => {
                 let error = ErrorResponse::new(
@@ -206,14 +220,16 @@ pub async fn auth_middleware(
                         used, limit
                     ),
                 );
-                return (StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response();
+                return auth_error_response(StatusCode::TOO_MANY_REQUESTS, error);
             }
             KeyAuth::NotFound => {}
         }
     }
 
-    let error = ErrorResponse::authentication_error();
-    (StatusCode::UNAUTHORIZED, Json(error)).into_response()
+    auth_error_response(
+        StatusCode::UNAUTHORIZED,
+        ErrorResponse::authentication_error(),
+    )
 }
 
 /// CORS 中间件层
@@ -232,4 +248,102 @@ pub fn cors_layer() -> tower_http::cors::CorsLayer {
         .allow_origin(Any)
         .allow_methods(Any)
         .allow_headers(Any)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::admin::client_keys::ClientKeyManager;
+    use crate::model::config::ToolCompatibilityMode;
+    use serde_json::{Value, json};
+
+    async fn assert_error_has_matching_request_id(
+        client: &reqwest::Client,
+        url: &str,
+        auth_header: Option<&str>,
+        expected_status: reqwest::StatusCode,
+        expected_error_type: &str,
+    ) {
+        let mut req = client.post(url).json(&json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]
+        }));
+        if let Some(auth) = auth_header {
+            req = req.header("authorization", auth);
+        }
+        let response = req.send().await.unwrap();
+        assert_eq!(response.status(), expected_status);
+        let header_id = response
+            .headers()
+            .get("request-id")
+            .expect("missing request-id header")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(header_id.starts_with("req_011") && header_id.len() == 28, "{header_id}");
+
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["type"], "error");
+        assert_eq!(body["error"]["type"], expected_error_type);
+        assert_eq!(body["request_id"], header_id);
+    }
+
+    #[tokio::test]
+    async fn auth_middleware_error_responses_include_matching_request_id_header() {
+        let client_keys = Arc::new(ClientKeyManager::new());
+        let limited = client_keys.create("limited".into(), None, None);
+        assert!(client_keys.set_max_credits(limited.id, Some(0.0)));
+
+        let state = AppState::new(false, ToolCompatibilityMode::Raw).with_usage(
+            Some(client_keys),
+            None,
+            None,
+        );
+        let app = super::super::router::create_router_with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let messages_url = format!("{base_url}/v1/messages");
+        let cc_url = format!("{base_url}/cc/v1/messages");
+
+        assert_error_has_matching_request_id(
+            &client,
+            &messages_url,
+            None,
+            reqwest::StatusCode::UNAUTHORIZED,
+            "authentication_error",
+        )
+        .await;
+        assert_error_has_matching_request_id(
+            &client,
+            &cc_url,
+            None,
+            reqwest::StatusCode::UNAUTHORIZED,
+            "authentication_error",
+        )
+        .await;
+        assert_error_has_matching_request_id(
+            &client,
+            &messages_url,
+            Some("Bearer sk-wrong-key"),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "authentication_error",
+        )
+        .await;
+        assert_error_has_matching_request_id(
+            &client,
+            &messages_url,
+            Some(&format!("Bearer {}", limited.key)),
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+        )
+        .await;
+
+        server.abort();
+    }
 }
