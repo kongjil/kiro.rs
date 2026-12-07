@@ -20,6 +20,8 @@ use super::stream::CompletedToolUse;
 
 /// 单次抓取最多读取的响应体字节数。
 const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
+/// 单张直链图片最多允许下载的字节数（20 MiB）。
+const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 /// 回喂给模型 / 返回给客户端的正文上限（字符）。
 const MAX_TEXT_CHARS: usize = 100_000;
 /// 最多跟随的重定向次数。
@@ -521,6 +523,251 @@ fn truncate_chars(text: String, limit: usize) -> (String, bool) {
     (text.chars().take(limit).collect(), true)
 }
 
+fn detect_supported_image_media_type(bytes: &[u8], content_type_hdr: Option<&str>) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.starts_with(b"\xFF\xD8\xFF") {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    let ct = content_type_hdr?
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match ct.as_str() {
+        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+        "image/png" => Some("image/png"),
+        "image/gif" => Some("image/gif"),
+        "image/webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+fn parse_and_check_image_url(url: &str, allow_loopback: bool) -> Result<reqwest::Url, String> {
+    let parsed = reqwest::Url::parse(url.trim())
+        .map_err(|_| "Invalid image URL: must be a valid http or https URL".to_string())?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        _ => {
+            return Err("Invalid image URL: scheme must be http or https".to_string());
+        }
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "Invalid image URL: missing host".to_string())?;
+
+    let is_disallowed = |ip: IpAddr| {
+        if allow_loopback && ip.is_loopback() {
+            false
+        } else {
+            is_blocked_ip(ip)
+        }
+    };
+
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return if is_disallowed(ip) {
+            Err("Unable to download image from URL: target address is not allowed".to_string())
+        } else {
+            Ok(parsed)
+        };
+    }
+
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let mut resolved = false;
+    for addr in (host, port)
+        .to_socket_addrs()
+        .map_err(|_| "Unable to download image from URL: DNS resolution failed".to_string())?
+    {
+        resolved = true;
+        if is_disallowed(addr.ip()) {
+            return Err(
+                "Unable to download image from URL: target address is not allowed".to_string(),
+            );
+        }
+    }
+    if !resolved {
+        return Err("Unable to download image from URL: DNS resolution failed".to_string());
+    }
+    Ok(parsed)
+}
+
+async fn fetch_image_as_base64_with_policy(
+    raw_url: &str,
+    allow_loopback: bool,
+) -> Result<(String, String), String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err("image.source.url must not be empty".to_string());
+    }
+    if trimmed.len() > 8192 {
+        return Err("image.source.url exceeds maximum length".to_string());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "Unable to initialize HTTP client for image download".to_string())?;
+
+    let mut current = trimmed.to_string();
+    let mut hops = 0usize;
+    let mut response = loop {
+        let target = parse_and_check_image_url(&current, allow_loopback)?;
+        let resp = client
+            .get(target.clone())
+            .header(reqwest::header::USER_AGENT, USER_AGENT)
+            .send()
+            .await
+            .map_err(|_| "Unable to download image from URL".to_string())?;
+        if !resp.status().is_redirection() {
+            break resp;
+        }
+        if hops >= MAX_REDIRECTS {
+            return Err("Unable to download image from URL: too many redirects".to_string());
+        }
+        hops += 1;
+        let location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| "Unable to download image from URL: invalid redirect".to_string())?;
+        current = target
+            .join(location)
+            .map_err(|_| "Unable to download image from URL: invalid redirect".to_string())?
+            .to_string();
+    };
+
+    if !response.status().is_success() {
+        return Err(format!(
+            "Unable to download image from URL: upstream returned HTTP {}",
+            response.status().as_u16()
+        ));
+    }
+
+    let content_type_hdr = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "Unable to read image body from URL".to_string())?
+    {
+        if body.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
+            return Err("Image at URL exceeds maximum allowed size (20 MB)".to_string());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    if body.is_empty() {
+        return Err("Unable to download image from URL: response body is empty".to_string());
+    }
+
+    let media_type = detect_supported_image_media_type(&body, content_type_hdr.as_deref())
+        .ok_or_else(|| {
+            "Unsupported image format at URL: only image/jpeg, image/png, image/gif, and image/webp are supported".to_string()
+        })?;
+
+    Ok((media_type.to_string(), STANDARD.encode(&body)))
+}
+
+async fn resolve_url_image_block(
+    block: &mut Value,
+    allow_loopback: bool,
+) -> Result<(), super::types::ErrorResponse> {
+    if block.get("type").and_then(Value::as_str) != Some("image") {
+        return Ok(());
+    }
+    let is_url_source = block
+        .get("source")
+        .and_then(|s| s.get("type"))
+        .and_then(Value::as_str)
+        == Some("url");
+    if !is_url_source {
+        return Ok(());
+    }
+    let raw_url = block
+        .get("source")
+        .and_then(|s| s.get("url"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let (media_type, data_b64) = fetch_image_as_base64_with_policy(&raw_url, allow_loopback)
+        .await
+        .map_err(|msg| super::types::ErrorResponse::new("invalid_request_error", msg))?;
+    block["source"] = json!({
+        "type": "base64",
+        "media_type": media_type,
+        "data": data_b64,
+    });
+    Ok(())
+}
+
+async fn resolve_url_images_with_policy(
+    payload: &mut super::types::MessagesRequest,
+    allow_loopback: bool,
+) -> Result<(), super::types::ErrorResponse> {
+    let has_any_url_image = payload.messages.iter().any(|msg| {
+        msg.content.as_array().is_some_and(|blocks| {
+            blocks.iter().any(|b| match b.get("type").and_then(Value::as_str) {
+                Some("image") => b.pointer("/source/type").and_then(Value::as_str) == Some("url"),
+                Some("tool_result") => b
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|inner| {
+                        inner.iter().any(|ib| {
+                            ib.get("type").and_then(Value::as_str) == Some("image")
+                                && ib.pointer("/source/type").and_then(Value::as_str) == Some("url")
+                        })
+                    }),
+                _ => false,
+            })
+        })
+    });
+    if !has_any_url_image {
+        return Ok(());
+    }
+
+    for msg in &mut payload.messages {
+        let Some(blocks) = msg.content.as_array_mut() else {
+            continue;
+        };
+        for block in blocks {
+            match block.get("type").and_then(Value::as_str) {
+                Some("image") => resolve_url_image_block(block, allow_loopback).await?,
+                Some("tool_result") => {
+                    if let Some(inner) = block.get_mut("content").and_then(Value::as_array_mut) {
+                        for ib in inner {
+                            resolve_url_image_block(ib, allow_loopback).await?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 扫描请求消息（含 `tool_result` 内嵌图片）中的 `image.source.type == "url"`，
+/// 通过带 SSRF 防护的 HTTP 客户端拉取并原地改写为 `base64` 数据源。
+pub(crate) async fn resolve_url_images_in_request(
+    payload: &mut super::types::MessagesRequest,
+) -> Result<(), super::types::ErrorResponse> {
+    resolve_url_images_with_policy(payload, false).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -705,5 +952,86 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn url_image_resolver_downloads_valid_png_and_blocks_ssrf() {
+        use axum::{Router, http::header, routing::get};
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        // 最小合法 1x1 PNG 魔数头 + 载荷
+        let png_bytes: Vec<u8> = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
+        ];
+        let served = png_bytes.clone();
+        let app = Router::new().route(
+            "/dot.bin",
+            get(move || {
+                let body = served.clone();
+                async move {
+                    // 故意返回 application/octet-stream，验证魔数识别生效
+                    ([(header::CONTENT_TYPE, "application/octet-stream")], body)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let img_url = format!("http://{addr}/dot.bin");
+
+        // 1. 生产默认策略：127.0.0.1 必须被 SSRF 守卫拦截并返回 invalid_request_error
+        let mut blocked_req: super::super::types::MessagesRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {"type": "url", "url": img_url.clone()}},
+                    {"type": "text", "text": "describe"}
+                ]
+            }]
+        }))
+        .unwrap();
+        let err = resolve_url_images_in_request(&mut blocked_req)
+            .await
+            .expect_err("loopback URL must be blocked by SSRF guard");
+        assert_eq!(err.error.error_type, "invalid_request_error");
+
+        // 2. 允许测试回环时：成功拉取并原地转换为 base64 image/png（含 tool_result 内嵌图片）
+        let mut ok_req: super::super::types::MessagesRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {"type": "url", "url": img_url.clone()}},
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_01",
+                        "content": [
+                            {"type": "image", "source": {"type": "url", "url": img_url}}
+                        ]
+                    }
+                ]
+            }]
+        }))
+        .unwrap();
+        resolve_url_images_with_policy(&mut ok_req, true)
+            .await
+            .expect("valid PNG download should succeed");
+
+        let expected_b64 = STANDARD.encode(&png_bytes);
+        let blocks = ok_req.messages[0].content.as_array().unwrap();
+        assert_eq!(blocks[0]["source"]["type"], "base64");
+        assert_eq!(blocks[0]["source"]["media_type"], "image/png");
+        assert_eq!(blocks[0]["source"]["data"], expected_b64);
+        assert_eq!(blocks[1]["content"][0]["source"]["type"], "base64");
+        assert_eq!(blocks[1]["content"][0]["source"]["media_type"], "image/png");
+        assert_eq!(blocks[1]["content"][0]["source"]["data"], expected_b64);
+
+        server.abort();
     }
 }

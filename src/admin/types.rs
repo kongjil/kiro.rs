@@ -1471,6 +1471,8 @@ pub struct ClientKeyItem {
     /// 下游计费策略
     pub billing: BillingPolicyDto,
     pub sell_multiplier: f64,
+    #[serde(default)]
+    pub hide_credit_fields: bool,
     /// 是否系统密钥（由 config.json apiKey 同步，不可删除、可轮换）
     #[serde(default)]
     pub is_system: bool,
@@ -1569,6 +1571,8 @@ pub struct CreateClientKeyRequest {
     #[serde(default)]
     pub sell_multiplier: Option<f64>,
     #[serde(default)]
+    pub hide_credit_fields: Option<bool>,
+    #[serde(default)]
     pub billing_mode: super::client_keys::BillingMode,
     #[serde(default)]
     pub max_calls: Option<u64>,
@@ -1599,6 +1603,8 @@ pub struct UpdateClientKeyRequest {
     pub billing: Option<BillingPolicyDto>,
     #[serde(default)]
     pub sell_multiplier: Option<Option<f64>>,
+    #[serde(default)]
+    pub hide_credit_fields: Option<bool>,
     pub billing_mode: Option<super::client_keys::BillingMode>,
     pub max_calls: Option<u64>,
 }

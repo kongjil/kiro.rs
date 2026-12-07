@@ -591,7 +591,7 @@ pub(crate) fn generate_search_summary(query: &str, results: &Option<WebSearchRes
     summary
 }
 
-fn websearch_result_content(search_results: &Option<WebSearchResults>) -> Vec<Value> {
+pub(crate) fn websearch_result_content(search_results: &Option<WebSearchResults>) -> Vec<Value> {
     search_results
         .as_ref()
         .map(|results| {
@@ -603,11 +603,14 @@ fn websearch_result_content(search_results: &Option<WebSearchResults>) -> Vec<Va
                         chrono::DateTime::from_timestamp_millis(ms)
                             .map(|dt| dt.format("%B %-d, %Y").to_string())
                     });
+                    let encrypted = super::ids::encrypt_web_search_snippet(
+                        result.snippet.as_deref().unwrap_or_default(),
+                    );
                     json!({
                         "type": "web_search_result",
                         "title": result.title,
                         "url": result.url,
-                        "encrypted_content": result.snippet.clone().unwrap_or_default(),
+                        "encrypted_content": encrypted,
                         "page_age": page_age
                     })
                 })
@@ -934,6 +937,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         };
         assert!(!has_web_search_tool(&normal_req));
         assert!(needs_server_tool_loop(&normal_req));
@@ -986,6 +990,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         // 多个工具时不应该被识别为纯 websearch 请求，但仍应进入内部循环
@@ -1032,6 +1037,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         // A regular client-defined tool can be named web_search, but only
@@ -1063,6 +1069,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         let query = extract_search_query(&req);
@@ -1090,6 +1097,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         let query = extract_search_query(&req);

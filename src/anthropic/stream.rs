@@ -24,10 +24,83 @@ pub(super) const REFUSAL_STOP_REASON: &str = "refusal";
 
 use crate::kiro::model::events::{MarkdownCodeTracker, ToolUseXmlLeakFilter};
 
-/// 找到小于等于目标位置的最近有效UTF-8字符边界
+/// 将缓冲并还原键名后的完整工具参数 JSON 切分为多条 UTF-8 字符边界安全的 token 级分片，
+/// 使 `claude-code` 模式下被映射工具与防截断缓冲工具同样以细粒度 `input_json_delta` 流式下发，
+/// 同时将大载荷控制在最多约 32 片以避免 SSE 事件数量膨胀。
+fn split_completed_tool_json_chunks(s: &str) -> Vec<&str> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    if s.len() <= 4 {
+        return vec![s];
+    }
+    let target_step = if s.len() <= 32 {
+        (s.len() / 3).max(6)
+    } else {
+        (s.len() / 32).max(18)
+    };
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    while start < s.len() {
+        let remaining = s.len() - start;
+        if remaining <= target_step {
+            chunks.push(&s[start..]);
+            break;
+        }
+        let mut end = find_char_boundary(s, start + target_step);
+        if end <= start {
+            end = start + s[start..].chars().next().map_or(remaining, char::len_utf8);
+        }
+        chunks.push(&s[start..end]);
+        start = end;
+    }
+    chunks
+}
 ///
-/// UTF-8字符可能占用1-4个字节，直接按字节位置切片可能会切在多字节字符中间导致panic。
-/// 这个函数从目标位置向前搜索，找到最近的有效字符边界。
+/// 在 `text` 中查找最早命中的自定义停止词（若同一位置有多个匹配则取更长者）。
+pub(super) fn find_earliest_stop_sequence<'a>(
+    text: &str,
+    sequences: &'a [String],
+) -> Option<(usize, &'a str)> {
+    let mut best: Option<(usize, &'a str)> = None;
+    for seq in sequences {
+        if seq.is_empty() {
+            continue;
+        }
+        if let Some(pos) = text.find(seq.as_str()) {
+            match best {
+                None => best = Some((pos, seq.as_str())),
+                Some((best_pos, best_seq)) => {
+                    if pos < best_pos || (pos == best_pos && seq.len() > best_seq.len()) {
+                        best = Some((pos, seq.as_str()));
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// 计算 `text` 末尾有多少字节恰好是某个 `stop_sequence` 的真前缀（流式输出需暂存等待下一分片确认）。
+fn longest_stop_prefix_holdback(text: &str, sequences: &[String]) -> usize {
+    let mut max_hold = 0usize;
+    for seq in sequences {
+        let max_candidate = seq.len().saturating_sub(1).min(text.len());
+        for cand_len in (1..=max_candidate).rev() {
+            if cand_len <= max_hold {
+                break;
+            }
+            let split = text.len() - cand_len;
+            if text.is_char_boundary(split) && seq.starts_with(&text[split..]) {
+                max_hold = cand_len;
+                break;
+            }
+        }
+    }
+    max_hold
+}
+
+/// 找到小于等于目标位置的最近有效UTF-8字符边界
 fn find_char_boundary(s: &str, target: usize) -> usize {
     if target >= s.len() {
         return s.len();
@@ -1317,6 +1390,8 @@ pub struct SseStateManager {
     next_block_index: i32,
     /// 当前 stop_reason
     stop_reason: Option<String>,
+    /// 命中的自定义停止词（仅 `stop_reason == "stop_sequence"` 时有值）
+    stop_sequence: Option<String>,
     /// 上游拒答结构化详情（符合 Anthropic `stop_details` 规范，仅拒答时随 message_delta 下发）
     refusal_stop_details: Option<serde_json::Value>,
     /// 是否有工具调用
@@ -1338,6 +1413,7 @@ impl SseStateManager {
             message_ended: false,
             next_block_index: 0,
             stop_reason: None,
+            stop_sequence: None,
             refusal_stop_details: None,
             has_tool_use: false,
         }
@@ -1381,9 +1457,19 @@ impl SseStateManager {
         self.refusal_stop_details = details;
     }
 
+    /// 记录命中的自定义停止词并同步置 `stop_reason = "stop_sequence"`。
+    pub fn set_stop_sequence(&mut self, seq: impl Into<String>) {
+        if self.stop_reason.as_deref() == Some(REFUSAL_STOP_REASON) {
+            return;
+        }
+        self.stop_reason = Some("stop_sequence".to_string());
+        self.stop_sequence = Some(seq.into());
+    }
+
     /// 拒答自动回退到目标模型前清除上一轮尝试的终止状态，同时保留 `message_started` 与块索引单调性。
     pub fn clear_stop_reason_for_fallback(&mut self) {
         self.stop_reason = None;
+        self.stop_sequence = None;
         self.refusal_stop_details = None;
         self.has_tool_use = false;
     }
@@ -1548,7 +1634,7 @@ impl SseStateManager {
             let stop_reason = self.get_stop_reason();
             let mut delta_json = json!({
                 "stop_reason": stop_reason,
-                "stop_sequence": null
+                "stop_sequence": self.stop_sequence
             });
             if stop_reason == REFUSAL_STOP_REASON {
                 if let Some(ref details) = self.refusal_stop_details {
@@ -1660,6 +1746,8 @@ pub struct StreamContext {
     pub thinking_block_index: Option<i32>,
     /// 上游原生 reasoningContentEvent 下发的 thinking 签名
     pending_thinking_signature: Option<String>,
+    /// 当前打开的 thinking 块已向客户端吐出的累计思考文本（用于在块闭合时生成绑定正文的签名）
+    current_thinking_signature_text: String,
     /// 文本块索引（thinking 启用时动态分配）
     pub text_block_index: Option<i32>,
     /// 是否需要剥离 thinking 内容开头的换行符
@@ -1719,6 +1807,12 @@ pub struct StreamContext {
     emitted_visible_output: bool,
     /// 是否将工具调用参数缓冲至 `stop=true` 后再发出（用于 ClaudeCode 兼容模式的截断续写）
     buffer_tool_input: bool,
+    /// 客户端指定的自定义停止词列表
+    stop_sequences: Vec<String>,
+    /// 流式输出末尾可能构成停止词真前缀的暂存文本
+    stop_holdback: String,
+    /// 本轮流式正文是否已命中某个自定义停止词
+    matched_stop_sequence: bool,
 }
 
 impl StreamContext {
@@ -1846,6 +1940,7 @@ impl StreamContext {
             thinking_extracted: false,
             thinking_block_index: None,
             pending_thinking_signature: None,
+            current_thinking_signature_text: String::new(),
             text_block_index: None,
             strip_thinking_leading_newline: false,
             cache_usage: super::cache_metering::CacheUsage::default(),
@@ -1872,7 +1967,25 @@ impl StreamContext {
             refusal_info: None,
             emitted_visible_output: false,
             buffer_tool_input: false,
+            stop_sequences: Vec::new(),
+            stop_holdback: String::new(),
+            matched_stop_sequence: false,
         }
+    }
+
+    /// 配置本次请求的自定义停止词（过滤空串）。
+    pub fn set_stop_sequences(&mut self, sequences: Option<&[String]>) {
+        self.stop_sequences = sequences
+            .into_iter()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect();
+    }
+
+    /// 流式输出是否已命中自定义停止词（命中后上层可立即主动结束上游读取并结算）。
+    pub fn has_matched_stop_sequence(&self) -> bool {
+        self.matched_stop_sequence
     }
 
     /// 设置是否缓冲工具调用参数直至 `stop=true`（供截断自动续写使用）
@@ -1998,6 +2111,7 @@ impl StreamContext {
         self.thinking_extracted = false;
         self.thinking_block_index = None;
         self.pending_thinking_signature = None;
+        self.current_thinking_signature_text.clear();
         self.strip_thinking_leading_newline = false;
         self.invoke_sniffer = InvokeSniffer::default();
         self.repeat_guard_last_line.clear();
@@ -2013,6 +2127,8 @@ impl StreamContext {
         self.provider_token_usage = None;
         self.returned_thinking_mode = None;
         self.returned_thinking_chars = 0;
+        self.stop_holdback.clear();
+        self.matched_stop_sequence = false;
         self.refusal_info = None;
         self.state_manager.clear_stop_reason_for_fallback();
         events
@@ -2042,6 +2158,9 @@ impl StreamContext {
     ///
     /// 拒答等已设置的终态由 `set_stop_reason` 自身保护。
     fn apply_native_stop_reason(&mut self) {
+        if self.matched_stop_sequence {
+            return;
+        }
         let native = self.native_stop_reason.as_deref().map(str::to_ascii_uppercase);
         match native.as_deref() {
             Some("MAX_TOKENS") => self.state_manager.set_stop_reason("max_tokens"),
@@ -2482,6 +2601,9 @@ impl StreamContext {
 
     fn emit_text_delta_raw(&mut self, text: &str) -> Vec<SseEvent> {
         let mut events = Vec::new();
+        if self.matched_stop_sequence {
+            return events;
+        }
 
         // 🛑 复读熔断（root cause: Opus 长上下文退化，把同一 stray token 一行行无限复读）。
         // 在文本出口处过滤：一旦同一短行连续重复超过阈值，丢弃后续复读文本，
@@ -2499,8 +2621,45 @@ impl StreamContext {
         } else {
             kept
         };
+
+        let kept = if !self.stop_sequences.is_empty() {
+            self.stop_holdback.push_str(&kept);
+            if let Some((pos, matched)) =
+                find_earliest_stop_sequence(&self.stop_holdback, &self.stop_sequences)
+            {
+                let prefix = self.stop_holdback[..pos].to_string();
+                let matched_owned = matched.to_string();
+                self.stop_holdback.clear();
+                self.matched_stop_sequence = true;
+                self.state_manager.set_stop_sequence(matched_owned);
+                if prefix.is_empty() {
+                    return events;
+                }
+                prefix
+            } else {
+                let hold =
+                    longest_stop_prefix_holdback(&self.stop_holdback, &self.stop_sequences);
+                let emit_len = self.stop_holdback.len() - hold;
+                if emit_len == 0 {
+                    return events;
+                }
+                let prefix = self.stop_holdback[..emit_len].to_string();
+                self.stop_holdback.drain(..emit_len);
+                prefix
+            }
+        } else {
+            kept
+        };
+
+        self.emit_text_chunk_direct(&kept, &mut events);
+        events
+    }
+
+    fn emit_text_chunk_direct(&mut self, text: &str, events: &mut Vec<SseEvent>) {
+        if text.is_empty() {
+            return;
+        }
         self.emitted_visible_output = true;
-        let text: &str = &kept;
         self.attempt_text.push_str(text);
         self.last_emitted_char = text.chars().last().or(self.last_emitted_char);
 
@@ -2551,8 +2710,6 @@ impl StreamContext {
         ) {
             events.push(delta_event);
         }
-
-        events
     }
 
     fn is_thinking_block_open(&self) -> bool {
@@ -2632,10 +2789,11 @@ impl StreamContext {
             return Vec::new();
         }
 
+        let accumulated_thinking = std::mem::take(&mut self.current_thinking_signature_text);
         let signature = self
             .pending_thinking_signature
             .take()
-            .unwrap_or_else(super::ids::thinking_signature);
+            .unwrap_or_else(|| super::ids::thinking_signature_for_text(&accumulated_thinking));
         let mut events = vec![
             self.create_thinking_delta_event(idx, ""),
             self.create_signature_delta_event_with(idx, &signature),
@@ -2726,7 +2884,10 @@ impl StreamContext {
     }
 
     /// 创建 thinking_delta 事件
-    fn create_thinking_delta_event(&self, index: i32, thinking: &str) -> SseEvent {
+    fn create_thinking_delta_event(&mut self, index: i32, thinking: &str) -> SseEvent {
+        if !thinking.is_empty() {
+            self.current_thinking_signature_text.push_str(thinking);
+        }
         SseEvent::new(
             "content_block_delta",
             json!({
@@ -2743,15 +2904,12 @@ impl StreamContext {
     /// 创建 signature_delta 事件
     ///
     /// Anthropic 协议下 thinking 块流式结束前必须发一个 signature_delta，
-    /// SDK 会把它聚合到 thinking 块的 `signature` 字段。客户端在下一轮把
-    /// assistant 消息回传时本地校验 thinking 块必须带非空 signature，否则抛出
-    /// `The content[].thinking in the thinking mode must be passed back to the API`。
-    ///
-    /// 上游 Kiro 不是 Anthropic 服务端，通常不会下发真实签名，因此这里生成一个
-    /// 与官方签名同外形的 base64 串以满足客户端本地校验。该字段不参与转发回 Kiro
-    /// 的逻辑（converter 只读 `block.thinking`，不读 signature）。
-    fn create_signature_delta_event(&self, index: i32) -> SseEvent {
-        self.create_signature_delta_event_with(index, &super::ids::thinking_signature())
+    /// SDK 会把它聚合到 thinking 块的 `signature` 字段。这里基于当前 thinking 块完整正文生成
+    /// 双锚点 HMAC 签名，支持后续轮次对其做篡改验真（400）。
+    fn create_signature_delta_event(&mut self, index: i32) -> SseEvent {
+        let accumulated = std::mem::take(&mut self.current_thinking_signature_text);
+        let sig = super::ids::thinking_signature_for_text(&accumulated);
+        self.create_signature_delta_event_with(index, &sig)
     }
 
     fn create_signature_delta_event_with(&self, index: i32, signature: &str) -> SseEvent {
@@ -2771,10 +2929,13 @@ impl StreamContext {
     /// 统一的工具调用流式发出口：结构化 `toolUseEvent` 与 `<invoke>` 文本捞回都经此发出。
     ///
     /// 块索引按 `completed.id` 复用/分配（结构化按 tool_use_id 复用；invoke 合成用新 id 故新分配），
-    /// 依次发 `content_block_start{name, input:{}}` → 单个完整 `input_json_delta` → `content_block_stop`。
+    /// 依次发 `content_block_start{name, input:{}}` → 多条细粒度 `input_json_delta` → `content_block_stop`。
     fn emit_completed_tool_use(&mut self, completed: CompletedToolUse) -> Vec<SseEvent> {
         let (block_index, mut events) = self.start_tool_use(&completed.id, &completed.name);
-        events.extend(self.emit_tool_input_fragment(block_index, &completed.input.to_string()));
+        let serialized = completed.input.to_string();
+        for chunk in split_completed_tool_json_chunks(&serialized) {
+            events.extend(self.emit_tool_input_fragment(block_index, chunk));
+        }
         if let Some(stop_event) = self.state_manager.handle_content_block_stop(block_index) {
             events.push(stop_event);
         }
@@ -2834,6 +2995,9 @@ impl StreamContext {
         &mut self,
         tool_use: &crate::kiro::model::events::ToolUseEvent,
     ) -> Vec<SseEvent> {
+        if self.matched_stop_sequence {
+            return Vec::new();
+        }
         let mut events = Vec::new();
 
         self.state_manager.set_has_tool_use(true);
@@ -3058,6 +3222,12 @@ impl StreamContext {
         // 其余作为正文放出。
         let sniffed = self.invoke_sniffer.finish(&self.invoke_tool_schemas);
         events.extend(self.emit_sniffed(sniffed));
+
+        // 流结束时，若暂存的停止词前缀未真正拼成完整停止词，按正文完整放出。
+        if !self.matched_stop_sequence && !self.stop_holdback.is_empty() {
+            let leftover = std::mem::take(&mut self.stop_holdback);
+            self.emit_text_chunk_direct(&leftover, &mut events);
+        }
 
         events
     }
@@ -3681,12 +3851,16 @@ mod tests {
             .expect("应有 tool_use content_block_start");
         assert_eq!(start.data["content_block"]["id"], block["id"]);
         assert_eq!(start.data["content_block"]["name"], block["name"]);
-        let delta = events
+        let deltas: Vec<&str> = events
             .iter()
-            .find(|e| e.event == "content_block_delta")
-            .expect("应有 input_json_delta");
-        let partial = delta.data["delta"]["partial_json"].as_str().unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(partial).unwrap();
+            .filter(|e| {
+                e.event == "content_block_delta" && e.data["delta"]["type"] == "input_json_delta"
+            })
+            .filter_map(|e| e.data["delta"]["partial_json"].as_str())
+            .collect();
+        assert!(!deltas.is_empty(), "应有至少一条 input_json_delta");
+        let partial = deltas.concat();
+        let parsed: serde_json::Value = serde_json::from_str(&partial).unwrap();
         assert_eq!(
             parsed, block["input"],
             "流式增量拼出的 input 应与非流式块一致"
@@ -4563,17 +4737,16 @@ mod tests {
                     .as_str()
                     .unwrap_or("")
                     .to_string();
-                // 找同 index 的 input_json_delta
-                let input = events
+                // 拼接同 index 的全部 input_json_delta 分片
+                let input: String = events
                     .iter()
-                    .find(|d| {
+                    .filter(|d| {
                         d.event == "content_block_delta"
                             && d.data["index"].as_i64() == index
                             && d.data["delta"]["type"] == "input_json_delta"
                     })
-                    .and_then(|d| d.data["delta"]["partial_json"].as_str())
-                    .unwrap_or("")
-                    .to_string();
+                    .filter_map(|d| d.data["delta"]["partial_json"].as_str())
+                    .collect();
                 result.push((name, input));
             }
         }

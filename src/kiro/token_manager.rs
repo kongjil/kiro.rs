@@ -5596,6 +5596,12 @@ impl MultiTokenManager {
         *self.tool_compatibility_mode.lock()
     }
 
+    pub fn thinking_signature_verification(
+        &self,
+    ) -> crate::model::config::ThinkingSignatureVerification {
+        self.config.thinking_signature_verification
+    }
+
     pub fn set_tool_compatibility_mode(
         &self,
         mode: ToolCompatibilityMode,

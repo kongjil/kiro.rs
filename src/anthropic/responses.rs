@@ -519,6 +519,7 @@ fn responses_to_anthropic(
             metadata,
             cache_control,
             mcp_servers: None,
+            stop_sequences: None,
         },
         tool_kinds,
     ))

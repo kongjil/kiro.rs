@@ -86,6 +86,8 @@ struct ClientKeyWire {
     #[serde(default = "default_one_f64")]
     pub sell_multiplier: f64,
     #[serde(default)]
+    pub hide_credit_fields: bool,
+    #[serde(default)]
     pub is_system: bool,
 }
 
@@ -137,6 +139,7 @@ impl TryFrom<ClientKeyWire> for ClientKey {
             input_scale: wire.input_scale,
             output_scale: wire.output_scale,
             sell_multiplier: wire.sell_multiplier,
+            hide_credit_fields: wire.hide_credit_fields,
             is_system: wire.is_system,
         })
     }
@@ -216,6 +219,10 @@ pub struct ClientKey {
     /// 下游卖出倍率；只用于内部销售统计，不改变请求响应。
     #[serde(default, skip_serializing_if = "is_one_f64")]
     pub sell_multiplier: f64,
+    /// 是否在出站 Claude `/v1/messages` 与 `/cc/v1/messages` 响应中隐藏 `usage.credit_*` 扩展字段。
+    /// 默认 false（保留供下游网关计费）；直连客户或防探针 Key 开启后剥离。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hide_credit_fields: bool,
     /// 系统 Key（由 config.json apiKey 同步，不可删除、可轮换）。
     /// 老数据无此字段，默认 false。
     #[serde(default, skip_serializing_if = "is_false")]
@@ -446,6 +453,7 @@ impl ClientKeyManager {
             input_scale: None,
             output_scale: None,
             sell_multiplier: 1.0,
+            hide_credit_fields: false,
             is_system: false,
         };
         inner.by_key.insert(plaintext, id);
@@ -503,6 +511,7 @@ impl ClientKeyManager {
                     input_scale: None,
                     output_scale: None,
                     sell_multiplier: 1.0,
+                    hide_credit_fields: false,
                     is_system: true,
                 },
             );
@@ -631,6 +640,30 @@ impl ClientKeyManager {
             .get(&id)
             .map(|entry| normalize_sell_multiplier(entry.sell_multiplier))
             .unwrap_or(1.0)
+    }
+
+    pub fn hide_credit_fields_of(&self, id: u64) -> bool {
+        self.inner
+            .read()
+            .entries
+            .get(&id)
+            .map(|entry| entry.hide_credit_fields)
+            .unwrap_or(false)
+    }
+
+    pub fn set_hide_credit_fields(&self, id: u64, hide: bool) -> bool {
+        let mut inner = self.inner.write();
+        let updated = match inner.entries.get_mut(&id) {
+            Some(entry) => {
+                entry.hide_credit_fields = hide;
+                true
+            }
+            None => false,
+        };
+        if updated {
+            self.save_locked(&inner);
+        }
+        updated
     }
 
     /// 列出所有当前被引用的分组名（仅去重，不带计数）。

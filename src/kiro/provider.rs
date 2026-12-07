@@ -1225,10 +1225,12 @@ impl KiroProvider {
                 if body.contains("CONTENT_LENGTH_EXCEEDS_THRESHOLD") {
                     return Err(UpstreamContextOverflowError.into());
                 }
-                // Only a recognized history-signature failure can recover by removing
-                // history reasoning. This is not a credential failure and must not
-                // penalize the account. The retry consumes the existing attempt budget.
-                if !stripped_reasoning
+                // Only a recognized history-signature failure in `compatible` mode can recover
+                // by removing history reasoning. In `strict` mode we surface HTTP 400 to match
+                // official Anthropic signature verification without penalizing the credential.
+                if self.token_manager.thinking_signature_verification()
+                    == crate::model::config::ThinkingSignatureVerification::Compatible
+                    && !stripped_reasoning
                     && attempt + 1 < max_retries
                     && is_thinking_signature_invalid(&body)
                     && let Some(stripped_body) = strip_history_reasoning_content(&effective_body)
@@ -1966,6 +1968,23 @@ mod history_reasoning_retry_tests {
     }
 
     async fn execute_case(is_stream: bool, second_success: bool, first_error: &str, include_reasoning: bool) -> (bool, Vec<Value>, Vec<TraceAttempt>) {
+        execute_case_with_mode(
+            is_stream,
+            second_success,
+            first_error,
+            include_reasoning,
+            crate::model::config::ThinkingSignatureVerification::Compatible,
+        )
+        .await
+    }
+
+    async fn execute_case_with_mode(
+        is_stream: bool,
+        second_success: bool,
+        first_error: &str,
+        include_reasoning: bool,
+        verification_mode: crate::model::config::ThinkingSignatureVerification,
+    ) -> (bool, Vec<Value>, Vec<TraceAttempt>) {
         let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
         let recorded = requests.clone();
         let first_error = first_error.to_owned();
@@ -1989,8 +2008,10 @@ mod history_reasoning_retry_tests {
             id: Some(1), auth_method: Some("api_key".into()),
             kiro_api_key: Some("ksk_offline_signature_test".into()), ..Default::default()
         };
+        let mut config = crate::model::config::Config::default();
+        config.thinking_signature_verification = verification_mode;
         let manager = Arc::new(MultiTokenManager::new(
-            crate::model::config::Config::default(), vec![credentials], None, None, false
+            config, vec![credentials], None, None, false
         ).unwrap());
         let endpoints = HashMap::from([("signature-test".to_string(), Arc::new(Endpoint(url)) as Arc<dyn KiroEndpoint>)]);
         let provider = KiroProvider::new(manager, endpoints, "signature-test".into());
@@ -2042,6 +2063,25 @@ mod history_reasoning_retry_tests {
             let (ok, requests, _) = execute_case(false, true, error, has_reasoning).await;
             assert!(!ok);
             assert_eq!(requests.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_signature_mode_does_not_strip_or_retry_invalid_signature() {
+        for stream in [false, true] {
+            let (ok, requests, attempts) = execute_case_with_mode(
+                stream,
+                true,
+                r#"{"reason":"THINKING_SIGNATURE_INVALID"}"#,
+                true,
+                crate::model::config::ThinkingSignatureVerification::Strict,
+            )
+            .await;
+            assert!(!ok);
+            assert_eq!(requests.len(), 1);
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(attempts[0].http_status, Some(400));
+            assert_eq!(attempts[0].outcome, outcome::BAD_REQUEST);
         }
     }
 }

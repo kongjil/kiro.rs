@@ -70,7 +70,12 @@ const USAGE_ORDER: &[&str] = &[
     "service_tier",
     "inference_geo",
     "speed",
+    "iterations",
 ];
+
+/// 响应扩展标记：当前客户端 Key 开启了 `hideCreditFields`，出站时剥离 `usage.credit_*`。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HideCreditFields;
 
 /// 流式事件、内容块、delta 与错误对象：`type` 打头，其余按官方示例的先后。
 const EVENT_ORDER: &[&str] = &[
@@ -120,6 +125,7 @@ const PING_EVENT: &[u8] = b"event: ping\ndata: {\"type\": \"ping\"}\n\n";
 
 /// 按 Claude 的形态重写响应体，并补齐 `request-id` 响应头。
 pub(crate) async fn into_claude_wire(response: Response) -> Response {
+    let hide_credits = response.extensions().get::<HideCreditFields>().is_some();
     let (is_sse, is_json) = {
         let content_type = response
             .headers()
@@ -135,7 +141,10 @@ pub(crate) async fn into_claude_wire(response: Response) -> Response {
     if is_sse {
         let (mut parts, body) = response.into_parts();
         ensure_request_id(&mut parts.headers, None);
-        return Response::from_parts(parts, Body::from_stream(rewrite_sse_body(body, true)));
+        return Response::from_parts(
+            parts,
+            Body::from_stream(rewrite_sse_body(body, true, hide_credits)),
+        );
     }
     if !is_json {
         let mut response = response;
@@ -164,7 +173,7 @@ pub(crate) async fn into_claude_wire(response: Response) -> Response {
                 .get("request_id")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            normalize_json_body(&mut value);
+            normalize_json_body(&mut value, hide_credits);
             (Bytes::from(to_claude_json(&value)), request_id)
         }
         Err(_) => (bytes, None),
@@ -191,21 +200,21 @@ fn ensure_request_id(headers: &mut axum::http::HeaderMap, body_request_id: Optio
 #[cfg(test)]
 fn rewrite_json(bytes: &[u8]) -> Option<String> {
     let mut value: Value = serde_json::from_slice(bytes).ok()?;
-    normalize_json_body(&mut value);
+    normalize_json_body(&mut value, false);
     Some(to_claude_json(&value))
 }
 
 /// 非流式响应体：只整形消息对象，错误体等其它形态保持原字段。
-fn normalize_json_body(value: &mut Value) {
+fn normalize_json_body(value: &mut Value, hide_credits: bool) {
     if let Value::Object(map) = value
         && map.get("type").and_then(Value::as_str) == Some("message")
     {
-        normalize_message(map, false);
+        normalize_message(map, false, hide_credits);
     }
 }
 
 /// 补齐消息对象上的官方固定字段。`streaming` 为 `message_start.message`。
-fn normalize_message(message: &mut Map<String, Value>, streaming: bool) {
+fn normalize_message(message: &mut Map<String, Value>, streaming: bool, hide_credits: bool) {
     let refusal = message.get("stop_reason").and_then(Value::as_str) == Some("refusal");
     normalize_stop_details(message, refusal);
     if !streaming {
@@ -214,7 +223,7 @@ fn normalize_message(message: &mut Map<String, Value>, streaming: bool) {
             .or_insert(Value::Null);
     }
     if let Some(Value::Object(usage)) = message.get_mut("usage") {
-        normalize_message_usage(usage);
+        normalize_message_usage(usage, streaming, hide_credits);
     }
     if let Some(Value::Array(content)) = message.get_mut("content") {
         for block in content {
@@ -247,9 +256,12 @@ fn normalize_stop_details(target: &mut Map<String, Value>, refusal: bool) {
     }
 }
 
-/// 消息级 `usage`（非流式与 `message_start`）补齐官方的通道 / 区域 / 速度字段。
-/// `message_delta.usage` 官方没有这些字段，不经过这里。
-fn normalize_message_usage(usage: &mut Map<String, Value>) {
+/// 消息级 `usage`（非流式与 `message_start`）补齐官方的通道 / 区域 / 速度字段；
+/// 非流式 `message.usage` 同时包含 `iterations: null`，流式 `message_start.message.usage` 不含 `iterations`。
+fn normalize_message_usage(usage: &mut Map<String, Value>, streaming: bool, hide_credits: bool) {
+    if hide_credits {
+        strip_credit_fields(usage);
+    }
     if !(usage.contains_key("input_tokens") && usage.contains_key("output_tokens")) {
         return;
     }
@@ -262,6 +274,15 @@ fn normalize_message_usage(usage: &mut Map<String, Value>) {
             .entry(key)
             .or_insert_with(|| Value::String(value.to_string()));
     }
+    if !streaming {
+        usage.entry("iterations").or_insert(Value::Null);
+    }
+}
+
+fn strip_credit_fields(usage: &mut Map<String, Value>) {
+    usage.remove("credit_usage");
+    usage.remove("credit_unit");
+    usage.remove("credit_unit_plural");
 }
 
 /// 模型直接发起的工具调用带 `caller: {type: direct}`。
@@ -336,9 +357,13 @@ fn write_object(out: &mut String, map: &Map<String, Value>, order: &[&str]) {
     out.push('}');
 }
 
-fn rewrite_sse_body(body: Body, pad: bool) -> impl Stream<Item = Result<Bytes, axum::Error>> {
+fn rewrite_sse_body(
+    body: Body,
+    pad: bool,
+    hide_credits: bool,
+) -> impl Stream<Item = Result<Bytes, axum::Error>> {
     stream::unfold(
-        Some((body.into_data_stream(), SseRewriter::new(pad))),
+        Some((body.into_data_stream(), SseRewriter::new_with_options(pad, hide_credits))),
         |state| async move {
             let (mut body, mut rewriter) = state?;
             loop {
@@ -405,6 +430,8 @@ struct SseRewriter {
     pending: Vec<u8>,
     /// 是否在 `data` 行末尾 `}` 前填充空格（测试中关闭以便逐字节比对）
     pad: bool,
+    /// 是否剥离出站 `usage.credit_*` 扩展字段
+    hide_credits: bool,
     /// 已发出过 ping（上游保活 ping 或开头补发的 ping）
     ping_sent: bool,
     /// 各 tool_use 块的 `partial_json` 分隔整形状态
@@ -412,10 +439,16 @@ struct SseRewriter {
 }
 
 impl SseRewriter {
+    #[cfg(test)]
     fn new(pad: bool) -> Self {
+        Self::new_with_options(pad, false)
+    }
+
+    fn new_with_options(pad: bool, hide_credits: bool) -> Self {
         Self {
             pending: Vec::new(),
             pad,
+            hide_credits,
             ping_sent: false,
             spacers: HashMap::new(),
         }
@@ -490,7 +523,7 @@ impl SseRewriter {
         match event_type.as_str() {
             "message_start" => {
                 if let Some(Value::Object(message)) = event.get_mut("message") {
-                    normalize_message(message, true);
+                    normalize_message(message, true, self.hide_credits);
                 }
             }
             "content_block_start" => {
@@ -534,6 +567,14 @@ impl SseRewriter {
                     let refusal =
                         delta.get("stop_reason").and_then(Value::as_str) == Some("refusal");
                     normalize_stop_details(delta, refusal);
+                }
+                if let Some(Value::Object(usage)) = event.get_mut("usage") {
+                    if self.hide_credits {
+                        strip_credit_fields(usage);
+                    }
+                    if usage.contains_key("output_tokens") {
+                        usage.entry("iterations").or_insert(Value::Null);
+                    }
                 }
             }
             _ => {}
@@ -632,7 +673,7 @@ mod tests {
                 r#""stop_reason":"tool_use","stop_sequence":null,"stop_details":null,"context_management":null,"#,
                 r#""usage":{"input_tokens":10,"cache_creation_input_tokens":3,"cache_read_input_tokens":2,"#,
                 r#""cache_creation":{"ephemeral_5m_input_tokens":2,"ephemeral_1h_input_tokens":1},"#,
-                r#""output_tokens":5,"service_tier":"standard","inference_geo":"not_available","speed":"standard","#,
+                r#""output_tokens":5,"service_tier":"standard","inference_geo":"not_available","speed":"standard","iterations":null,"#,
                 r#""credit_unit":"credit","credit_unit_plural":"credits","credit_usage":0.42}}"#
             )
         );
@@ -750,7 +791,7 @@ mod tests {
                 r#"data: {"type":"content_block_stop","index":0}"#,
                 "\n\n",
                 "event: message_delta\n",
-                r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null},"usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":7,"credit_unit":"credit","credit_unit_plural":"credits","credit_usage":0.42}}"#,
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null},"usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":7,"iterations":null,"credit_unit":"credit","credit_unit_plural":"credits","credit_usage":0.42}}"#,
                 "\n\n",
                 "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
             )
@@ -869,5 +910,51 @@ mod tests {
                 r#""encrypted_content":"abc","page_age":null}]}"#
             )
         );
+    }
+
+    #[tokio::test]
+    async fn hide_credit_fields_strips_credit_keys_in_json_and_sse() {
+        let json_body = json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "pong"}],
+            "model": "claude-sonnet-4-5",
+            "stop_reason": "end_turn",
+            "stop_sequence": null,
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "credit_usage": 0.42,
+                "credit_unit": "credit",
+                "credit_unit_plural": "credits"
+            }
+        });
+        let mut resp = Json(json_body).into_response();
+        resp.extensions_mut().insert(HideCreditFields);
+        let out_json = body_string(into_claude_wire(resp).await).await;
+        assert!(!out_json.contains("credit_"), "{out_json}");
+        assert!(out_json.contains(r#""iterations":null"#), "{out_json}");
+
+        let raw_sse = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-5\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"credit_usage\":0.1}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"credit_usage\":0.42,\"credit_unit\":\"credit\",\"credit_unit_plural\":\"credits\"}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+        let mut sse_resp = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .header("x-accel-buffering", "no")
+            .body(Body::from(raw_sse))
+            .unwrap();
+        sse_resp.extensions_mut().insert(HideCreditFields);
+        let out_sse = strip_padding(&body_string(into_claude_wire(sse_resp).await).await);
+        assert!(!out_sse.contains("credit_"), "{out_sse}");
+        assert!(!out_sse.lines().find(|l| l.contains("\"message_start\"")).unwrap().contains("\"iterations\""), "{out_sse}");
+        assert!(out_sse.lines().find(|l| l.contains("\"message_delta\"")).unwrap().contains("\"iterations\":null"), "{out_sse}");
     }
 }

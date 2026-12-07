@@ -437,6 +437,7 @@ fn openai_to_anthropic(
         metadata,
         cache_control: top_cache_control,
         mcp_servers: None,
+        stop_sequences: None,
     })
 }
 

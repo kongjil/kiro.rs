@@ -62,6 +62,20 @@ pub enum ToolCompatibilityMode {
     Raw,
 }
 
+/// 历史消息 `thinking.signature` 校验策略。
+///
+/// - `Strict`（默认）：严格对齐官方验真——语法非法、本机合成签名/思考文本被篡改，或外部签名被上游判定无效
+///   （`THINKING_SIGNATURE_INVALID`）均直接返回官方 `HTTP 400 Invalid 'signature' in 'thinking' block`。
+/// - `Compatible`：本地语法非法及本机合成签名/思考文本被篡改仍返回 `HTTP 400`；仅当外部签名具有合法
+///   protobuf 外形且被上游拒收时，才允许剥离历史思考块降级重试（适用于无会话粘性的跨渠道混池）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThinkingSignatureVerification {
+    #[default]
+    Strict,
+    Compatible,
+}
+
 /// 自定义模型定义。
 ///
 /// 用户在 `config.json` 的 `customModels` 数组里声明客户端模型别名到 Kiro 后端
@@ -406,6 +420,10 @@ pub struct Config {
     #[serde(default = "default_tool_compatibility_mode")]
     pub tool_compatibility_mode: ToolCompatibilityMode,
 
+    /// 历史 `thinking.signature` 校验模式（默认 `strict` 对齐官方 `400` 验真；`compatible` 允许合法外形跨池签名降级）。
+    #[serde(default)]
+    pub thinking_signature_verification: ThinkingSignatureVerification,
+
     /// 默认端点名称（凭据未显式指定 endpoint 时使用，默认 "ide"）
     #[serde(default = "default_endpoint")]
     pub default_endpoint: String,
@@ -731,6 +749,7 @@ impl Default for Config {
             model_cache_ttl_secs: default_model_cache_ttl_secs(),
             extract_thinking: default_extract_thinking(),
             tool_compatibility_mode: default_tool_compatibility_mode(),
+            thinking_signature_verification: ThinkingSignatureVerification::default(),
             default_endpoint: default_endpoint(),
             api_domain: ApiDomain::default(),
             cache_metering_enabled: None,

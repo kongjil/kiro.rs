@@ -1211,6 +1211,15 @@ pub(crate) fn validate_request_capabilities(req: &MessagesRequest) -> Result<(),
     {
         return Err("mcp_servers: remote MCP servers are not supported".to_string());
     }
+    if let Some(seqs) = req.stop_sequences.as_ref() {
+        for (idx, seq) in seqs.iter().enumerate() {
+            if seq.is_empty() {
+                return Err(format!(
+                    "stop_sequences.{idx}: String should have at least 1 character"
+                ));
+            }
+        }
+    }
     if let Some(tools) = req.tools.as_ref() {
         for (idx, tool) in tools.iter().enumerate() {
             validate_single_tool_capability(idx, tool)?;
@@ -3817,11 +3826,20 @@ fn render_web_search_tool_result(query: &str, content: Option<&serde_json::Value
                 if let Some(page_age) = item.get("page_age").and_then(|v| v.as_str()) {
                     out.push_str(&format!(" - {}", page_age));
                 }
-                if let Some(snippet) = item
+                let decoded_snippet = item
                     .get("encrypted_content")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
-                    .filter(|s| !s.is_empty() && !looks_like_encrypted_blob(s))
+                    .filter(|s| !s.is_empty())
+                    .and_then(|raw| {
+                        super::ids::decrypt_web_search_snippet(raw).or_else(|| {
+                            (!looks_like_encrypted_blob(raw)).then(|| raw.to_string())
+                        })
+                    });
+                if let Some(snippet) = decoded_snippet
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                 {
                     let snippet = match snippet.char_indices().nth(HISTORY_SEARCH_SNIPPET_MAX_CHARS) {
                         Some((idx, _)) => format!("{}...", &snippet[..idx]),
@@ -4468,6 +4486,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         }
     }
 
@@ -4959,6 +4978,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         };
         assert_eq!(determine_chat_trigger_type(&req), "MANUAL");
     }
@@ -5633,6 +5653,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         };
         // convert_request 测试垫片默认 ClaudeCode 模式。
         let result = convert_request(&req).unwrap();
@@ -5657,6 +5678,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         }
     }
 
@@ -5893,6 +5915,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         let result = convert_request(&req).unwrap();
@@ -5960,6 +5983,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         let result = convert_request(&req).unwrap();
@@ -6144,6 +6168,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         let result = convert_request(&req).unwrap();
@@ -6234,6 +6259,7 @@ mod tests {
             }),
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         let result = convert_request(&req).unwrap();
@@ -6282,6 +6308,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         let result = convert_request(&req).unwrap();
@@ -6741,6 +6768,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         let result = convert_request(&req);
@@ -6802,6 +6830,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         let result = convert_request(&req).unwrap();
@@ -6857,6 +6886,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         let result = convert_request(&req).unwrap();

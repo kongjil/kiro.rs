@@ -190,6 +190,7 @@ export function ClientKeysPage() {
   const [createMaxCredits, setCreateMaxCredits] = useState('')
   const [createBilling, setCreateBilling] = useState<BillingDraft>(emptyBillingDraft)
   const [createSellMultiplier, setCreateSellMultiplier] = useState('1')
+  const [createHideCreditFields, setCreateHideCreditFields] = useState(false)
   const [createBillingMode, setCreateBillingMode] = useState<ClientKeyBillingMode>('credits')
   const [createMaxCalls, setCreateMaxCalls] = useState('')
   const [createdKey, setCreatedKey] = useState<CreateClientKeyResponse | null>(null)
@@ -203,6 +204,7 @@ export function ClientKeysPage() {
   const [editMaxCredits, setEditMaxCredits] = useState('')
   const [editBilling, setEditBilling] = useState<BillingDraft>(emptyBillingDraft)
   const [editSellMultiplier, setEditSellMultiplier] = useState('1')
+  const [editHideCreditFields, setEditHideCreditFields] = useState(false)
   const [editBillingMode, setEditBillingMode] = useState<ClientKeyBillingMode>('credits')
   const [editMaxCalls, setEditMaxCalls] = useState('')
 
@@ -240,6 +242,7 @@ export function ClientKeysPage() {
         maxCalls: maxCalls ?? undefined,
         billing,
         sellMultiplier: parseSellMultiplier(createSellMultiplier) ?? 1,
+        hideCreditFields: createHideCreditFields,
       })
       setCreatedKey(res)
       setCreateOpen(false)
@@ -251,6 +254,7 @@ export function ClientKeysPage() {
       setCreateMaxCalls('')
       setCreateBilling(emptyBillingDraft())
       setCreateSellMultiplier('1')
+      setCreateHideCreditFields(false)
       setShowCreatedPlain(true)
     } catch (err) {
       toast.error('创建失败：' + extractErrorMessage(err))
@@ -335,6 +339,7 @@ export function ClientKeysPage() {
     setEditMaxCredits(item.maxCredits != null ? String(item.maxCredits) : '')
     setEditBilling(draftFromPolicy(item.billing))
     setEditSellMultiplier(String(item.sellMultiplier ?? 1))
+    setEditHideCreditFields(Boolean(item.hideCreditFields))
     setEditBillingMode(item.billingMode)
     setEditMaxCalls(item.maxCalls != null ? String(item.maxCalls) : '')
     setEditOpen(true)
@@ -374,6 +379,7 @@ export function ClientKeysPage() {
           maxCalls,
           billing,
           sellMultiplier: parseSellMultiplier(editSellMultiplier) ?? null,
+          hideCreditFields: editHideCreditFields,
         },
       })
       // 仅在上限发生变化时才调用额度接口，避免无谓写入
@@ -1029,6 +1035,24 @@ export function ClientKeysPage() {
                 <Input type="number" min="0" step="0.05" value={createSellMultiplier} onChange={(e) => setCreateSellMultiplier(e.target.value)} />
                 <p className="mt-1 text-[11px] text-muted-foreground">只用于内部「卖出消费」统计，不影响发给下游的用量。</p>
               </div>
+              <div className="flex items-start gap-2 rounded-md border p-2.5">
+                <input
+                  id="create-hide-credit-fields"
+                  type="checkbox"
+                  className="mt-0.5 h-4 w-4 rounded border-input accent-primary"
+                  checked={createHideCreditFields}
+                  onChange={(e) => setCreateHideCreditFields(e.target.checked)}
+                  disabled={createKey.isPending}
+                />
+                <div className="space-y-0.5">
+                  <label htmlFor="create-hide-credit-fields" className="cursor-pointer text-[12px] font-medium">
+                    隐藏出站积分字段（<code>usage.credit_*</code>）
+                  </label>
+                  <p className="text-[11px] text-muted-foreground">
+                    开启后向客户端隐藏 <code>credit_usage</code> 等 Kiro 扩展字段（直连客户/探针建议开启；依赖该字段核算成本的前置网关请关闭）。
+                  </p>
+                </div>
+              </div>
               <DialogFooter>
                 <Button type="button" variant="outline" onClick={() => setCreateOpen(false)} disabled={createKey.isPending}>
                   取消
@@ -1143,6 +1167,24 @@ export function ClientKeysPage() {
                 <label className="text-[12px] text-muted-foreground">卖出倍率</label>
                 <Input type="number" min="0" step="0.05" value={editSellMultiplier} onChange={(e) => setEditSellMultiplier(e.target.value)} />
                 <p className="mt-1 text-[11px] text-muted-foreground">只用于内部「卖出消费」统计，不影响发给下游的用量。</p>
+              </div>
+              <div className="flex items-start gap-2 rounded-md border p-2.5">
+                <input
+                  id="edit-hide-credit-fields"
+                  type="checkbox"
+                  className="mt-0.5 h-4 w-4 rounded border-input accent-primary"
+                  checked={editHideCreditFields}
+                  onChange={(e) => setEditHideCreditFields(e.target.checked)}
+                  disabled={updateKey.isPending}
+                />
+                <div className="space-y-0.5">
+                  <label htmlFor="edit-hide-credit-fields" className="cursor-pointer text-[12px] font-medium">
+                    隐藏出站积分字段（<code>usage.credit_*</code>）
+                  </label>
+                  <p className="text-[11px] text-muted-foreground">
+                    开启后向客户端隐藏 <code>credit_usage</code> 等 Kiro 扩展字段（直连客户/探针建议开启；依赖该字段核算成本的前置网关请关闭）。
+                  </p>
+                </div>
               </div>
               <DialogFooter>
                 <Button type="button" variant="outline" onClick={() => setEditOpen(false)} disabled={updateKey.isPending || setMaxCredits.isPending}>取消</Button>

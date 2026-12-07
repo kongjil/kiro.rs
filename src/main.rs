@@ -59,6 +59,7 @@ async fn main() {
 
     // 文件不存在时自动初始化（Docker 首次部署友好）
     ensure_config_files(&config_path, &credentials_path);
+    anthropic::ids::init_gateway_secret_from_config_path(std::path::Path::new(&config_path));
 
     // 加载配置
     let config = Config::load(&config_path).unwrap_or_else(|e| {

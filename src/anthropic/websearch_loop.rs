@@ -906,26 +906,7 @@ fn build_result_block(results: &Option<WebSearchResults>) -> Value {
     if let Some(code) = search_error_code(results) {
         return json!({"type": "web_search_tool_result_error", "error_code": code});
     }
-    match results {
-        Some(r) => r
-            .results
-            .iter()
-            .map(|item| {
-                let page_age = item.published_date.and_then(|ms| {
-                    chrono::DateTime::from_timestamp_millis(ms)
-                        .map(|dt| dt.format("%B %-d, %Y").to_string())
-                });
-                json!({
-                    "type": "web_search_result",
-                    "title": item.title,
-                    "url": item.url,
-                    "encrypted_content": item.snippet.clone().unwrap_or_default(),
-                    "page_age": page_age
-                })
-            })
-            .collect(),
-        None => Value::Array(Vec::new()),
-    }
+    Value::Array(super::websearch::websearch_result_content(results))
 }
 
 /// Splits a round's tool_uses into (server tool calls, client tool calls),
@@ -2918,6 +2899,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         }
     }
 
@@ -3048,7 +3030,13 @@ mod tests {
         assert_eq!(block[0]["type"], "web_search_result");
         assert_eq!(block[0]["title"], "Rust 1.99");
         assert_eq!(block[0]["url"], "https://example.com/rust");
-        assert_eq!(block[0]["encrypted_content"], "Rust 1.99 released");
+        let encrypted = block[0]["encrypted_content"].as_str().expect("string ciphertext");
+        assert_ne!(encrypted, "Rust 1.99 released");
+        assert!(encrypted.len() > 100, "{encrypted}");
+        assert_eq!(
+            super::super::ids::decrypt_web_search_snippet(encrypted).as_deref(),
+            Some("Rust 1.99 released")
+        );
     }
 
     #[test]

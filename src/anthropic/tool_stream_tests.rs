@@ -107,12 +107,13 @@ fn legacy_mapped_tool_waits_for_rewrite_and_restores_client_keys() {
         input_for(&events, &index),
         json!({"file_path":"/example","content":"hello world"})
     );
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| event.data["delta"]["type"] == "input_json_delta")
-            .count(),
-        1
+    let delta_count = events
+        .iter()
+        .filter(|event| event.data["delta"]["type"] == "input_json_delta")
+        .count();
+    assert!(
+        delta_count >= 2,
+        "mapped tool should stream multiple fine-grained input_json_delta chunks, got {delta_count}"
     );
 }
 

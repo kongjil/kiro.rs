@@ -217,6 +217,9 @@ pub struct MessagesRequest {
     /// 顶层远程 MCP 服务器列表（Anthropic MCP connector；本网关不支持，用于显式 400 校验）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_servers: Option<Vec<serde_json::Value>>,
+    /// 自定义停止词列表：命中任一序列时立即截断后续文本并返回 `stop_reason = "stop_sequence"`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_sequences: Option<Vec<String>>,
 }
 
 fn default_max_tokens() -> i32 {
@@ -464,6 +467,8 @@ pub struct ImageSource {
     pub media_type: String,
     #[serde(default)]
     pub data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 // === Count Tokens 端点类型 ===

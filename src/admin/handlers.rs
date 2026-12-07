@@ -1207,6 +1207,7 @@ fn key_to_item(k: &super::client_keys::ClientKey) -> ClientKeyItem {
         groups: super::client_keys::split_group_scope(k.group.as_deref()),
         billing: super::types::BillingPolicyDto::from_policy(&k.billing_policy()),
         sell_multiplier: super::client_keys::normalize_sell_multiplier(k.sell_multiplier),
+        hide_credit_fields: k.hide_credit_fields,
         is_system: k.is_system,
     }
 }
@@ -1407,6 +1408,11 @@ pub async fn create_client_key(
             .client_keys
             .set_sell_multiplier(entry.id, payload.sell_multiplier);
     }
+    if let Some(hide_credit_fields) = payload.hide_credit_fields {
+        state
+            .client_keys
+            .set_hide_credit_fields(entry.id, hide_credit_fields);
+    }
     Json(CreateClientKeyResponse {
         id: entry.id,
         key: entry.key,
@@ -1537,6 +1543,11 @@ pub async fn update_client_key(
         }
         if let Some(sell_multiplier) = payload.sell_multiplier {
             state.client_keys.set_sell_multiplier(id, sell_multiplier);
+        }
+        if let Some(hide_credit_fields) = payload.hide_credit_fields {
+            state
+                .client_keys
+                .set_hide_credit_fields(id, hide_credit_fields);
         }
         Json(SuccessResponse::new(format!("Key #{} 已更新", id))).into_response()
     } else {

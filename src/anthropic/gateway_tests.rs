@@ -3332,3 +3332,239 @@ async fn gateway_single_web_search_tool_uses_model_loop_instead_of_skipping_mode
         "single web_search must invoke the model instead of dumping raw search links: {text}"
     );
 }
+
+#[tokio::test]
+async fn gateway_round2_thinking_signature_authenticity_probe_and_modes() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    // 第 1 轮：开启 thinking 获取本网关签发的 thinking + signature
+    let f = fixture(Mode::ReplyWithReasoning(&["391"])).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 挂载 ClientKeyManager 验证完整 HTTP 路由链路（含 request-id 头一致性）
+    let ckm = Arc::new(crate::admin::client_keys::ClientKeyManager::new());
+    let ck = ckm.create("probe-key".into(), None, None);
+    let mut authed_state = f.state.clone().with_usage(Some(ckm.clone()), None, None);
+    authed_state.extract_thinking = true;
+
+    let app = super::router::create_router_with_state(authed_state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let turn1_resp = client
+        .post(format!("{base_url}/v1/messages"))
+        .header("x-api-key", &ck.key)
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "messages": [{"role": "user", "content": "What is 17*23?"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(turn1_resp.status(), reqwest::StatusCode::OK);
+    let turn1_json: serde_json::Value = turn1_resp.json().await.unwrap();
+    assert_eq!(turn1_json["usage"]["iterations"], serde_json::Value::Null);
+    let thinking_block = turn1_json["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["type"] == "thinking")
+        .expect("turn 1 must contain thinking block")
+        .clone();
+    let orig_thinking = thinking_block["thinking"].as_str().unwrap().to_string();
+    let orig_sig = thinking_block["signature"].as_str().unwrap().to_string();
+
+    // 场景 ①：第 2 轮原样回传 signature -> 200 OK
+    let valid_turn2 = client
+        .post(format!("{base_url}/v1/messages"))
+        .header("x-api-key", &ck.key)
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "messages": [
+                {"role": "user", "content": "What is 17*23?"},
+                {"role": "assistant", "content": [thinking_block.clone(), {"type": "text", "text": "391"}]},
+                {"role": "user", "content": "Multiply that by 2."}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(valid_turn2.status(), reqwest::StatusCode::OK);
+
+    // 场景 ②：篡改 signature 末尾字节 -> 400 Invalid `signature` in `thinking` block（且 request-id 头一致）
+    let mut raw_sig = STANDARD.decode(&orig_sig).unwrap();
+    *raw_sig.last_mut().unwrap() ^= 0x01;
+    let tampered_sig = STANDARD.encode(&raw_sig);
+
+    // 场景 ③：保持原 signature 但篡改 thinking 文本 -> 400
+    // 场景 ④：跨账号带入外部合法 protobuf 签名（在默认 strict 模式下）-> 400
+    let mut foreign_proto = vec![0x12, 0x80, 0x01];
+    foreign_proto.extend(std::iter::repeat_n(0x37u8, 128));
+    let foreign_sig = STANDARD.encode(&foreign_proto);
+
+    for (label, bad_thinking, bad_sig) in [
+        ("tampered_sig", orig_thinking.as_str(), tampered_sig.as_str()),
+        ("tampered_text", "Tampered reasoning text", orig_sig.as_str()),
+        ("malformed_sig", orig_thinking.as_str(), "fake_signature_probe"),
+        ("foreign_protobuf_sig", orig_thinking.as_str(), foreign_sig.as_str()),
+    ] {
+        for path in ["/v1/messages", "/cc/v1/messages"] {
+            let calls_before = f.calls.load(Ordering::Relaxed);
+            let resp = client
+                .post(format!("{base_url}{path}"))
+                .header("x-api-key", &ck.key)
+                .json(&json!({
+                    "model": "claude-sonnet-4-6",
+                    "max_tokens": 1024,
+                    "thinking": {"type": "enabled", "budget_tokens": 1024},
+                    "messages": [
+                        {"role": "user", "content": "What is 17*23?"},
+                        {
+                            "role": "assistant",
+                            "content": [
+                                {"type": "thinking", "thinking": bad_thinking, "signature": bad_sig},
+                                {"type": "text", "text": "391"}
+                            ]
+                        },
+                        {"role": "user", "content": "Continue"}
+                    ]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST, "{label} on {path}");
+            let hdr_req_id = resp
+                .headers()
+                .get("request-id")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            let err_body: serde_json::Value = resp.json().await.unwrap();
+            assert_eq!(err_body["error"]["type"], "invalid_request_error", "{label}");
+            assert!(
+                err_body["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Invalid `signature` in `thinking` block"),
+                "{label}: {err_body}"
+            );
+            assert_eq!(err_body["request_id"], hdr_req_id, "{label}");
+            assert_eq!(
+                f.calls.load(Ordering::Relaxed),
+                calls_before,
+                "{label} must be rejected locally without wasting upstream calls"
+            );
+        }
+    }
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn gateway_round2_per_key_hide_credits_and_stop_sequences() {
+    let f = fixture(Mode::ReplyWithCredits(&["Result: 42", "<STOP>", " ignored tail"])).await;
+    let ckm = Arc::new(crate::admin::client_keys::ClientKeyManager::new());
+    let billing_key = ckm.create("sub2api-billing".into(), None, None);
+    let stealth_key = ckm.create("direct-stealth".into(), None, None);
+    assert!(ckm.set_hide_credit_fields(stealth_key.id, true));
+
+    let state = f.state.clone().with_usage(Some(ckm), None, None);
+    let app = super::router::create_router_with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. 非流式 + stop_sequences + hideCreditFields 对比
+    for (api_key, expect_credits) in [(&billing_key.key, true), (&stealth_key.key, false)] {
+        let resp = client
+            .post(format!("{base_url}/v1/messages"))
+            .header("x-api-key", api_key)
+            .json(&json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 256,
+                "stop_sequences": ["<STOP>"],
+                "messages": [{"role": "user", "content": "Compute"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["content"][0]["text"], "Result: 42");
+        assert_eq!(body["stop_reason"], "stop_sequence");
+        assert_eq!(body["stop_sequence"], "<STOP>");
+        assert!(body["usage"].as_object().unwrap().contains_key("iterations"));
+        assert_eq!(body["usage"]["iterations"], serde_json::Value::Null);
+        assert_eq!(
+            body["usage"].get("credit_usage").is_some(),
+            expect_credits,
+            "body={body}"
+        );
+    }
+
+    // 2. 流式跨 chunk 命中 stop_sequences（如 "<ST" + "OP>"）+ hideCreditFields=true
+    let f_stream = fixture(Mode::ReplyWithCredits(&["Hello <ST", "OP> trailing text"])).await;
+    let ckm2 = Arc::new(crate::admin::client_keys::ClientKeyManager::new());
+    let sk2 = ckm2.create("stealth-stream".into(), None, None);
+    ckm2.set_hide_credit_fields(sk2.id, true);
+    let app2 = super::router::create_router_with_state(
+        f_stream.state.clone().with_usage(Some(ckm2), None, None),
+    );
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url2 = format!("http://{}", listener2.local_addr().unwrap());
+    let server2 = tokio::spawn(async move {
+        axum::serve(listener2, app2).await.unwrap();
+    });
+
+    let sse_text = client
+        .post(format!("{base_url2}/v1/messages"))
+        .header("x-api-key", &sk2.key)
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "stream": true,
+            "stop_sequences": ["<STOP>"],
+            "messages": [{"role": "user", "content": "Greet"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    assert!(!sse_text.contains("credit_"), "SSE must hide credit_*: {sse_text}");
+    assert!(!sse_text.contains("trailing text"), "SSE must truncate after <STOP>: {sse_text}");
+    assert!(sse_text.contains(r#""stop_reason":"stop_sequence""#), "{sse_text}");
+    assert!(sse_text.contains(r#""stop_sequence":"<STOP>""#), "{sse_text}");
+    assert!(sse_text.contains(r#""iterations":null"#), "{sse_text}");
+
+    // 3. 空字符串 stop_sequence 应被 400 拦截
+    let bad_stop = client
+        .post(format!("{base_url2}/v1/messages"))
+        .header("x-api-key", &sk2.key)
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "stop_sequences": [""],
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_stop.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    server.abort();
+    server2.abort();
+}

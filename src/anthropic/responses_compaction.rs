@@ -1260,6 +1260,7 @@ mod tests {
             output_config: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         };
         assert!(matches!(
             convert_compact(&request),
@@ -1475,6 +1476,7 @@ mod tests {
             output_config: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         };
         let wrapper = super::super::super::converter::convert_request_with_mode(
             &request,

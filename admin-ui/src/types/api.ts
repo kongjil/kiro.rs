@@ -611,6 +611,8 @@ export interface ClientKeyItem {
   /** 下游计费策略 */
   billing: BillingPolicy
   sellMultiplier: number
+  /** 是否在出站 Claude 响应中隐藏 usage.credit_* 字段 */
+  hideCreditFields?: boolean
   /** 是否系统密钥（由 config.json apiKey 同步，不可删除、可轮换） */
   isSystem: boolean
 }
@@ -643,6 +645,7 @@ export interface CreateClientKeyRequest {
   /** 下游计费策略（不传表示原始模式） */
   billing?: BillingPolicy
   sellMultiplier?: number
+  hideCreditFields?: boolean
   billingMode?: ClientKeyBillingMode
   maxCalls?: number
 }
@@ -663,6 +666,7 @@ export interface UpdateClientKeyRequest {
   /** 下游计费策略（不传表示不修改；传入则整体替换） */
   billing?: BillingPolicy
   sellMultiplier?: number | null
+  hideCreditFields?: boolean
   billingMode?: ClientKeyBillingMode
   maxCalls?: number | null
 }

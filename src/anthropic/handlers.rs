@@ -854,6 +854,18 @@ pub(super) fn map_provider_error(err: Error) -> Response {
             .into_response();
     }
 
+    if err_str.contains("THINKING_SIGNATURE_INVALID") {
+        tracing::warn!(error = %err, "上游拒绝历史思考签名（映射为 400）");
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse::new(
+                "invalid_request_error",
+                "Invalid `signature` in `thinking` block",
+            )),
+        )
+            .into_response();
+    }
+
     // Bedrock client-side validation errors (tool_use <-> tool_result mismatch, invalid message sequence, etc.)
     // The root cause is the client's own messages array, not an upstream failure, so it must not map to 5xx
     // otherwise it triggers an upstream cooldown that amplifies one client error into a 30+ burst of 503s.
@@ -945,6 +957,87 @@ fn validate_max_tokens(max_tokens: i32) -> Result<(), ErrorResponse> {
 fn validate_request_capabilities(payload: &MessagesRequest) -> Result<(), ErrorResponse> {
     super::converter::validate_request_capabilities(payload)
         .map_err(|msg| ErrorResponse::new("invalid_request_error", msg))
+}
+
+fn resolve_signature_verification_mode(
+    state: &AppState,
+) -> crate::model::config::ThinkingSignatureVerification {
+    state
+        .kiro_provider
+        .as_ref()
+        .map(|p| p.token_manager().thinking_signature_verification())
+        .unwrap_or_default()
+}
+
+/// 校验请求历史消息中的 `thinking` / `redacted_thinking` 签名完整性，对齐官方 `HTTP 400` 验真行为。
+fn validate_thinking_signatures(
+    payload: &MessagesRequest,
+    mode: crate::model::config::ThinkingSignatureVerification,
+) -> Result<(), ErrorResponse> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use super::ids::{ThinkingSignatureStatus, verify_thinking_signature};
+    use crate::model::config::ThinkingSignatureVerification;
+
+    for (msg_idx, msg) in payload.messages.iter().enumerate() {
+        if msg.role != "assistant" {
+            continue;
+        }
+        let Some(blocks) = msg.content.as_array() else {
+            continue;
+        };
+        for (block_idx, block) in blocks.iter().enumerate() {
+            match block.get("type").and_then(|v| v.as_str()) {
+                Some("thinking") => {
+                    let invalid = || {
+                        ErrorResponse::new(
+                            "invalid_request_error",
+                            format!(
+                                "messages.{msg_idx}.content.{block_idx}: Invalid `signature` in `thinking` block"
+                            ),
+                        )
+                    };
+                    let Some(thinking_text) = block.get("thinking").and_then(|v| v.as_str()) else {
+                        return Err(invalid());
+                    };
+                    let Some(signature) = block.get("signature").and_then(|v| v.as_str()) else {
+                        return Err(invalid());
+                    };
+                    match verify_thinking_signature(signature, thinking_text) {
+                        ThinkingSignatureStatus::ValidSynthetic => {}
+                        ThinkingSignatureStatus::TamperedSynthetic
+                        | ThinkingSignatureStatus::Malformed => {
+                            return Err(invalid());
+                        }
+                        ThinkingSignatureStatus::ForeignProtobuf => {
+                            if mode == ThinkingSignatureVerification::Strict
+                                || thinking_text.is_empty()
+                            {
+                                return Err(invalid());
+                            }
+                        }
+                    }
+                }
+                Some("redacted_thinking") => {
+                    let valid_data = block
+                        .get("data")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_some_and(|s| STANDARD.decode(s).is_ok_and(|b| !b.is_empty()));
+                    if !valid_data {
+                        return Err(ErrorResponse::new(
+                            "invalid_request_error",
+                            format!(
+                                "messages.{msg_idx}.content.{block_idx}: Invalid `data` in `redacted_thinking` block"
+                            ),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 fn merge_token_limits(target: &mut Option<TokenLimits>, incoming: Option<TokenLimits>) {
@@ -1240,6 +1333,20 @@ pub(super) async fn post_messages_with_native_reasoning(
     let request_started = Instant::now();
     let client_effort = super::converter::describe_client_effort(&payload);
     let state = state.snapshot_tool_compatibility_mode();
+    if let Err(error) = validate_max_tokens(payload.max_tokens) {
+        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+    }
+    if let Err(error) = validate_request_capabilities(&payload) {
+        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+    }
+    if let Err(error) =
+        validate_thinking_signatures(&payload, resolve_signature_verification_mode(&state))
+    {
+        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+    }
+    if let Err(error) = super::webfetch::resolve_url_images_in_request(&mut payload).await {
+        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+    }
     // Count the image budget on inbound to provide precise diagnostics for later context-window-full errors
     let img_stats = count_image_budget(&payload);
     tracing::info!(
@@ -1252,12 +1359,6 @@ pub(super) async fn post_messages_with_native_reasoning(
         image_largest_b64_kb = %(img_stats.largest_b64_bytes / 1024),
         "Received POST /v1/messages request"
     );
-    if let Err(error) = validate_max_tokens(payload.max_tokens) {
-        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
-    }
-    if let Err(error) = validate_request_capabilities(&payload) {
-        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
-    }
     if img_stats.total_b64_bytes > IMAGE_BUDGET_WARN_BYTES {
         tracing::warn!(
             image_count = %img_stats.count,
@@ -1508,6 +1609,7 @@ pub(super) async fn post_messages_with_native_reasoning(
         (state.extract_thinking || payload.output_config.is_some()) && thinking_enabled;
     let effective_model = payload.model.clone();
     let is_stream = payload.stream;
+    let stop_sequences = payload.stop_sequences.clone();
     let buffer_tool_input =
         state.tool_compatibility_mode == crate::model::config::ToolCompatibilityMode::ClaudeCode;
     let refusal_fallback = match fallback_resolution {
@@ -1561,6 +1663,7 @@ pub(super) async fn post_messages_with_native_reasoning(
             structured_schema.clone(),
             state.custom_headers.clone(),
             refusal_fallback,
+            stop_sequences,
         )
         .await
     } else {
@@ -1582,6 +1685,7 @@ pub(super) async fn post_messages_with_native_reasoning(
             structured_schema.clone(),
             state.custom_headers.clone(),
             refusal_fallback,
+            stop_sequences,
         )
         .await
     }
@@ -1609,6 +1713,7 @@ async fn handle_stream_request(
     structured_schema: Option<serde_json::Value>,
     custom_headers: Option<crate::model::custom_headers::CustomHeadersManager>,
     refusal_fallback: Option<RefusalFallbackPlan>,
+    stop_sequences: Option<Vec<String>>,
 ) -> Response {
     // 调用 Kiro API（支持多凭据故障转移）
     let call_result = match provider
@@ -1653,6 +1758,7 @@ async fn handle_stream_request(
     ctx.set_stream_native_reasoning(stream_native_reasoning);
     ctx.set_buffer_tool_input(buffer_tool_input && retry.is_some());
     ctx.set_invoke_tool_schemas(invoke_tool_schemas);
+    ctx.set_stop_sequences(stop_sequences.as_deref());
     ctx.cache_usage = cache_usage;
     ctx.billing_policy = billing_policy;
     ctx.billing_prices = hook.billing_prices.clone();
@@ -1767,7 +1873,13 @@ fn create_sse_stream(
             _ = live.ping_interval.tick() => None,
         };
         let bytes = match step {
-            Some(Some(Ok(chunk))) => live.on_chunk(&chunk),
+            Some(Some(Ok(chunk))) => {
+                let mut out = live.on_chunk(&chunk);
+                if !live.finished && live.ctx.has_matched_stop_sequence() {
+                    out.extend(live.finish_early_on_stop_sequence().await);
+                }
+                out
+            }
             Some(Some(Err(e))) => {
                 let failure = body_read_failure(&e);
                 let message = format!("{:#}", anyhow::Error::new(e));
@@ -1867,6 +1979,9 @@ impl LiveStream {
             }
             let generated = self.ctx.process_kiro_event(&event);
             events.extend(generated);
+            if self.ctx.has_matched_stop_sequence() {
+                break;
+            }
         }
         self.mark_first_content(&events);
         if let Some((error, failure)) = failure {
@@ -2049,6 +2164,19 @@ impl LiveStream {
             self.settlement
                 .finish("success", "success", None, None, None);
         }
+        self.finished = true;
+        self.permit = None;
+        sse_bytes(events)
+    }
+
+    async fn finish_early_on_stop_sequence(&mut self) -> Vec<Result<Bytes, Infallible>> {
+        self.decoder.finish_cost(true).await;
+        let events = self.ctx.generate_final_events();
+        let events = self.settlement.finish_structured(events);
+        self.settlement.tracer.mark_first_content(&events);
+        self.settlement.update(&self.ctx, self.sent_bytes);
+        self.settlement
+            .finish("success", "success", None, None, None);
         self.finished = true;
         self.permit = None;
         sse_bytes(events)
@@ -2252,6 +2380,7 @@ async fn handle_non_stream_request(
     structured_schema: Option<serde_json::Value>,
     custom_headers: Option<crate::model::custom_headers::CustomHeadersManager>,
     refusal_fallback: Option<RefusalFallbackPlan>,
+    stop_sequences: Option<Vec<String>>,
 ) -> Response {
     let (mut resp, credential_id) = match execute_non_stream_request_inner(
         provider,
@@ -2272,6 +2401,9 @@ async fn handle_non_stream_request(
     .await
     {
         Ok((mut response_body, credential_id, reclaim_name_map, effective_invoke_schemas, effective_model)) => {
+            if apply_stop_sequences_to_message_json(&mut response_body, stop_sequences.as_deref()) {
+                tracer.set_stop_reason("stop_sequence");
+            }
             reclaim_trailing_invoke_text(&mut response_body, &effective_invoke_schemas, &reclaim_name_map);
             if let Some(schema) = &structured_schema {
                 rewrite_message_json(&mut response_body, schema, &effective_model);
@@ -2287,6 +2419,42 @@ async fn handle_non_stream_request(
         &tracer.header_context(credential_id, group.as_deref()),
     );
     resp
+}
+
+/// 非流式响应：按客户端 `stop_sequences` 扫描正文块，命中时在最早停止词处截断并置 `stop_reason = "stop_sequence"`。
+fn apply_stop_sequences_to_message_json(
+    response_body: &mut serde_json::Value,
+    stop_sequences: Option<&[String]>,
+) -> bool {
+    let Some(seqs) = stop_sequences.filter(|s| s.iter().any(|item| !item.is_empty())) else {
+        return false;
+    };
+    if response_body.get("stop_reason").and_then(|v| v.as_str())
+        == Some(super::stream::REFUSAL_STOP_REASON)
+    {
+        return false;
+    }
+    let Some(content) = response_body.get_mut("content").and_then(|v| v.as_array_mut()) else {
+        return false;
+    };
+    for idx in 0..content.len() {
+        if content[idx].get("type").and_then(|v| v.as_str()) != Some("text") {
+            continue;
+        }
+        let Some(text) = content[idx].get("text").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if let Some((pos, matched)) = super::stream::find_earliest_stop_sequence(text, seqs) {
+            let truncated = text[..pos].to_string();
+            let matched_owned = matched.to_string();
+            content[idx]["text"] = json!(truncated);
+            content.truncate(idx + 1);
+            response_body["stop_reason"] = json!("stop_sequence");
+            response_body["stop_sequence"] = json!(matched_owned);
+            return true;
+        }
+    }
+    false
 }
 
 /// 非流式响应：本轮没有原生 tool_use 时，把末尾文本块里合格的 `<invoke>` 合成为 tool_use（H2 / L11）。
@@ -3196,7 +3364,7 @@ fn build_non_stream_content(
                 "type": "thinking",
                 "thinking": native_thinking.clone(),
                 "signature": native_thinking_signature
-                    .unwrap_or_else(super::ids::thinking_signature),
+                    .unwrap_or_else(|| super::ids::thinking_signature_for_text(&native_thinking)),
             }));
         } else {
             // 从完整文本中提取 thinking 块，兼容旧的 <thinking> 文本路径。
@@ -3204,10 +3372,11 @@ fn build_non_stream_content(
                 super::stream::extract_thinking_from_complete_text(&text_content);
 
             if let Some(thinking_text) = thinking {
+                let signature = super::ids::thinking_signature_for_text(&thinking_text);
                 content.push(json!({
                     "type": "thinking",
                     "thinking": thinking_text,
-                    "signature": super::ids::thinking_signature(),
+                    "signature": signature,
                 }));
             }
 
@@ -3374,6 +3543,14 @@ pub async fn post_messages_cc(
         return (StatusCode::BAD_REQUEST, Json(error)).into_response();
     }
     if let Err(error) = validate_request_capabilities(&payload) {
+        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+    }
+    if let Err(error) =
+        validate_thinking_signatures(&payload, resolve_signature_verification_mode(&state))
+    {
+        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+    }
+    if let Err(error) = super::webfetch::resolve_url_images_in_request(&mut payload).await {
         return (StatusCode::BAD_REQUEST, Json(error)).into_response();
     }
     let original_model = payload.model.clone();
@@ -3616,6 +3793,7 @@ pub async fn post_messages_cc(
         (state.extract_thinking || payload.output_config.is_some()) && thinking_enabled;
     let effective_model = payload.model.clone();
     let is_stream = payload.stream;
+    let stop_sequences = payload.stop_sequences.clone();
     let buffer_tool_input =
         state.tool_compatibility_mode == crate::model::config::ToolCompatibilityMode::ClaudeCode;
     let refusal_fallback = match fallback_resolution {
@@ -3667,6 +3845,7 @@ pub async fn post_messages_cc(
             structured_schema.clone(),
             state.custom_headers.clone(),
             refusal_fallback,
+            stop_sequences,
         )
         .await
     } else {
@@ -3689,6 +3868,7 @@ pub async fn post_messages_cc(
             structured_schema.clone(),
             state.custom_headers.clone(),
             refusal_fallback,
+            stop_sequences,
         )
         .await
     }
@@ -3716,6 +3896,7 @@ async fn handle_cc_stream_request(
     structured_schema: Option<serde_json::Value>,
     custom_headers: Option<crate::model::custom_headers::CustomHeadersManager>,
     refusal_fallback: Option<RefusalFallbackPlan>,
+    stop_sequences: Option<Vec<String>>,
 ) -> Response {
     handle_stream_request(
         provider,
@@ -3737,6 +3918,7 @@ async fn handle_cc_stream_request(
         structured_schema,
         custom_headers,
         refusal_fallback,
+        stop_sequences,
     )
     .await
 }
@@ -3766,8 +3948,17 @@ pub async fn post_messages_route(
     headers: HeaderMap,
     JsonExtractor(mut payload): JsonExtractor<MessagesRequest>,
 ) -> Response {
+    let hide_credits = state
+        .client_keys
+        .as_ref()
+        .is_some_and(|mgr| mgr.hide_credit_fields_of(key_ctx.key_id));
     fill_session_metadata_from_headers(&mut payload, &headers);
-    post_messages(State(state), Extension(key_ctx), JsonExtractor(payload)).await
+    let mut resp = post_messages(State(state), Extension(key_ctx), JsonExtractor(payload)).await;
+    if hide_credits {
+        resp.extensions_mut()
+            .insert(super::claude_wire::HideCreditFields);
+    }
+    resp
 }
 
 /// `POST /cc/v1/messages` 路由入口：先按请求头补会话 metadata，再交给 post_messages_cc。
@@ -3777,8 +3968,17 @@ pub async fn post_messages_cc_route(
     headers: HeaderMap,
     JsonExtractor(mut payload): JsonExtractor<MessagesRequest>,
 ) -> Response {
+    let hide_credits = state
+        .client_keys
+        .as_ref()
+        .is_some_and(|mgr| mgr.hide_credit_fields_of(key_ctx.key_id));
     fill_session_metadata_from_headers(&mut payload, &headers);
-    post_messages_cc(State(state), Extension(key_ctx), JsonExtractor(payload)).await
+    let mut resp = post_messages_cc(State(state), Extension(key_ctx), JsonExtractor(payload)).await;
+    if hide_credits {
+        resp.extensions_mut()
+            .insert(super::claude_wire::HideCreditFields);
+    }
+    resp
 }
 
 #[cfg(test)]
@@ -3808,6 +4008,7 @@ mod tests {
                 metadata: None,
                 cache_control: Some(CacheControl { cache_type: "ephemeral".to_string(), ttl: None }),
                 mcp_servers: None,
+                stop_sequences: None,
             };
             fill_session_metadata_from_headers(&mut req, headers);
             req

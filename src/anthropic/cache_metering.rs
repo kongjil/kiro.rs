@@ -1988,6 +1988,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         }
     }
 
@@ -2103,6 +2104,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         };
         let u1 = compute_cache_usage_sync(&cache, &req1, 1);
         assert_eq!(u1.cache_covered_est, 0);
@@ -2364,6 +2366,7 @@ mod tests {
             metadata: None,
             cache_control: auto_cc.clone(),
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         let res1 = compute_cache_usage_sync(&cache, &turn1, 1);
@@ -2398,6 +2401,7 @@ mod tests {
             metadata: None,
             cache_control: auto_cc.clone(),
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         let res2 = compute_cache_usage_sync(&cache, &turn2, 1);
@@ -2457,6 +2461,7 @@ mod tests {
             metadata: None,
             cache_control: None, // 无顶层自动缓存,
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         let res1 = compute_cache_usage_sync(&cache, &req1, 1);
@@ -2505,6 +2510,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         let res2 = compute_cache_usage_sync(&cache, &req2, 1);
@@ -2546,6 +2552,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         };
         let res1 = compute_cache_usage_sync(&cache, &turn1, 1);
         assert_eq!(res1.cache_read, 0);
@@ -2592,6 +2599,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         };
         let res_within = compute_cache_usage_sync(&cache, &req_within_20, 1);
         assert_eq!(
@@ -2643,6 +2651,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         };
         let res_exceeded = compute_cache_usage_sync(&cache_exceeded, &req_exceeded, 1);
         assert_eq!(
@@ -2675,6 +2684,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         for block_type in ["tool_use", "tool_result"] {
@@ -2736,6 +2746,7 @@ mod tests {
                 metadata: None,
                 cache_control: None,
                 mcp_servers: None,
+                stop_sequences: None,
             };
 
             let warm = compute_cache_usage_sync(&cache, &next_request, 1);
@@ -2781,6 +2792,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         let u1 = compute_cache_usage_sync(&cache, &req, 1);
@@ -2835,6 +2847,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         let usage = compute_cache_usage_sync(&cache, &req, 1);
@@ -2874,6 +2887,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         let usage = compute_cache_usage_sync(&cache, &req, 1);
@@ -2926,6 +2940,7 @@ mod tests {
                     ttl: None,
                 }),
                 mcp_servers: None,
+                stop_sequences: None,
             };
 
         let identical_cache = CacheMeter::new(None);
@@ -3051,6 +3066,7 @@ mod tests {
                 ttl: None,
             }),
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         let model_cache = CacheMeter::new(None);
@@ -3141,6 +3157,7 @@ mod tests {
                 ttl: None,
             }),
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         let cache = CacheMeter::new(None);
@@ -3184,6 +3201,7 @@ mod tests {
                 ttl: None,
             }),
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         let empty_cache = CacheMeter::new(None);
@@ -3215,6 +3233,7 @@ mod tests {
                 metadata: None,
                 cache_control: top_cache_control,
                 mcp_servers: None,
+                stop_sequences: None,
             };
 
         // 1. 非 ephemeral 类型
@@ -3401,6 +3420,7 @@ mod tests {
             metadata: None,
             cache_control: top_cc.clone(),
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         let u1 = compute_cache_usage_sync(&cache, &turn1, 100);
@@ -3437,6 +3457,7 @@ mod tests {
             metadata: None,
             cache_control: top_cc.clone(),
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         compute_cache_usage_sync(&cache, &turn2, 100);
@@ -3479,6 +3500,7 @@ mod tests {
             metadata: None,
             cache_control: top_cc.clone(),
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         let u3 = compute_cache_usage_sync(&cache, &turn3, 100);
@@ -3545,6 +3567,7 @@ mod tests {
                 ttl: None,
             }),
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         // Key=1 建立缓存
@@ -3604,6 +3627,7 @@ mod tests {
                 ttl: None,
             }),
             mcp_servers: None,
+            stop_sequences: None,
         }
         };
 
@@ -3656,6 +3680,7 @@ mod tests {
                 ttl: None,
             }),
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         let cache = CacheMeter::new(None);
@@ -3703,6 +3728,7 @@ mod tests {
                 ttl: None,
             }),
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         // 同一会话：首轮写入，次轮命中
@@ -3780,6 +3806,7 @@ mod tests {
                 ttl: None,
             }),
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         let cache = CacheMeter::new(None);
@@ -3887,6 +3914,7 @@ mod tests {
                 ttl: None,
             }),
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         let cache = CacheMeter::new(None);
@@ -3977,6 +4005,7 @@ mod tests {
             cache_control: None,
             stream: false,
             mcp_servers: None,
+            stop_sequences: None,
         };
 
         // 实例 1：挂载 fake_redis，首次请求（冷启动 miss）
@@ -4618,6 +4647,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         }
     }
 
@@ -4652,6 +4682,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         };
         // 第一轮：首条消息是带断点的块数组
         let round1 = make(vec![Message {
@@ -4749,6 +4780,7 @@ mod tests {
             metadata: None,
             cache_control: None,
             mcp_servers: None,
+            stop_sequences: None,
         }
     }
 
