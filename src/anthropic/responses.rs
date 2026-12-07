@@ -451,6 +451,7 @@ fn responses_to_anthropic(
                 input_schema: Default::default(),
                 max_uses: None,
                 cache_control: None,
+                ..Default::default()
             });
             tool_list.push(native_web_search_tool());
             system.push(SystemMessage {
@@ -517,6 +518,7 @@ fn responses_to_anthropic(
             output_config,
             metadata,
             cache_control,
+            mcp_servers: None,
         },
         tool_kinds,
     ))
@@ -531,6 +533,7 @@ fn native_web_search_tool() -> Tool {
         input_schema: Default::default(),
         max_uses: Some(5),
         cache_control: None,
+        ..Default::default()
     }
 }
 
@@ -597,6 +600,7 @@ fn convert_responses_tools(
                     input_schema,
                     max_uses: None,
                     cache_control: None,
+                    ..Default::default()
                 });
             }
             "custom" => {
@@ -654,6 +658,7 @@ fn convert_responses_tools(
                     input_schema,
                     max_uses: None,
                     cache_control: None,
+                    ..Default::default()
                 });
             }
             "namespace" => {

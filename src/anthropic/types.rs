@@ -194,7 +194,7 @@ pub struct Metadata {
 }
 
 /// Messages 请求体
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[allow(dead_code)]
 pub struct MessagesRequest {
     pub model: String,
@@ -214,6 +214,9 @@ pub struct MessagesRequest {
     /// 顶层 cache_control（开启自动提示词缓存）
     #[serde(default)]
     pub cache_control: Option<CacheControl>,
+    /// 顶层远程 MCP 服务器列表（Anthropic MCP connector；本网关不支持，用于显式 400 校验）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_servers: Option<Vec<serde_json::Value>>,
 }
 
 fn default_max_tokens() -> i32 {
@@ -305,34 +308,114 @@ pub struct CacheControl {
     pub ttl: Option<String>,
 }
 
+/// WebSearch 用户近似地理位置
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct UserLocation {
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub location_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub city: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+}
+
+impl UserLocation {
+    /// 生成可拼入搜索工具说明的紧凑位置摘要；全部字段为空时返回 `None`。
+    pub fn summary(&self) -> Option<String> {
+        let place: Vec<&str> = [
+            self.city.as_deref(),
+            self.region.as_deref(),
+            self.country.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+        let tz = self
+            .timezone
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (place.is_empty(), tz) {
+            (true, None) => None,
+            (false, Some(tz)) => Some(format!("{} ({tz})", place.join(", "))),
+            (false, None) => Some(place.join(", ")),
+            (true, Some(tz)) => Some(tz.to_string()),
+        }
+    }
+}
+
+/// 工具级引用开关（如 `web_fetch` 的 `citations: {"enabled": true}`）
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ToolCitationsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
 /// 工具定义
 ///
-/// 支持两种格式：
-/// 1. 普通工具：{ name, description, input_schema }
-/// 2. WebSearch 工具：{ type: "web_search_20250305", name: "web_search", max_uses: 8 }
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// 支持三种形态：
+/// 1. 普通工具：`{ name, description, input_schema }`
+/// 2. 服务端工具：`{ type: "web_search_20250305" | "web_fetch_20250910", name, max_uses, allowed_domains, blocked_domains, ... }`
+/// 3. Anthropic 定义的客户端工具：`{ type: "bash_20250124" | "text_editor_20250728" | "computer_20251124" | "memory_20250818", name, ... }`
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Tool {
-    /// 工具类型，如 "web_search_20250305"（可选，仅 WebSearch 工具）
+    /// 工具类型，如 "web_search_20250305" / "computer_20251124" / "memory_20250818"
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub tool_type: Option<String>,
     /// 工具名称
     #[serde(default)]
     pub name: String,
-    /// 工具描述（普通工具必需，WebSearch 工具可选）
+    /// 工具描述（普通工具必需，内置工具可选）
     #[serde(default)]
     pub description: String,
-    /// 输入参数 schema（普通工具必需，WebSearch 工具无此字段）
+    /// 输入参数 schema（普通工具必需，内置工具无此字段）
     ///
     /// 使用 `BTreeMap` 而非 `HashMap`：key 按字典序稳定迭代，保证序列化
     /// 输出可复现。这对 prompt cache 至关重要——tool 签名参与缓存前缀
     /// 指纹，若顶层 key 顺序抖动会导致后续 system/messages 断点连锁失效。
     #[serde(default)]
     pub input_schema: BTreeMap<String, serde_json::Value>,
-    /// 最大使用次数（仅 WebSearch 工具）
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// 最大使用次数（`web_search` / `web_fetch`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_uses: Option<i32>,
+    /// 允许的域名白名单（`web_search` / `web_fetch`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_domains: Option<Vec<String>>,
+    /// 屏蔽的域名黑名单（`web_search` / `web_fetch`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_domains: Option<Vec<String>>,
+    /// 用户近似位置（`web_search`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_location: Option<UserLocation>,
+    /// 引用配置（`web_fetch`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub citations: Option<ToolCitationsConfig>,
+    /// 抓取正文最大 token 数预算（`web_fetch`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_content_tokens: Option<i32>,
+    /// 屏幕像素宽度（`computer_*`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_width_px: Option<u32>,
+    /// 屏幕像素高度（`computer_*`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_height_px: Option<u32>,
+    /// X11 显示编号（`computer_*`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_number: Option<i32>,
+    /// 是否启用 `zoom` 局部放大动作（`computer_20251124`+）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_zoom: Option<bool>,
+    /// 文件查看截断字符上限（`text_editor_20250728`+）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_characters: Option<u32>,
     /// 缓存控制
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<CacheControl>,
 }
 

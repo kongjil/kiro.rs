@@ -942,6 +942,11 @@ fn validate_max_tokens(max_tokens: i32) -> Result<(), ErrorResponse> {
     }
 }
 
+fn validate_request_capabilities(payload: &MessagesRequest) -> Result<(), ErrorResponse> {
+    super::converter::validate_request_capabilities(payload)
+        .map_err(|msg| ErrorResponse::new("invalid_request_error", msg))
+}
+
 fn merge_token_limits(target: &mut Option<TokenLimits>, incoming: Option<TokenLimits>) {
     let Some(incoming) = incoming else {
         return;
@@ -1248,6 +1253,9 @@ pub(super) async fn post_messages_with_native_reasoning(
         "Received POST /v1/messages request"
     );
     if let Err(error) = validate_max_tokens(payload.max_tokens) {
+        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+    }
+    if let Err(error) = validate_request_capabilities(&payload) {
         return (StatusCode::BAD_REQUEST, Json(error)).into_response();
     }
     if img_stats.total_b64_bytes > IMAGE_BUDGET_WARN_BYTES {
@@ -3365,6 +3373,9 @@ pub async fn post_messages_cc(
     if let Err(error) = validate_max_tokens(payload.max_tokens) {
         return (StatusCode::BAD_REQUEST, Json(error)).into_response();
     }
+    if let Err(error) = validate_request_capabilities(&payload) {
+        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+    }
     let original_model = payload.model.clone();
     let hook = UsageRecordHook::from_state(&state, key_ctx.key_id, original_model.clone());
 
@@ -3796,6 +3807,7 @@ mod tests {
                 output_config: None,
                 metadata: None,
                 cache_control: Some(CacheControl { cache_type: "ephemeral".to_string(), ttl: None }),
+                mcp_servers: None,
             };
             fill_session_metadata_from_headers(&mut req, headers);
             req

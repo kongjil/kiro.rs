@@ -37,6 +37,78 @@ pub(crate) fn is_native_web_fetch_tool(t: &super::types::Tool) -> bool {
             .is_some_and(|typ| typ.starts_with("web_fetch_"))
 }
 
+/// 单次请求中 `web_fetch` 工具的运行策略（来自请求 `tools` 列表里的配置项）。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WebFetchPolicy {
+    pub max_uses: Option<usize>,
+    pub allowed_domains: Option<Vec<String>>,
+    pub blocked_domains: Option<Vec<String>>,
+    pub citations_enabled: bool,
+    pub max_content_tokens: Option<usize>,
+}
+
+impl WebFetchPolicy {
+    pub(crate) fn from_tools(tools: Option<&[super::types::Tool]>) -> Self {
+        let Some(tool) = tools.and_then(|ts| ts.iter().find(|t| is_native_web_fetch_tool(t)))
+        else {
+            return Self::default();
+        };
+        Self {
+            max_uses: tool.max_uses.filter(|&n| n > 0).map(|n| n as usize),
+            allowed_domains: tool.allowed_domains.clone(),
+            blocked_domains: tool.blocked_domains.clone(),
+            citations_enabled: tool.citations.as_ref().is_some_and(|c| c.enabled),
+            max_content_tokens: tool
+                .max_content_tokens
+                .filter(|&n| n > 0)
+                .map(|n| n as usize),
+        }
+    }
+
+    fn max_text_chars(&self) -> usize {
+        match self.max_content_tokens {
+            Some(tokens) => tokens.saturating_mul(4).clamp(256, MAX_TEXT_CHARS),
+            None => MAX_TEXT_CHARS,
+        }
+    }
+}
+
+/// 将域名黑白名单说明补充进发给上游模型的 `web_fetch` 描述。
+pub(crate) fn enrich_web_fetch_description(
+    tool: &super::types::Tool,
+    mut base: String,
+) -> String {
+    if let Some(allowed) = tool.allowed_domains.as_ref() {
+        let list: Vec<&str> = allowed
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !list.is_empty() {
+            base.push_str(&format!(
+                " Only URLs on these domains (and their subdomains) may be fetched: {}.",
+                list.join(", ")
+            ));
+        }
+    }
+    if let Some(blocked) = tool.blocked_domains.as_ref() {
+        let list: Vec<&str> = blocked
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !list.is_empty() {
+            base.push_str(&format!(
+                " URLs on these domains (and their subdomains) are blocked: {}.",
+                list.join(", ")
+            ));
+        }
+    }
+    base
+}
+
 /// 抓取结果。失败不抛错——一个抓不到的页面不该让整个请求失败。
 #[derive(Debug, Clone)]
 pub(crate) enum FetchOutcome {
@@ -45,6 +117,7 @@ pub(crate) enum FetchOutcome {
         media_type: String,
         text: String,
         truncated: bool,
+        citations_enabled: bool,
     },
     Failed {
         url: String,
@@ -61,6 +134,7 @@ impl FetchOutcome {
                 media_type,
                 text,
                 truncated,
+                ..
             } => {
                 let mut out = format!("Contents of {url} ({media_type}):\n\n{text}");
                 if *truncated {
@@ -70,14 +144,23 @@ impl FetchOutcome {
                 }
                 out
             }
-            Self::Failed { url, error_code } => format!(
-                "Web fetch for {url} failed ({error_code}). \
-                 Continue without it and tell the user the page could not be fetched."
-            ),
+            Self::Failed { url, error_code } => {
+                if *error_code == "max_uses_exceeded" {
+                    format!(
+                        "Web fetch limit reached ({error_code}); {url} was not fetched. \
+                         Do not call web_fetch again; answer with the information you already have."
+                    )
+                } else {
+                    format!(
+                        "Web fetch for {url} failed ({error_code}). \
+                         Continue without it and tell the user the page could not be fetched."
+                    )
+                }
+            }
         }
     }
 
-    /// 呈现给客户端的 `web_fetch_tool_result.content`。
+    /// 呈现给客户端的 `web_fetch_tool_result.content`（对齐官方 `WebFetchResultBlock` / `WebFetchToolResultErrorBlock`）。
     pub(crate) fn client_block(&self) -> Value {
         match self {
             Self::Fetched {
@@ -85,6 +168,7 @@ impl FetchOutcome {
                 media_type,
                 text,
                 truncated,
+                citations_enabled,
             } => json!({
                 "type": "web_fetch_result",
                 "url": url,
@@ -93,15 +177,13 @@ impl FetchOutcome {
                     "type": "document",
                     "source": { "type": "text", "media_type": "text/plain", "data": text },
                     "title": null,
-                    "citations": { "enabled": false },
+                    "citations": { "enabled": citations_enabled },
                     "truncated": truncated,
                     "media_type": media_type
                 }
             }),
-            Self::Failed { url, error_code } => json!({
-                "type": "web_fetch_result",
-                "url": url,
-                "content": null,
+            Self::Failed { error_code, .. } => json!({
+                "type": "web_fetch_tool_result_error",
                 "error_code": error_code
             }),
         }
@@ -122,22 +204,32 @@ pub(crate) fn tool_url(tu: &CompletedToolUse) -> Option<String> {
         .map(str::to_string)
 }
 
-/// 执行一次抓取。
+/// 按默认策略执行一次抓取（供无附加策略场景与单测使用）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn fetch(tool_use: &CompletedToolUse) -> FetchOutcome {
+    fetch_with_policy(tool_use, &WebFetchPolicy::default()).await
+}
+
+/// 按给定 [`WebFetchPolicy`] 执行一次抓取。
+pub(crate) async fn fetch_with_policy(
+    tool_use: &CompletedToolUse,
+    policy: &WebFetchPolicy,
+) -> FetchOutcome {
     let Some(raw_url) = tool_url(tool_use) else {
         tracing::warn!(tool_use_id = %tool_use.id, "web_fetch input has no url");
         return FetchOutcome::Failed {
             url: String::new(),
-            error_code: "invalid_input",
+            error_code: "invalid_tool_input",
         };
     };
 
-    match fetch_text(&raw_url).await {
+    match fetch_text(&raw_url, policy).await {
         Ok((url, media_type, text, truncated)) => FetchOutcome::Fetched {
             url,
             media_type,
             text,
             truncated,
+            citations_enabled: policy.citations_enabled,
         },
         Err(code) => {
             tracing::warn!(url = %raw_url, error_code = code, "web_fetch failed");
@@ -149,10 +241,16 @@ pub(crate) async fn fetch(tool_use: &CompletedToolUse) -> FetchOutcome {
     }
 }
 
-async fn fetch_text(raw_url: &str) -> Result<(String, String, String, bool), &'static str> {
+async fn fetch_text(
+    raw_url: &str,
+    policy: &WebFetchPolicy,
+) -> Result<(String, String, String, bool), &'static str> {
+    if raw_url.len() > 8192 {
+        return Err("url_too_long");
+    }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
-        // 重定向自己跟随：每一跳都要重新做内网校验。
+        // 重定向自己跟随：每一跳都要重新做域名策略与内网校验。
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| "unavailable")?;
@@ -161,6 +259,13 @@ async fn fetch_text(raw_url: &str) -> Result<(String, String, String, bool), &'s
 
     let mut hops = 0usize;
     let response = loop {
+        if !super::websearch::is_url_allowed_by_domain_policy(
+            &current,
+            policy.allowed_domains.as_deref(),
+            policy.blocked_domains.as_deref(),
+        ) {
+            return Err("url_not_allowed");
+        }
         let target = parse_and_check(&current)?;
         let response = client
             .get(target.clone())
@@ -226,7 +331,7 @@ async fn fetch_text(raw_url: &str) -> Result<(String, String, String, bool), &'s
         String::from_utf8_lossy(&body).into_owned()
     };
 
-    let (text, truncated_by_chars) = truncate_chars(text, MAX_TEXT_CHARS);
+    let (text, truncated_by_chars) = truncate_chars(text, policy.max_text_chars());
     Ok((
         final_url.to_string(),
         content_type,
@@ -436,6 +541,7 @@ mod tests {
             input_schema: Default::default(),
             max_uses: None,
             cache_control: None,
+            ..Default::default()
         }
     }
 
@@ -528,12 +634,14 @@ mod tests {
             media_type: "text/html".to_string(),
             text: "hello".to_string(),
             truncated: false,
+            citations_enabled: true,
         };
         let block = outcome.client_block();
         assert_eq!(block["type"], "web_fetch_result");
         assert_eq!(block["content"]["type"], "document");
         assert_eq!(block["content"]["source"]["media_type"], "text/plain");
         assert_eq!(block["content"]["source"]["data"], "hello");
+        assert_eq!(block["content"]["citations"]["enabled"], true);
         assert!(outcome.model_content().contains("https://example.com"));
         assert!(!outcome.is_error());
     }
@@ -544,6 +652,7 @@ mod tests {
             url: "https://example.com".to_string(),
             error_code: "url_not_accessible",
         };
+        assert_eq!(outcome.client_block()["type"], "web_fetch_tool_result_error");
         assert_eq!(outcome.client_block()["error_code"], "url_not_accessible");
         assert!(outcome.model_content().contains("url_not_accessible"));
         assert!(outcome.is_error());
@@ -555,7 +664,44 @@ mod tests {
         assert!(matches!(
             outcome,
             FetchOutcome::Failed {
-                error_code: "invalid_input",
+                error_code: "invalid_tool_input",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn domain_policy_blocks_disallowed_urls_before_network_io() {
+        let allow_policy = WebFetchPolicy {
+            allowed_domains: Some(vec!["docs.rs".to_string()]),
+            ..Default::default()
+        };
+        let blocked = futures::executor::block_on(fetch_with_policy(
+            &tool(json!({"url": "https://example.com/page"})),
+            &allow_policy,
+        ));
+        assert!(matches!(
+            blocked,
+            FetchOutcome::Failed {
+                error_code: "url_not_allowed",
+                ..
+            }
+        ));
+        assert_eq!(blocked.client_block()["type"], "web_fetch_tool_result_error");
+        assert_eq!(blocked.client_block()["error_code"], "url_not_allowed");
+
+        let deny_policy = WebFetchPolicy {
+            blocked_domains: Some(vec!["evil.example.com".to_string()]),
+            ..Default::default()
+        };
+        let sub_blocked = futures::executor::block_on(fetch_with_policy(
+            &tool(json!({"url": "https://api.evil.example.com/data"})),
+            &deny_policy,
+        ));
+        assert!(matches!(
+            sub_blocked,
+            FetchOutcome::Failed {
+                error_code: "url_not_allowed",
                 ..
             }
         ));

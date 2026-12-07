@@ -436,6 +436,7 @@ fn openai_to_anthropic(
         output_config,
         metadata,
         cache_control: top_cache_control,
+        mcp_servers: None,
     })
 }
 
@@ -581,6 +582,7 @@ pub(super) fn convert_tools(tools: &[Value]) -> Vec<Tool> {
             input_schema,
             max_uses: None,
             cache_control,
+            ..Default::default()
         });
     }
     out

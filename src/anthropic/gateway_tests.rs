@@ -3251,3 +3251,84 @@ async fn refusal_fallback_admin_config_api_validates_persists_and_hot_reloads() 
     server.abort();
     std::fs::remove_file(&path).unwrap();
 }
+
+#[tokio::test]
+async fn gateway_rejects_unsupported_server_tools_and_remote_mcp_with_400() {
+    let f = fixture(Mode::Normal(Duration::ZERO)).await;
+    for payload in [
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 128,
+            "tools": [{"type": "code_execution_20250825", "name": "code_execution"}],
+            "messages": [{"role": "user", "content": "run python"}]
+        }),
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 128,
+            "mcp_servers": [{"type": "url", "name": "remote", "url": "https://mcp.example.com/sse"}],
+            "messages": [{"role": "user", "content": "call mcp"}]
+        }),
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 128,
+            "tools": [{
+                "type": "web_search_20250305",
+                "name": "web_search",
+                "allowed_domains": ["example.com"],
+                "blocked_domains": ["other.com"]
+            }],
+            "messages": [{"role": "user", "content": "search"}]
+        }),
+    ] {
+        let resp_v1 = post_messages(
+            axum::extract::State(f.state.clone()),
+            Extension(key()),
+            Json(serde_json::from_value(payload.clone()).unwrap()),
+        )
+        .await;
+        assert_eq!(resp_v1.status(), StatusCode::BAD_REQUEST, "{payload}");
+        let body: serde_json::Value = serde_json::from_slice(
+            &to_bytes(resp_v1.into_body(), 64 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+
+        let resp_cc = post_messages_cc(
+            axum::extract::State(f.state.clone()),
+            Extension(key()),
+            Json(serde_json::from_value(payload.clone()).unwrap()),
+        )
+        .await;
+        assert_eq!(resp_cc.status(), StatusCode::BAD_REQUEST, "{payload}");
+    }
+    assert_eq!(f.calls.load(Ordering::Relaxed), 0, "400 validation must not call upstream");
+}
+
+#[tokio::test]
+async fn gateway_single_web_search_tool_uses_model_loop_instead_of_skipping_model() {
+    let f = fixture(Mode::Normal(Duration::ZERO)).await;
+    let payload = json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 128,
+        "stream": false,
+        "messages": [{"role": "user", "content": "What is the weather in Tokyo?"}],
+        "tools": [{"type": "web_search_20250305", "name": "web_search"}]
+    });
+    let resp = post_messages(
+        axum::extract::State(f.state.clone()),
+        Extension(key()),
+        Json(serde_json::from_value(payload).unwrap()),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    // Fixture Mode::Normal returns an assistant reply from the model endpoint (f.calls == 1);
+    // the old fast-path bypassed the model completely and returned `"Search results for ..."`.
+    assert_eq!(f.calls.load(Ordering::Relaxed), 1);
+    let text = body["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        !text.starts_with("Search results for "),
+        "single web_search must invoke the model instead of dumping raw search links: {text}"
+    );
+}

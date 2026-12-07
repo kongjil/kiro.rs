@@ -49,8 +49,10 @@ use super::types::{ErrorResponse, Message, MessagesRequest};
 use super::websearch::{self, WebSearchResults};
 use crate::model::config::ToolCompatibilityMode;
 
-/// Maximum number of search rounds, to prevent an infinite loop if the upstream keeps asking to search
+/// Default maximum number of server-tool rounds when no higher `max_uses` is requested.
 const MAX_WEB_SEARCH_ROUNDS: usize = 5;
+/// Hard ceiling on internal server-tool rounds even when the client specifies a larger `max_uses`.
+const MAX_SERVER_TOOL_ROUNDS_CAP: usize = 10;
 
 /// A valid assistant turn after a tool result must contain either visible text or
 /// another client tool call. Kiro occasionally closes a successful upstream stream
@@ -229,16 +231,72 @@ fn is_server_tool_name(name: &str) -> bool {
     name == "web_search" || name == "web_fetch"
 }
 
+/// 单次请求内的服务端工具运行状态：跟踪 `max_uses` 计数与域名黑白名单策略。
+#[derive(Debug, Clone, Default)]
+struct ServerToolTracker {
+    search_max_uses: Option<usize>,
+    search_allowed_domains: Option<Vec<String>>,
+    search_blocked_domains: Option<Vec<String>>,
+    search_uses: usize,
+    fetch_policy: super::webfetch::WebFetchPolicy,
+    fetch_uses: usize,
+    max_rounds: usize,
+}
+
+impl ServerToolTracker {
+    fn from_request(req: &MessagesRequest) -> Self {
+        let tools = req.tools.as_deref();
+        let ws = tools.and_then(|ts| ts.iter().find(|t| websearch::is_native_web_search_tool(t)));
+        let search_max_uses = ws
+            .and_then(|t| t.max_uses)
+            .filter(|&n| n > 0)
+            .map(|n| n as usize);
+        let search_allowed_domains = ws.and_then(|t| t.allowed_domains.clone());
+        let search_blocked_domains = ws.and_then(|t| t.blocked_domains.clone());
+        let fetch_policy = super::webfetch::WebFetchPolicy::from_tools(tools);
+
+        // 允许模型在触达 max_uses 后再收一轮 `max_uses_exceeded` 错误并生成最终文本回复，
+        // 同时用硬上限防止超大 max_uses 拖入过深循环。
+        let requested_rounds = search_max_uses
+            .unwrap_or(0)
+            .max(fetch_policy.max_uses.unwrap_or(0));
+        let max_rounds = if requested_rounds > MAX_WEB_SEARCH_ROUNDS {
+            requested_rounds.min(MAX_SERVER_TOOL_ROUNDS_CAP)
+        } else {
+            MAX_WEB_SEARCH_ROUNDS
+        };
+
+        Self {
+            search_max_uses,
+            search_allowed_domains,
+            search_blocked_domains,
+            search_uses: 0,
+            fetch_policy,
+            fetch_uses: 0,
+            max_rounds,
+        }
+    }
+}
+
 /// Decides whether this round should keep running server tools (enter the next loop round)
 ///
 /// Continue condition: every tool_use this round is a server tool executed by the
 /// proxy (web_search / web_fetch), at least one, and the round limit has not been
 /// reached. As soon as a client tool such as exec is mixed in, there is no tool_use
 /// at all, or the limit is reached, it stops and flushes (exec is never swallowed).
+fn should_server_tool_round_with_limit(
+    round_idx: usize,
+    max_rounds: usize,
+    tool_uses: &[CompletedToolUse],
+) -> bool {
+    let only_server_tools =
+        !tool_uses.is_empty() && tool_uses.iter().all(|t| is_server_tool_name(&t.name));
+    only_server_tools && round_idx < max_rounds
+}
+
+#[cfg(test)]
 fn should_server_tool_round(round_idx: usize, tool_uses: &[CompletedToolUse]) -> bool {
-    let only_server_tools = !tool_uses.is_empty()
-        && tool_uses.iter().all(|t| is_server_tool_name(&t.name));
-    only_server_tools && round_idx < MAX_WEB_SEARCH_ROUNDS
+    should_server_tool_round_with_limit(round_idx, MAX_WEB_SEARCH_ROUNDS, tool_uses)
 }
 
 /// 一次服务端工具调用的执行结果，与 `round.tool_uses` 一一对应。
@@ -256,20 +314,47 @@ async fn execute_server_tool(
     tracer: &RequestTracer,
     group: Option<&str>,
     final_round: bool,
+    tracker: &mut ServerToolTracker,
     emitter: &mut Option<&mut WebSearchSseEmitter>,
 ) -> ServerToolOutcome {
     match tool_use.name.as_str() {
         "web_search" => ServerToolOutcome::Search(
-            execute_web_search(provider, tool_use, tracer, group, final_round, emitter).await,
+            execute_web_search(
+                provider,
+                tool_use,
+                tracer,
+                group,
+                final_round,
+                tracker,
+                emitter,
+            )
+            .await,
         ),
         "web_fetch" => {
+            tracker.fetch_uses += 1;
+            let url = super::webfetch::tool_url(tool_use).unwrap_or_default();
             let pending = if let Some(emitter) = emitter.as_deref_mut() {
-                let url = super::webfetch::tool_url(tool_use).unwrap_or_default();
                 Some(emitter.begin_fetch(&url).await)
             } else {
                 None
             };
-            let outcome = super::webfetch::fetch(tool_use).await;
+            let outcome = if tracker
+                .fetch_policy
+                .max_uses
+                .is_some_and(|limit| tracker.fetch_uses > limit)
+            {
+                tracing::info!(
+                    tool_use_id = %tool_use.id,
+                    uses = tracker.fetch_uses,
+                    "web_fetch exceeded max_uses; returning max_uses_exceeded without fetching"
+                );
+                super::webfetch::FetchOutcome::Failed {
+                    url,
+                    error_code: "max_uses_exceeded",
+                }
+            } else {
+                super::webfetch::fetch_with_policy(tool_use, &tracker.fetch_policy).await
+            };
             if let (Some(pending), Some(emitter)) = (pending, emitter.as_deref_mut()) {
                 emitter.complete_fetch(pending, &outcome).await;
             }
@@ -709,8 +794,7 @@ fn append_server_tool_round(
                     "content": fetch.model_content()
                 }));
                 let srv_id = super::ids::server_tool_use_id();
-                let mut block = fetch.client_block();
-                block["tool_use_id"] = json!(srv_id);
+                let block = fetch.client_block();
                 presentation.push(json!({
                     "type": "server_tool_use", "id": srv_id, "name": "web_fetch",
                     "input": {"url": super::webfetch::tool_url(tu).unwrap_or_default()}
@@ -962,8 +1046,7 @@ fn build_flush_content(
                 // INVARIANT: same as web_search — present as server_tool_use +
                 // web_fetch_tool_result, never as a raw tool_use.
                 let srv_id = super::ids::server_tool_use_id();
-                let mut block = fetch.client_block();
-                block["tool_use_id"] = json!(srv_id);
+                let block = fetch.client_block();
                 content.push(json!({
                     "type": "server_tool_use", "id": srv_id, "name": "web_fetch",
                     "input": {"url": super::webfetch::tool_url(tu).unwrap_or_default()}
@@ -1322,8 +1405,7 @@ impl WebSearchSseEmitter {
         let result_index = self.next_block_index;
         self.next_block_index += 1;
         self.active_blocks.insert(result_index);
-        let mut block = outcome.client_block();
-        block["tool_use_id"] = json!(pending.tool_use_id);
+        let block = outcome.client_block();
         self.send(SseEvent::new(
             "content_block_start",
             json!({
@@ -1357,6 +1439,7 @@ impl WebSearchSseEmitter {
         metering: Option<&MeteringEvent>,
         creation_ttl: CacheCreationTtl,
     ) {
+        let srv_usage = summarize_server_tool_usage(&content);
         let content = without_web_search_presentation(content);
         let (mut events, next_index) = build_sse_content_events(&content, self.next_block_index);
         self.next_block_index = next_index;
@@ -1386,6 +1469,9 @@ impl WebSearchSseEmitter {
             "ephemeral_5m_input_tokens": creation_ttl.ephemeral_5m_input_tokens,
             "ephemeral_1h_input_tokens": creation_ttl.ephemeral_1h_input_tokens
         });
+        if let Some(srv) = srv_usage {
+            usage["server_tool_use"] = srv;
+        }
         if let Some(metering) = metering {
             usage["credit_usage"] = json!(metering.usage);
             usage["credit_unit"] = json!(metering.unit);
@@ -1538,13 +1624,51 @@ async fn response_error_details(response: Response) -> (String, String) {
     (error_type, message)
 }
 
+/// 统计本次响应中成功执行的服务端工具次数，对齐官方 `usage.server_tool_use`。
+fn summarize_server_tool_usage(content: &[Value]) -> Option<Value> {
+    let mut web_search_requests = 0u64;
+    let mut web_fetch_requests = 0u64;
+    for block in content {
+        match block.get("type").and_then(Value::as_str) {
+            Some("web_search_tool_result") => {
+                if block.get("content").is_some_and(Value::is_array) {
+                    web_search_requests += 1;
+                }
+            }
+            Some("web_fetch_tool_result") => {
+                if block
+                    .pointer("/content/type")
+                    .and_then(Value::as_str)
+                    == Some("web_fetch_result")
+                {
+                    web_fetch_requests += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    if web_search_requests == 0 && web_fetch_requests == 0 {
+        return None;
+    }
+    if web_fetch_requests > 0 {
+        Some(json!({
+            "web_search_requests": web_search_requests,
+            "web_fetch_requests": web_fetch_requests
+        }))
+    } else {
+        Some(json!({
+            "web_search_requests": web_search_requests
+        }))
+    }
+}
+
 fn without_web_search_presentation(content: Vec<Value>) -> Vec<Value> {
     content
         .into_iter()
         .filter(|block| {
             !matches!(
                 block.get("type").and_then(Value::as_str),
-                Some("server_tool_use" | "web_search_tool_result")
+                Some("server_tool_use" | "web_search_tool_result" | "web_fetch_tool_result")
             )
         })
         .collect()
@@ -1569,8 +1693,10 @@ async fn execute_web_search(
     tracer: &RequestTracer,
     group: Option<&str>,
     final_round: bool,
+    tracker: &mut ServerToolTracker,
     emitter: &mut Option<&mut WebSearchSseEmitter>,
 ) -> Option<WebSearchResults> {
+    tracker.search_uses += 1;
     let query = tool_query(tool_use);
     let pending = if let Some(emitter) = emitter.as_deref_mut() {
         Some(emitter.begin_search(query.as_deref().unwrap_or("")).await)
@@ -1578,11 +1704,25 @@ async fn execute_web_search(
         None
     };
 
-    let result = if let Some(query) = query {
+    let result = if tracker
+        .search_max_uses
+        .is_some_and(|limit| tracker.search_uses > limit)
+    {
+        tracing::info!(
+            tool_use_id = %tool_use.id,
+            uses = tracker.search_uses,
+            "web_search exceeded max_uses; returning max_uses_exceeded without calling MCP"
+        );
+        failed_search(query.as_deref().unwrap_or(""), "max_uses_exceeded")
+    } else if let Some(query) = query {
         log_normalized_web_search_query(tool_use, &query);
         let (_, mcp_request) = websearch::create_mcp_request(&query);
         match websearch::call_mcp_api(provider, &mcp_request, Some(tracer), group).await {
-            Ok(response) => websearch::parse_search_results(&response),
+            Ok(response) => websearch::filter_search_results_by_domain(
+                websearch::parse_search_results(&response),
+                tracker.search_allowed_domains.as_deref(),
+                tracker.search_blocked_domains.as_deref(),
+            ),
             Err(error) if websearch::is_no_results_mcp_error(&error) => {
                 tracing::warn!(
                     final_round,
@@ -1768,10 +1908,12 @@ async fn run_web_search_loop_inner(
         payload.model.clone(),
         billing_policy,
     );
+    let mut tracker = ServerToolTracker::from_request(&payload);
+    let max_rounds = tracker.max_rounds;
     let mut latest_metering: Option<MeteringEvent> = None;
     let mut all_thinking = String::new();
 
-    for round_idx in 0..=MAX_WEB_SEARCH_ROUNDS {
+    for round_idx in 0..=max_rounds {
         let mut empty_retries = 0usize;
         let mut round = loop {
             let round_fallback_input_tokens = token::count_all_tokens_ref(
@@ -1939,7 +2081,7 @@ async fn run_web_search_loop_inner(
 
         // 拒答是终态：即便本轮带了服务端工具调用，也不再续跑，直接带 refusal 收尾。
         if !is_refusal(&round.stop_reason_override)
-            && should_server_tool_round(round_idx, &round.tool_uses)
+            && should_server_tool_round_with_limit(round_idx, max_rounds, &round.tool_uses)
         {
             // 抓取 / 搜索失败都在结果里带回，不会让整个请求失败。
             let mut outcomes = Vec::with_capacity(round.tool_uses.len());
@@ -1951,13 +2093,14 @@ async fn run_web_search_loop_inner(
                         tracer.as_ref(),
                         group.as_deref(),
                         false,
+                        &mut tracker,
                         &mut emitter,
                     )
                     .await,
                 );
             }
             append_server_tool_round(&mut payload, &round, &outcomes, &mut presentation);
-            if round_idx + 1 == MAX_WEB_SEARCH_ROUNDS {
+            if round_idx + 1 == max_rounds {
                 append_search_limit_notice(&mut payload);
             }
             continue;
@@ -1986,6 +2129,7 @@ async fn run_web_search_loop_inner(
                         tracer.as_ref(),
                         group.as_deref(),
                         true,
+                        &mut tracker,
                         &mut emitter,
                     )
                     .await,
@@ -2099,6 +2243,9 @@ pub(crate) fn render_json(
         "ephemeral_5m_input_tokens": creation_ttl.ephemeral_5m_input_tokens,
         "ephemeral_1h_input_tokens": creation_ttl.ephemeral_1h_input_tokens
     });
+    if let Some(srv) = summarize_server_tool_usage(&content) {
+        usage["server_tool_use"] = srv;
+    }
     // 上游 meteringEvent 的 credit_* 字段（只在收到过 meteringEvent 时追加），
     // 下游计费系统按它核算 Kiro 侧成本。
     if let Some(m) = metering {
@@ -2770,6 +2917,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: None,
+            mcp_servers: None,
         }
     }
 
@@ -3546,6 +3694,7 @@ mod tests {
             media_type: "text/html".to_string(),
             text: text.to_string(),
             truncated: false,
+            citations_enabled: false,
         })
     }
 
@@ -4294,5 +4443,75 @@ mod tests {
         assert!(usage.get("credit_usage").is_none());
         assert!(usage.get("credit_unit").is_none());
         assert!(usage.get("credit_unit_plural").is_none());
+    }
+
+    #[test]
+    fn server_tool_usage_counts_successful_searches_and_fetches_only() {
+        let content = vec![
+            json!({
+                "type": "server_tool_use",
+                "id": "srvtoolu_1",
+                "name": "web_search",
+                "input": {"query": "rust"}
+            }),
+            json!({
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": [{"type": "web_search_result", "title": "Rust", "url": "https://rust-lang.org"}]
+            }),
+            json!({
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_2",
+                "content": {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"}
+            }),
+            json!({
+                "type": "web_fetch_tool_result",
+                "tool_use_id": "srvtoolu_3",
+                "content": {"type": "web_fetch_result", "url": "https://rust-lang.org", "content": {}}
+            }),
+            json!({
+                "type": "web_fetch_tool_result",
+                "tool_use_id": "srvtoolu_4",
+                "content": {"type": "web_fetch_tool_result_error", "error_code": "url_not_allowed"}
+            }),
+            json!({"type": "text", "text": "done"}),
+        ];
+
+        let summary = summarize_server_tool_usage(&content).expect("server_tool_use summary");
+        assert_eq!(summary["web_search_requests"], json!(1));
+        assert_eq!(summary["web_fetch_requests"], json!(1));
+
+        let stripped = without_web_search_presentation(content);
+        assert_eq!(stripped.len(), 1);
+        assert_eq!(stripped[0]["type"], "text");
+    }
+
+    #[test]
+    fn tracker_extracts_max_uses_and_caps_rounds() {
+        let req: MessagesRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "tools": [
+                {
+                    "type": "web_search_20250305",
+                    "name": "web_search",
+                    "max_uses": 7,
+                    "allowed_domains": ["rust-lang.org"]
+                },
+                {
+                    "type": "web_fetch_20250910",
+                    "name": "web_fetch",
+                    "max_uses": 2,
+                    "blocked_domains": ["spam.example"]
+                }
+            ],
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+
+        let tracker = ServerToolTracker::from_request(&req);
+        assert_eq!(tracker.search_max_uses, Some(7));
+        assert_eq!(tracker.fetch_policy.max_uses, Some(2));
+        assert_eq!(tracker.max_rounds, 7);
     }
 }

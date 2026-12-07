@@ -104,6 +104,9 @@ pub struct WebSearchResult {
     pub public_domain: Option<bool>,
 }
 
+/// Claude Code 旧版搜索子代理专用提示词前缀。
+const SUBAGENT_SEARCH_PREFIX: &str = "Perform a web search for the query: ";
+
 pub(crate) fn is_native_web_search_tool(t: &crate::anthropic::types::Tool) -> bool {
     t.name == "web_search"
         && t.tool_type
@@ -111,21 +114,50 @@ pub(crate) fn is_native_web_search_tool(t: &crate::anthropic::types::Tool) -> bo
             .is_some_and(|typ| typ.starts_with("web_search_"))
 }
 
-/// 检查请求是否为纯 WebSearch 请求
+/// 抽取最后一条 user 消息里的首个文本块原文（不裁前缀）。
+fn extract_last_user_first_text(req: &MessagesRequest) -> Option<String> {
+    let last_user = req.messages.iter().rev().find(|m| m.role == "user")?;
+    match &last_user.content {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .find(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+            .and_then(|b| b.get("text"))
+            .and_then(|t| t.as_str())
+            .map(str::to_string),
+        _ => None,
+    }
+}
+
+/// 请求是否显式携带 Claude Code 搜索子代理前缀（且前缀后有非空查询词）。
+fn has_explicit_subagent_search_prefix(req: &MessagesRequest) -> bool {
+    extract_last_user_first_text(req).is_some_and(|text| {
+        text.strip_prefix(SUBAGENT_SEARCH_PREFIX)
+            .is_some_and(|rest| !rest.trim().is_empty())
+    })
+}
+
+/// 检查请求是否应走直连 Kiro MCP 快路径（不调大模型）。
 ///
-/// 条件：tools 有且只有一个，且为 Anthropic 原生 web_search 工具；
-/// `tool_choice: none` 显式禁止工具调用，不进入搜索通道。
+/// 仅当同时满足以下条件时启用快路径：
+/// 1. `tool_choice` 未设为 `none`；
+/// 2. `tools` 有且只有一个 Anthropic 原生 `web_search_*` 工具；
+/// 3. 最后一条 user 消息显式以 `"Perform a web search for the query: "` 开头。
+///
+/// 常规官方 Claude API 请求（即使只声明了 1 个 `web_search` 工具）都返回 `false`，
+/// 统一进入 [`needs_server_tool_loop`] 由大模型生成搜索词并基于结果作答，与官方行为一致。
 pub fn has_web_search_tool(req: &MessagesRequest) -> bool {
     !super::converter::tool_choice_is_none(req)
         && req.tools.as_ref().is_some_and(|tools| {
             tools.len() == 1 && tools.first().is_some_and(is_native_web_search_tool)
         })
+        && has_explicit_subagent_search_prefix(req)
 }
 
 /// 是否需要进入内部 agentic 循环：工具集里含 web_search 或 web_fetch。
 ///
-/// 与 [`has_web_search_tool`] 互补——那个是「只有一个 web_search」的直连 MCP 快路径，
-/// 不进模型；这里覆盖 web_fetch 以及服务端工具与客户端工具混用的情况。
+/// 与 [`has_web_search_tool`] 互补——那个仅服务显式带子代理搜索前缀的直连 MCP 快路径；
+/// 所有常规单 `web_search`、单 `web_fetch` 以及服务端工具与客户端工具混用的请求均走此处。
 pub(crate) fn needs_server_tool_loop(req: &MessagesRequest) -> bool {
     if super::converter::tool_choice_is_none(req) {
         return false;
@@ -137,29 +169,152 @@ pub(crate) fn needs_server_tool_loop(req: &MessagesRequest) -> bool {
     })
 }
 
+/// 规范化域名过滤规则（剥离可选协议头、路径、端口与前导 `*.` / `.`）。
+fn normalize_domain_pattern(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let host_port = without_scheme.split('/').next().unwrap_or(without_scheme);
+    let host = host_port.split(':').next().unwrap_or(host_port);
+    let cleaned = host
+        .trim()
+        .trim_start_matches("*.")
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// 判断目标主机名是否命中域名模式（精确匹配或任意子域名匹配）。
+pub(crate) fn domain_matches_pattern(host: &str, pattern: &str) -> bool {
+    let Some(pat) = normalize_domain_pattern(pattern) else {
+        return false;
+    };
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host == pat {
+        return true;
+    }
+    host.len() > pat.len()
+        && host.ends_with(&pat)
+        && host.as_bytes()[host.len() - pat.len() - 1] == b'.'
+}
+
+/// 按 `allowed_domains` / `blocked_domains` 判定 URL 是否允许访问或保留。
+pub(crate) fn is_url_allowed_by_domain_policy(
+    raw_url: &str,
+    allowed_domains: Option<&[String]>,
+    blocked_domains: Option<&[String]>,
+) -> bool {
+    let has_allowed = allowed_domains
+        .is_some_and(|list| list.iter().any(|p| normalize_domain_pattern(p).is_some()));
+    let has_blocked = blocked_domains
+        .is_some_and(|list| list.iter().any(|p| normalize_domain_pattern(p).is_some()));
+    if !has_allowed && !has_blocked {
+        return true;
+    }
+
+    let candidate = if raw_url.contains("://") {
+        raw_url.trim().to_string()
+    } else {
+        format!("https://{}", raw_url.trim())
+    };
+    let Ok(parsed) = reqwest::Url::parse(&candidate) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+
+    if has_blocked
+        && blocked_domains
+            .into_iter()
+            .flatten()
+            .any(|pat| domain_matches_pattern(host, pat))
+    {
+        return false;
+    }
+    if has_allowed
+        && !allowed_domains
+            .into_iter()
+            .flatten()
+            .any(|pat| domain_matches_pattern(host, pat))
+    {
+        return false;
+    }
+    true
+}
+
+/// 按域名白名单/黑名单过滤搜索结果条目。
+pub(crate) fn filter_search_results_by_domain(
+    results: Option<WebSearchResults>,
+    allowed_domains: Option<&[String]>,
+    blocked_domains: Option<&[String]>,
+) -> Option<WebSearchResults> {
+    let mut results = results?;
+    if results.error.is_some() {
+        return Some(results);
+    }
+    results.results.retain(|item| {
+        is_url_allowed_by_domain_policy(&item.url, allowed_domains, blocked_domains)
+    });
+    results.total_results = Some(results.results.len() as i32);
+    Some(results)
+}
+
+/// 把 `user_location`、`allowed_domains`、`blocked_domains` 提示注入发给上游模型的 `web_search` 描述。
+pub(crate) fn enrich_web_search_description(
+    tool: &crate::anthropic::types::Tool,
+    mut base: String,
+) -> String {
+    if let Some(loc) = tool
+        .user_location
+        .as_ref()
+        .and_then(|u| u.summary())
+    {
+        base.push_str(&format!(
+            " The user's approximate location is {loc}; include location terms in the query when relevant."
+        ));
+    }
+    if let Some(allowed) = tool.allowed_domains.as_ref() {
+        let list: Vec<String> = allowed
+            .iter()
+            .filter_map(|d| normalize_domain_pattern(d))
+            .collect();
+        if !list.is_empty() {
+            base.push_str(&format!(
+                " Search results are restricted to these domains: {}.",
+                list.join(", ")
+            ));
+        }
+    }
+    if let Some(blocked) = tool.blocked_domains.as_ref() {
+        let list: Vec<String> = blocked
+            .iter()
+            .filter_map(|d| normalize_domain_pattern(d))
+            .collect();
+        if !list.is_empty() {
+            base.push_str(&format!(
+                " Search results exclude these domains: {}.",
+                list.join(", ")
+            ));
+        }
+    }
+    base
+}
+
 /// 从消息中提取搜索查询
 ///
 /// 读取最后一条 user 消息里的第一个文本块（多轮对话里要搜的是最新的问题，不是第一条），
 /// 并去除 "Perform a web search for the query: " 前缀
 pub fn extract_search_query(req: &MessagesRequest) -> Option<String> {
-    let last_user = req.messages.iter().rev().find(|m| m.role == "user")?;
-
-    // 提取文本内容
-    let text = match &last_user.content {
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Array(arr) => arr
-            .iter()
-            .find(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
-            .and_then(|b| b.get("text"))
-            .and_then(|t| t.as_str())?
-            .to_string(),
-        _ => return None,
-    };
-
-    // 去除前缀 "Perform a web search for the query: "
-    const PREFIX: &str = "Perform a web search for the query: ";
-    let query = if text.starts_with(PREFIX) {
-        text[PREFIX.len()..].to_string()
+    let text = extract_last_user_first_text(req)?;
+    let query = if let Some(rest) = text.strip_prefix(SUBAGENT_SEARCH_PREFIX) {
+        rest.to_string()
     } else {
         text
     };
@@ -570,10 +725,18 @@ pub async fn handle_websearch_request(
     // 2. 创建 MCP 请求
     let (tool_use_id, mcp_request) = create_mcp_request(&query);
 
-    // 3. 调用 Kiro MCP API
+    // 3. 调用 Kiro MCP API（并按工具声明的域名黑白名单过滤）
+    let ws_tool = payload
+        .tools
+        .as_ref()
+        .and_then(|ts| ts.iter().find(|t| is_native_web_search_tool(t)));
+    let allowed_domains = ws_tool.and_then(|t| t.allowed_domains.as_deref());
+    let blocked_domains = ws_tool.and_then(|t| t.blocked_domains.as_deref());
     let search_results =
         match finish_mcp_call(call_mcp_api(&provider, &mcp_request, None, group).await) {
-            Ok(results) => results,
+            Ok(results) => {
+                filter_search_results_by_domain(results, allowed_domains, blocked_domains)
+            }
             Err(response) => return (response, None),
         };
 
@@ -745,12 +908,14 @@ mod tests {
     fn test_has_web_search_tool_only_one() {
         use crate::anthropic::types::{Message, Tool};
 
-        let req = MessagesRequest {
+        // 常规用户问题（哪怕只有 1 个 web_search 工具）必须进入模型驱动的 agentic loop，
+        // 不能跳过大模型直接吐原始搜索列表。
+        let normal_req = MessagesRequest {
             model: "claude-sonnet-4".to_string(),
             max_tokens: 1024,
             messages: vec![Message {
                 role: "user".to_string(),
-                content: serde_json::json!("test"),
+                content: serde_json::json!("What is the weather in Tokyo today?"),
             }],
             stream: true,
             system: None,
@@ -761,15 +926,25 @@ mod tests {
                 input_schema: Default::default(),
                 max_uses: Some(8),
                 cache_control: None,
+                ..Default::default()
             }]),
             tool_choice: None,
             thinking: None,
             output_config: None,
             metadata: None,
             cache_control: None,
+            mcp_servers: None,
         };
+        assert!(!has_web_search_tool(&normal_req));
+        assert!(needs_server_tool_loop(&normal_req));
 
-        assert!(has_web_search_tool(&req));
+        // 显式携带 Claude Code 搜索子代理前缀时保留直连 MCP 快路径。
+        let mut subagent_req = normal_req;
+        subagent_req.messages = vec![Message {
+            role: "user".to_string(),
+            content: serde_json::json!("Perform a web search for the query: rust 1.92 release"),
+        }];
+        assert!(has_web_search_tool(&subagent_req));
     }
 
     #[test]
@@ -793,6 +968,7 @@ mod tests {
                     input_schema: Default::default(),
                     max_uses: Some(8),
                     cache_control: None,
+                    ..Default::default()
                 },
                 Tool {
                     tool_type: None,
@@ -801,6 +977,7 @@ mod tests {
                     input_schema: Default::default(),
                     max_uses: None,
                     cache_control: None,
+                    ..Default::default()
                 },
             ]),
             tool_choice: None,
@@ -808,6 +985,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: None,
+            mcp_servers: None,
         };
 
         // 多个工具时不应该被识别为纯 websearch 请求，但仍应进入内部循环
@@ -836,6 +1014,7 @@ mod tests {
                     input_schema: Default::default(),
                     max_uses: None,
                     cache_control: None,
+                    ..Default::default()
                 },
                 Tool {
                     tool_type: None,
@@ -844,6 +1023,7 @@ mod tests {
                     input_schema: Default::default(),
                     max_uses: None,
                     cache_control: None,
+                    ..Default::default()
                 },
             ]),
             tool_choice: None,
@@ -851,6 +1031,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: None,
+            mcp_servers: None,
         };
 
         // A regular client-defined tool can be named web_search, but only
@@ -881,6 +1062,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: None,
+            mcp_servers: None,
         };
 
         let query = extract_search_query(&req);
@@ -907,6 +1089,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: None,
+            mcp_servers: None,
         };
 
         let query = extract_search_query(&req);
@@ -1087,5 +1270,57 @@ mod tests {
                 (2, "text".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn domain_policy_matches_exact_and_subdomains_only() {
+        assert!(domain_matches_pattern("rust-lang.org", "rust-lang.org"));
+        assert!(domain_matches_pattern("doc.rust-lang.org", "rust-lang.org"));
+        assert!(domain_matches_pattern("a.b.rust-lang.org", "*.rust-lang.org"));
+        assert!(!domain_matches_pattern("fakerrust-lang.org", "rust-lang.org"));
+
+        let sample = Some(WebSearchResults {
+            results: vec![
+                WebSearchResult {
+                    title: "Rust Docs".to_string(),
+                    url: "https://doc.rust-lang.org/std/".to_string(),
+                    snippet: Some("std".to_string()),
+                    published_date: None,
+                    id: None,
+                    domain: None,
+                    max_verbatim_word_limit: None,
+                    public_domain: None,
+                },
+                WebSearchResult {
+                    title: "Other".to_string(),
+                    url: "https://example.org/post".to_string(),
+                    snippet: Some("other".to_string()),
+                    published_date: None,
+                    id: None,
+                    domain: None,
+                    max_verbatim_word_limit: None,
+                    public_domain: None,
+                },
+            ],
+            total_results: Some(2),
+            query: Some("rust".to_string()),
+            error: None,
+        });
+
+        let allowed = vec!["rust-lang.org".to_string()];
+        let filtered_allow =
+            filter_search_results_by_domain(None, Some(&allowed), None);
+        assert!(filtered_allow.is_none());
+
+        let results = WebSearchResults {
+            results: sample.unwrap().results,
+            total_results: Some(2),
+            query: Some("rust".to_string()),
+            error: None,
+        };
+        let only_rust =
+            filter_search_results_by_domain(Some(results), Some(&allowed), None).unwrap();
+        assert_eq!(only_rust.results.len(), 1);
+        assert_eq!(only_rust.results[0].url, "https://doc.rust-lang.org/std/");
     }
 }

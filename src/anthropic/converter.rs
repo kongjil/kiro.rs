@@ -1154,11 +1154,82 @@ pub fn convert_request_with_mode(
     )
 }
 
+pub(crate) fn validate_single_tool_capability(
+    idx: usize,
+    t: &super::types::Tool,
+) -> Result<(), String> {
+    if let Some(raw_type) = t.tool_type.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(kind) = super::typed_tools::unsupported_server_tool_type(raw_type) {
+            return Err(format!(
+                "tools.{idx}.type: server tool `{raw_type}` ({kind}) is not supported"
+            ));
+        }
+        let is_known = matches!(raw_type, "custom" | "function")
+            || super::websearch::is_native_web_search_tool(t)
+            || super::webfetch::is_native_web_fetch_tool(t)
+            || super::typed_tools::typed_tool_spec_for_tool(t).is_some();
+        if !is_known && !t.name.trim().is_empty() && t.input_schema.is_empty() {
+            return Err(format!(
+                "tools.{idx}.type: built-in tool type `{raw_type}` is not supported"
+            ));
+        }
+    }
+
+    if super::websearch::is_native_web_search_tool(t)
+        || super::webfetch::is_native_web_fetch_tool(t)
+    {
+        if let Some(max_uses) = t.max_uses
+            && max_uses <= 0
+        {
+            return Err(format!("tools.{idx}.max_uses: must be greater than 0"));
+        }
+        let has_allowed = t
+            .allowed_domains
+            .as_ref()
+            .is_some_and(|domains| domains.iter().any(|d| !d.trim().is_empty()));
+        let has_blocked = t
+            .blocked_domains
+            .as_ref()
+            .is_some_and(|domains| domains.iter().any(|d| !d.trim().is_empty()));
+        if has_allowed && has_blocked {
+            return Err(format!(
+                "tools.{idx}: cannot specify both allowed_domains and blocked_domains"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// 校验请求顶层与 `tools` 列表是否包含本网关不支持的官方服务端能力（如 `code_execution_*`、`mcp_servers`），
+/// 以及服务端工具配置项（`max_uses`、`allowed_domains` / `blocked_domains` 互斥）。
+pub(crate) fn validate_request_capabilities(req: &MessagesRequest) -> Result<(), String> {
+    if req
+        .mcp_servers
+        .as_ref()
+        .is_some_and(|servers| !servers.is_empty())
+    {
+        return Err("mcp_servers: remote MCP servers are not supported".to_string());
+    }
+    if let Some(tools) = req.tools.as_ref() {
+        for (idx, tool) in tools.iter().enumerate() {
+            validate_single_tool_capability(idx, tool)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn convert_request_with_purpose(
     req: &MessagesRequest,
     tool_compatibility_mode: ToolCompatibilityMode,
     purpose: ConversionPurpose,
 ) -> Result<ConversionResult, ConversionError> {
+    if purpose == ConversionPurpose::Generate
+        && let Err(reason) = validate_request_capabilities(req)
+    {
+        return Err(ConversionError::UnsupportedToolMapping(reason));
+    }
+
     // 1. 映射模型
     let model_id = map_model(&req.model).ok_or_else(|| {
         ConversionError::InvalidModel(
@@ -2991,7 +3062,10 @@ fn convert_tools_with_appendix(
     let mut aliases: Vec<(String, String)> = Vec::new();
     let mut overflow: Vec<ToolDocOverflow> = Vec::new();
 
-    for t in tools {
+    for (idx, t) in tools.iter().enumerate() {
+        validate_single_tool_capability(idx, t)
+            .map_err(ConversionError::UnsupportedToolMapping)?;
+
         // ClaudeCode 模式隐藏 Kiro 不支持的 fs_append。
         if is_claude_code_mode(mode) && t.name == "fs_append" {
             tracing::debug!("Claude Code 兼容模式隐藏 fs_append 工具");
@@ -3023,18 +3097,15 @@ fn convert_tools_with_appendix(
         // Anthropic 原生 web_search 工具不带 input_schema，混合工具循环里模型须按 `query`
         // 调用它，这里直接给出 Kiro 内置 web_search 的描述与 schema。
         let is_native_web_search = super::websearch::is_native_web_search_tool(t);
-        // bash / text_editor / computer 这类由客户端执行的 Anthropic 定义工具同样不带
+        // bash / text_editor / computer / memory 这类由客户端执行的 Anthropic 定义工具同样不带
         // schema；补上官方 schema，名字与参数名保持客户端原样。
-        let typed = t
-            .tool_type
-            .as_deref()
-            .and_then(super::typed_tools::typed_tool_spec);
+        let typed = super::typed_tools::typed_tool_spec_for_tool(t);
         // 原生 web_fetch 由代理自己抓取，和 web_search 一样需要给出可用 schema。
         let is_native_web_fetch = super::webfetch::is_native_web_fetch_tool(t);
 
         let description = if let Some(spec) = &typed {
             let body = if t.description.trim().is_empty() {
-                spec.description.to_string()
+                spec.description.clone()
             } else {
                 format!("{}\n\n{}", t.description.trim_end(), spec.description)
             };
@@ -3059,9 +3130,11 @@ fn convert_tools_with_appendix(
             let note = claude_code_tool_note(&mapped_name, &t.name, &renames, builtins);
             fit_tool_description(&mapped_name, body, Some(note), &mut overflow)
         } else if is_native_web_search {
-            kiro_builtin_tool_description(&mapped_name, &t.description)
+            let base = kiro_builtin_tool_description(&mapped_name, &t.description);
+            let body = super::websearch::enrich_web_search_description(t, base);
+            fit_tool_description(&mapped_name, body, None, &mut overflow)
         } else if is_native_web_fetch {
-            let body = if t.description.trim().is_empty() {
+            let base = if t.description.trim().is_empty() {
                 "Fetch a web page and return its contents as plain text. \
                  Use it when the user gives a URL, or after a search when the snippet is not enough."
                     .to_string()
@@ -3071,6 +3144,7 @@ fn convert_tools_with_appendix(
                     t.description.trim_end()
                 )
             };
+            let body = super::webfetch::enrich_web_fetch_description(t, base);
             fit_tool_description(&mapped_name, body, None, &mut overflow)
         } else {
             let description = t.description.clone();
@@ -3590,6 +3664,133 @@ fn merge_user_messages(
 /// 历史中单条搜索摘要保留的最大字符数，避免多轮回放把上下文撑爆。
 const HISTORY_SEARCH_SNIPPET_MAX_CHARS: usize = 500;
 
+/// 历史中单次网页抓取保留的最大字符数，兼顾多轮问答可读性与上下文预算。
+const HISTORY_FETCH_TEXT_MAX_CHARS: usize = 20_000;
+/// 历史中其它服务端工具（如混池带入的 `code_execution` / `mcp`）单块保留的最大字符数。
+const HISTORY_GENERIC_SERVER_RESULT_MAX_CHARS: usize = 4_000;
+
+fn truncate_history_text(s: &str, max_chars: usize) -> String {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => format!("{}...\n[content truncated in conversation history]", &s[..idx]),
+        None => s.to_string(),
+    }
+}
+
+/// 把历史里的 `web_fetch_tool_result` 渲染成模型可读的文本（兼容成功抓取与官方/旧版错误块）。
+fn render_web_fetch_tool_result(fallback_url: &str, content: Option<&serde_json::Value>) -> String {
+    let url_from_content = content
+        .and_then(|c| c.get("url"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let url = url_from_content.unwrap_or(fallback_url);
+    let subject = if url.is_empty() {
+        "Web fetch".to_string()
+    } else {
+        format!("Web fetch for \"{url}\"")
+    };
+
+    let Some(serde_json::Value::Object(obj)) = content else {
+        return format!("{subject} returned no content.");
+    };
+
+    let block_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if block_type == "web_fetch_tool_result_error" || obj.get("error_code").and_then(|v| v.as_str()).is_some() {
+        let code = obj
+            .get("error_code")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unavailable");
+        return format!("{subject} failed ({code}).");
+    }
+
+    let doc = obj.get("content");
+    let title = doc
+        .and_then(|d| d.get("title"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let body = doc
+        .and_then(|d| {
+            d.pointer("/source/data")
+                .and_then(|v| v.as_str())
+                .or_else(|| d.get("text").and_then(|v| v.as_str()))
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match (title, body) {
+        (Some(title), Some(text)) => format!(
+            "{subject} (title: \"{title}\") returned:\n{}",
+            truncate_history_text(text, HISTORY_FETCH_TEXT_MAX_CHARS)
+        ),
+        (None, Some(text)) => format!(
+            "{subject} returned:\n{}",
+            truncate_history_text(text, HISTORY_FETCH_TEXT_MAX_CHARS)
+        ),
+        _ => format!("{subject} returned empty content."),
+    }
+}
+
+/// 兜底把其它服务端工具结果块（如混池历史带入的 `code_execution_tool_result` / `mcp_tool_result`）
+/// 转成可读文本，避免跨渠道多轮对话静默丢失上下文。
+fn render_generic_server_tool_result(
+    block_type: &str,
+    target: &str,
+    content: Option<&serde_json::Value>,
+) -> Option<String> {
+    let content = content?;
+    let mut parts = Vec::new();
+    match content {
+        serde_json::Value::String(s) if !s.trim().is_empty() => parts.push(s.trim().to_string()),
+        serde_json::Value::Object(obj) => {
+            if let Some(code) = obj.get("error_code").and_then(|v| v.as_str()) {
+                parts.push(format!("error: {code}"));
+            }
+            for key in ["stdout", "stderr", "text", "output"] {
+                if let Some(val) = obj.get(key).and_then(|v| v.as_str()).map(str::trim)
+                    && !val.is_empty()
+                {
+                    parts.push(format!("{key}: {val}"));
+                }
+            }
+            if let Some(arr) = obj.get("content").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(t) = item.get("text").and_then(|v| v.as_str()).map(str::trim)
+                        && !t.is_empty()
+                    {
+                        parts.push(t.to_string());
+                    }
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                if let Some(t) = item.get("text").and_then(|v| v.as_str()).map(str::trim)
+                    && !t.is_empty()
+                {
+                    parts.push(t.to_string());
+                } else if let Some(name) = item.get("tool_name").and_then(|v| v.as_str()) {
+                    parts.push(format!("tool_reference: {name}"));
+                }
+            }
+        }
+        _ => {}
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let header = if target.is_empty() {
+        format!("[{block_type}]")
+    } else {
+        format!("[{block_type} ({target})]")
+    };
+    Some(format!(
+        "{header}\n{}",
+        truncate_history_text(&parts.join("\n"), HISTORY_GENERIC_SERVER_RESULT_MAX_CHARS)
+    ))
+}
+
 /// 真实 Anthropic 响应里的 `encrypted_content` 是不透明的 base64 密文，对模型没有意义；
 /// 本代理生成的是明文摘要。无空白、纯 base64 字符且较长的视为密文跳过。
 fn looks_like_encrypted_blob(s: &str) -> bool {
@@ -3765,18 +3966,21 @@ fn convert_assistant_message(
                                 );
                             }
                         }
-                        // 服务端 web_search 的调用与结果 Kiro 无对应结构；渲染成文本留在
-                        // assistant 内容里，否则下一轮模型看不到自己上一轮搜到的内容。
+                        // 服务端工具（web_search / web_fetch 等）的调用与结果在 Kiro 无对应结构；
+                        // 渲染成文本留在 assistant 内容里，否则下一轮模型看不到上一轮搜到或抓到的内容。
                         "server_tool_use" => {
                             if let Some(id) = block.id {
-                                let query = block
+                                let target = block
                                     .input
                                     .as_ref()
-                                    .and_then(|input| input.get("query"))
-                                    .and_then(|q| q.as_str())
+                                    .and_then(|input| {
+                                        ["query", "url", "pattern", "command"]
+                                            .iter()
+                                            .find_map(|key| input.get(*key).and_then(|v| v.as_str()))
+                                    })
                                     .unwrap_or_default()
                                     .to_string();
-                                server_queries.insert(id, query);
+                                server_queries.insert(id, target);
                             }
                         }
                         "web_search_tool_result" => {
@@ -3794,6 +3998,42 @@ fn convert_assistant_message(
                                 query,
                                 block.content.as_ref(),
                             ));
+                        }
+                        "web_fetch_tool_result" => {
+                            let url = block
+                                .tool_use_id
+                                .as_ref()
+                                .and_then(|id| server_queries.get(id))
+                                .map(String::as_str)
+                                .unwrap_or_default();
+                            if !text_run.is_empty() {
+                                segments.push(std::mem::take(&mut text_run));
+                            }
+                            segments.push(render_web_fetch_tool_result(
+                                url,
+                                block.content.as_ref(),
+                            ));
+                        }
+                        other
+                            if other.ends_with("_tool_result")
+                                || other == "mcp_tool_result" =>
+                        {
+                            let target = block
+                                .tool_use_id
+                                .as_ref()
+                                .and_then(|id| server_queries.get(id))
+                                .map(String::as_str)
+                                .unwrap_or_default();
+                            if let Some(rendered) = render_generic_server_tool_result(
+                                other,
+                                target,
+                                block.content.as_ref(),
+                            ) {
+                                if !text_run.is_empty() {
+                                    segments.push(std::mem::take(&mut text_run));
+                                }
+                                segments.push(rendered);
+                            }
                         }
                         _ => {}
                     }
@@ -4227,6 +4467,7 @@ mod tests {
             }),
             metadata: None,
             cache_control: None,
+            mcp_servers: None,
         }
     }
 
@@ -4717,6 +4958,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: None,
+            mcp_servers: None,
         };
         assert_eq!(determine_chat_trigger_type(&req), "MANUAL");
     }
@@ -4870,6 +5112,7 @@ mod tests {
             tool_type: None,
             max_uses: None,
             cache_control: None,
+            ..Default::default()
         }
     }
 
@@ -4969,6 +5212,7 @@ mod tests {
             input_schema: Default::default(),
             max_uses: None,
             cache_control: None,
+            ..Default::default()
         };
         let tools = Some(vec![
             typed("bash", "bash_20250124"),
@@ -5007,6 +5251,7 @@ mod tests {
             input_schema: Default::default(),
             max_uses: None,
             cache_control: None,
+            ..Default::default()
         };
         let tools = Some(vec![nameless, cc_tool("Write")]);
         let builtins = ClaudeCodeToolMapping::from_tools(&tools, ToolCompatibilityMode::Raw);
@@ -5067,6 +5312,7 @@ mod tests {
             input_schema: Default::default(),
             max_uses: Some(8),
             cache_control: None,
+            ..Default::default()
         };
         let (out, _) = cc_convert_tools(vec![cc_tool("Bash"), native]);
         let web = out
@@ -5386,6 +5632,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: None,
+            mcp_servers: None,
         };
         // convert_request 测试垫片默认 ClaudeCode 模式。
         let result = convert_request(&req).unwrap();
@@ -5409,6 +5656,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: None,
+            mcp_servers: None,
         }
     }
 
@@ -5637,12 +5885,14 @@ mod tests {
                 tool_type: None,
                 max_uses: None,
                 cache_control: None,
+                ..Default::default()
             }]),
             thinking: None,
             tool_choice: None,
             output_config: None,
             metadata: None,
             cache_control: None,
+            mcp_servers: None,
         };
 
         let result = convert_request(&req).unwrap();
@@ -5702,12 +5952,14 @@ mod tests {
                 tool_type: None,
                 max_uses: None,
                 cache_control: None,
+                ..Default::default()
             }]),
             thinking: None,
             tool_choice: None,
             output_config: None,
             metadata: None,
             cache_control: None,
+            mcp_servers: None,
         };
 
         let result = convert_request(&req).unwrap();
@@ -5891,6 +6143,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: None,
+            mcp_servers: None,
         };
 
         let result = convert_request(&req).unwrap();
@@ -5980,6 +6233,7 @@ mod tests {
                 ),
             }),
             cache_control: None,
+            mcp_servers: None,
         };
 
         let result = convert_request(&req).unwrap();
@@ -6027,6 +6281,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: None,
+            mcp_servers: None,
         };
 
         let result = convert_request(&req).unwrap();
@@ -6485,6 +6740,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: None,
+            mcp_servers: None,
         };
 
         let result = convert_request(&req);
@@ -6545,6 +6801,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: None,
+            mcp_servers: None,
         };
 
         let result = convert_request(&req).unwrap();
@@ -6599,6 +6856,7 @@ mod tests {
             output_config: None,
             metadata: None,
             cache_control: None,
+            mcp_servers: None,
         };
 
         let result = convert_request(&req).unwrap();
@@ -7992,5 +8250,219 @@ mod native_history_reasoning_tests {
             compute_thinking_match(Some("adaptive:high"), Some("output_config:high"), Some(rtm::NATIVE), 50, "interrupted"),
             None
         );
+    }
+
+    #[test]
+    fn history_replays_web_fetch_tool_result_and_errors() {
+        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "Fetch both docs"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "server_tool_use",
+                            "id": "srvtoolu_fetch_ok",
+                            "name": "web_fetch",
+                            "input": {"url": "https://docs.rs/tokio"}
+                        },
+                        {
+                            "type": "web_fetch_tool_result",
+                            "tool_use_id": "srvtoolu_fetch_ok",
+                            "content": {
+                                "type": "web_fetch_result",
+                                "url": "https://docs.rs/tokio",
+                                "content": {
+                                    "type": "document",
+                                    "title": "Tokio Runtime",
+                                    "source": {
+                                        "type": "text",
+                                        "media_type": "text/plain",
+                                        "data": "Tokio is an asynchronous runtime for Rust."
+                                    }
+                                }
+                            }
+                        },
+                        {
+                            "type": "server_tool_use",
+                            "id": "srvtoolu_fetch_err",
+                            "name": "web_fetch",
+                            "input": {"url": "https://blocked.example.com/secret"}
+                        },
+                        {
+                            "type": "web_fetch_tool_result",
+                            "tool_use_id": "srvtoolu_fetch_err",
+                            "content": {
+                                "type": "web_fetch_tool_result_error",
+                                "error_code": "url_not_allowed"
+                            }
+                        },
+                        {"type": "text", "text": "Fetched one page."}
+                    ]
+                },
+                {"role": "user", "content": "What did the page say?"}
+            ]
+        }))
+        .unwrap();
+
+        let converted = convert_request(&req).expect("should convert multi-turn web_fetch history");
+        let assistant_texts: Vec<&str> = converted
+            .conversation_state
+            .history
+            .iter()
+            .filter_map(|m| match m {
+                Message::Assistant(a) => Some(a.assistant_response_message.content.as_str()),
+                _ => None,
+            })
+            .collect();
+        let joined = assistant_texts.join("\n---\n");
+        assert!(
+            joined.contains("https://docs.rs/tokio")
+                && joined.contains("Tokio Runtime")
+                && joined.contains("Tokio is an asynchronous runtime for Rust."),
+            "missing fetched body in history: {joined}"
+        );
+        assert!(
+            joined.contains("https://blocked.example.com/secret")
+                && joined.contains("url_not_allowed"),
+            "missing fetch error context in history: {joined}"
+        );
+    }
+
+    #[test]
+    fn memory_and_configured_computer_and_text_editor_tools_get_official_schemas() {
+        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "tools": [
+                {"type": "memory_20250818", "name": "memory"},
+                {
+                    "type": "computer_20251124",
+                    "name": "computer",
+                    "display_width_px": 1440,
+                    "display_height_px": 900,
+                    "display_number": 2,
+                    "enable_zoom": true
+                },
+                {
+                    "type": "text_editor_20250728",
+                    "name": "str_replace_based_edit_tool",
+                    "max_characters": 8000
+                },
+                {
+                    "type": "web_search_20250305",
+                    "name": "web_search",
+                    "allowed_domains": ["rust-lang.org"],
+                    "user_location": {
+                        "type": "approximate",
+                        "city": "Tokyo",
+                        "country": "JP",
+                        "timezone": "Asia/Tokyo"
+                    }
+                }
+            ],
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+
+        let converted =
+            convert_request_with_mode(&req, ToolCompatibilityMode::ClaudeCode).unwrap();
+        let tools = converted
+            .conversation_state
+            .current_message
+            .user_input_message
+            .user_input_message_context
+            .tools;
+        assert_eq!(tools.len(), 4);
+
+        let memory = tools
+            .iter()
+            .find(|t| t.tool_specification.name == "memory")
+            .expect("memory tool");
+        let mem_schema = &memory.tool_specification.input_schema.json;
+        assert!(mem_schema["properties"]["insert_text"].is_object());
+        assert!(mem_schema["properties"]["old_path"].is_object());
+
+        let computer = tools
+            .iter()
+            .find(|t| t.tool_specification.name == "computer")
+            .expect("computer tool");
+        assert!(computer.tool_specification.description.contains("1440x900"));
+        assert!(computer.tool_specification.description.contains("display #2"));
+        let comp_schema = &computer.tool_specification.input_schema.json;
+        assert!(comp_schema["properties"]["region"].is_object());
+
+        let editor = tools
+            .iter()
+            .find(|t| t.tool_specification.name == "str_replace_based_edit_tool")
+            .expect("editor tool");
+        assert!(editor.tool_specification.description.contains("8000"));
+
+        let ws = tools
+            .iter()
+            .find(|t| t.tool_specification.name == "web_search")
+            .expect("web_search tool");
+        assert!(ws.tool_specification.description.contains("Tokyo, JP (Asia/Tokyo)"));
+        assert!(ws.tool_specification.description.contains("rust-lang.org"));
+    }
+
+    #[test]
+    fn unsupported_server_tools_and_conflicting_domain_filters_are_rejected() {
+        for bad_payload in [
+            serde_json::json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 256,
+                "tools": [{"type": "code_execution_20250825", "name": "code_execution"}],
+                "messages": [{"role": "user", "content": "run python"}]
+            }),
+            serde_json::json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 256,
+                "tools": [{"type": "tool_search_tool_bm25_20251119", "name": "tool_search_tool_bm25"}],
+                "messages": [{"role": "user", "content": "find tools"}]
+            }),
+            serde_json::json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 256,
+                "tools": [{"type": "advisor_20260301", "name": "advisor"}],
+                "messages": [{"role": "user", "content": "advise"}]
+            }),
+            serde_json::json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 256,
+                "mcp_servers": [{"type": "url", "name": "ext", "url": "https://mcp.example.com/sse"}],
+                "messages": [{"role": "user", "content": "use remote mcp"}]
+            }),
+            serde_json::json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 256,
+                "tools": [{
+                    "type": "web_search_20250305",
+                    "name": "web_search",
+                    "allowed_domains": ["a.com"],
+                    "blocked_domains": ["b.com"]
+                }],
+                "messages": [{"role": "user", "content": "search"}]
+            }),
+            serde_json::json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 256,
+                "tools": [{
+                    "type": "web_fetch_20250910",
+                    "name": "web_fetch",
+                    "max_uses": 0
+                }],
+                "messages": [{"role": "user", "content": "fetch"}]
+            }),
+        ] {
+            let req: MessagesRequest = serde_json::from_value(bad_payload.clone()).unwrap();
+            let err = convert_request(&req).expect_err(&format!("expected 400 error for {bad_payload}"));
+            assert!(
+                matches!(err, ConversionError::UnsupportedToolMapping(_)),
+                "unexpected error variant: {err:?}"
+            );
+        }
     }
 }
