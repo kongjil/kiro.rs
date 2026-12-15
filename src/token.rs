@@ -31,6 +31,8 @@ pub struct CountTokensConfig {
 
 /// 全局配置存储
 static COUNT_TOKENS_CONFIG: OnceLock<CountTokensConfig> = OnceLock::new();
+/// 复用的远程 count_tokens HTTP 客户端（避免每次调用重建 TLS 根证书与连接池）
+static COUNT_TOKENS_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
 /// 初始化 count_tokens 配置
 ///
@@ -117,17 +119,40 @@ pub(crate) fn count_all_tokens_ref(
             let sys_owned = system.map(|s| s.to_vec());
             let msgs_owned = messages.to_vec();
             let tools_owned = tools.map(|t| t.to_vec());
-            // 尝试调用远程 API
-            let result = tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(call_remote_count_tokens(
-                    api_url,
-                    config,
-                    model.to_string(),
-                    &sys_owned,
-                    &msgs_owned,
-                    &tools_owned,
-                ))
-            });
+            // 尝试调用远程 API（兼容 MultiThread 与 CurrentThread 运行时，绝不触发 block_in_place Panic）
+            let result = match tokio::runtime::Handle::try_current() {
+                Ok(handle)
+                    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+                {
+                    tokio::task::block_in_place(|| {
+                        handle.block_on(call_remote_count_tokens(
+                            api_url,
+                            config,
+                            model.to_string(),
+                            &sys_owned,
+                            &msgs_owned,
+                            &tools_owned,
+                        ))
+                    })
+                }
+                _ => std::thread::scope(|s| {
+                    s.spawn(|| {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()?;
+                        rt.block_on(call_remote_count_tokens(
+                            api_url,
+                            config,
+                            model.to_string(),
+                            &sys_owned,
+                            &msgs_owned,
+                            &tools_owned,
+                        ))
+                    })
+                    .join()
+                    .unwrap_or_else(|_| Err("count_tokens 辅助线程异常退出".into()))
+                }),
+            };
 
             match result {
                 Ok(tokens) => {
@@ -166,7 +191,14 @@ async fn call_remote_count_tokens(
     messages: &Vec<Message>,
     tools: &Option<Vec<Tool>>,
 ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-    let client = build_client(config.proxy.as_ref(), 300, config.tls_backend)?;
+    let client = match COUNT_TOKENS_CLIENT.get() {
+        Some(cached) => cached.clone(),
+        None => {
+            let built = build_client(config.proxy.as_ref(), 300, config.tls_backend)?;
+            let _ = COUNT_TOKENS_CLIENT.set(built.clone());
+            built
+        }
+    };
 
     // 构建请求体
     let request = CountTokensRequest {

@@ -549,17 +549,10 @@ impl UsageAggregator {
         };
         let local = dt.with_timezone(&Local);
 
-        // 小时桶起始：当地小时整点 → 转回 UTC unix 秒
-        let hour_start = Local
-            .with_ymd_and_hms(local.year(), local.month(), local.day(), local.hour(), 0, 0)
-            .single();
+        // 小时桶起始：当地小时整点 → 转回 UTC unix 秒（直接算术下取整，避免 DST 重叠时段回退为 0）
+        let hour_ts = floor_to_hour_epoch(&local);
         // 天桶起始：本地 0 点 → 转回 UTC unix 秒
-        let day_start = Local
-            .with_ymd_and_hms(local.year(), local.month(), local.day(), 0, 0, 0)
-            .single();
-
-        let hour_ts = hour_start.map(|d| d.timestamp()).unwrap_or(0);
-        let day_ts = day_start.map(|d| d.timestamp()).unwrap_or(0);
+        let day_ts = floor_to_day_epoch(&local);
 
         let mut inner = self.inner.write();
 
@@ -809,18 +802,8 @@ impl UsageAggregator {
     /// 概览（今日 + 最近 7 天）
     pub fn overview(&self, view: StatsView) -> OverviewStats {
         let inner = self.inner.read();
-        let today_start = Local
-            .with_ymd_and_hms(
-                Local::now().year(),
-                Local::now().month(),
-                Local::now().day(),
-                0,
-                0,
-                0,
-            )
-            .single()
-            .map(|d| d.timestamp())
-            .unwrap_or(0);
+        let now_local = Local::now();
+        let today_start = floor_to_day_epoch(&now_local);
 
         let mut today = BucketStats::default();
         for b in inner.hour_buckets.iter().filter(|b| b.ts >= today_start) {
@@ -947,6 +930,19 @@ fn stats_for_key(bucket: &BucketEntry, key_id: Option<u64>) -> BucketStats {
         Some(id) => bucket.by_key.get(&id).copied().unwrap_or_default(),
         None => bucket.overall,
     }
+}
+
+fn floor_to_hour_epoch<Tz: TimeZone>(dt: &DateTime<Tz>) -> i64 {
+    dt.timestamp() - (dt.minute() as i64) * 60 - (dt.second() as i64)
+}
+
+fn floor_to_day_epoch(dt: &DateTime<Local>) -> i64 {
+    let mapped = Local.with_ymd_and_hms(dt.year(), dt.month(), dt.day(), 0, 0, 0);
+    mapped
+        .earliest()
+        .or_else(|| mapped.latest())
+        .map(|d| d.timestamp())
+        .unwrap_or_else(|| floor_to_hour_epoch(dt) - (dt.hour() as i64) * 3600)
 }
 
 fn ts_to_rfc3339(ts: i64) -> String {
@@ -1571,5 +1567,21 @@ mod tests {
         agg.ingest(&rec);
         let ov = agg.overview(StatsView::Billed);
         assert_eq!(ov.today_errors, 1);
+    }
+
+    #[test]
+    fn floor_to_hour_epoch_preserves_distinct_dst_fallback_hours() {
+        // 模拟夏令时回拨日重叠的本地 01:30（UTC-4 与 UTC-5），不应塌缩为 0，且相差 3600 秒
+        let first_0130 = DateTime::parse_from_rfc3339("2026-11-01T01:30:45-04:00").unwrap();
+        let second_0130 = DateTime::parse_from_rfc3339("2026-11-01T01:30:45-05:00").unwrap();
+
+        let h1 = floor_to_hour_epoch(&first_0130);
+        let h2 = floor_to_hour_epoch(&second_0130);
+
+        assert_ne!(h1, 0);
+        assert_ne!(h2, 0);
+        assert_eq!(h1, DateTime::parse_from_rfc3339("2026-11-01T01:00:00-04:00").unwrap().timestamp());
+        assert_eq!(h2, DateTime::parse_from_rfc3339("2026-11-01T01:00:00-05:00").unwrap().timestamp());
+        assert_eq!(h2 - h1, 3600);
     }
 }

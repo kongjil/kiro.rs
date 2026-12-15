@@ -335,9 +335,7 @@ pub fn verify_thinking_signature(signature: &str, thinking_text: &str) -> Thinki
     let trimmed = signature.trim();
     if trimmed.is_empty() || trimmed != signature {
         // 首尾空白或空串均为非法签名
-        if trimmed.is_empty() {
-            return ThinkingSignatureStatus::Malformed;
-        }
+        return ThinkingSignatureStatus::Malformed;
     }
     if trimmed == super::stream::THINKING_SIGNATURE_PLACEHOLDER {
         return ThinkingSignatureStatus::Malformed;

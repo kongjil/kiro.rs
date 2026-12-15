@@ -30,7 +30,7 @@ use super::handlers::post_messages_with_native_reasoning;
 use super::middleware::{AppState, KeyContext};
 use super::stream::REFUSAL_STOP_REASON;
 use super::types::{
-    CacheControl, Message, MessagesRequest, Metadata, OutputConfig, SystemMessage, Tool,
+    CacheControl, Message, MessagesRequest, Metadata, OutputConfig, SystemMessage, Thinking, Tool,
 };
 
 /// 读取内部响应体时的上限（64MB，与请求体上限对齐）
@@ -115,10 +115,13 @@ pub(super) fn resolve_session_metadata(
 /// `POST /v1/chat/completions`
 pub async fn post_chat_completions(
     State(state): State<AppState>,
-    Extension(key_ctx): Extension<KeyContext>,
+    Extension(mut key_ctx): Extension<KeyContext>,
     headers: HeaderMap,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Response {
+    key_ctx.polarity_already_applied |=
+        super::middleware::headers_indicate_polarity_applied(&headers);
+    let hide_credits = key_ctx.hide_credit_fields;
     let want_stream = req.stream;
     let reasoning_explicitly_disabled = req
         .reasoning_effort
@@ -177,7 +180,7 @@ pub async fn post_chat_completions(
     let status = inner.status();
     let retry_after = inner.headers().get(header::RETRY_AFTER).cloned();
     if status.is_success() && want_stream {
-        let mut resp = chat_streaming_response(inner.into_body(), model);
+        let mut resp = chat_streaming_response_with_options(inner.into_body(), model, hide_credits);
         attach_trace(&mut resp);
         return resp;
     }
@@ -224,7 +227,7 @@ pub async fn post_chat_completions(
     // 3. Anthropic -> OpenAI 响应翻译
     let parsed = parse_anthropic_message(&anthropic, &model);
 
-    let body = build_completion_json(&parsed);
+    let body = build_completion_json_with_options(&parsed, hide_credits);
     let mut resp = (StatusCode::OK, Json(body)).into_response();
     attach_trace(&mut resp);
     resp
@@ -412,6 +415,10 @@ fn openai_to_anthropic(
 
     let tools = req.tools.as_ref().map(|ts| convert_tools(ts));
     let tool_choice = req.tool_choice.as_ref().and_then(convert_tool_choice);
+    let thinking = req
+        .reasoning_effort
+        .as_deref()
+        .and_then(thinking_from_effort);
     let output_config = req
         .reasoning_effort
         .filter(|e| !e.trim().is_empty())
@@ -432,12 +439,33 @@ fn openai_to_anthropic(
         },
         tools,
         tool_choice,
-        thinking: None,
+        thinking,
         output_config,
         metadata,
         cache_control: top_cache_control,
         mcp_servers: None,
         stop_sequences: None,
+    })
+}
+
+/// 按 `reasoning_effort` / `reasoning.effort` 映射 Anthropic `Thinking` 预算。
+/// 显式 `"none"`（不区分大小写）或空字符串时返回 `None`，避免把关闭思考错误翻译成启用思考。
+pub(super) fn thinking_from_effort(effort: &str) -> Option<Thinking> {
+    let trimmed = effort.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let budget_tokens = match trimmed.to_ascii_lowercase().as_str() {
+        "minimal" => 2_048,
+        "low" => 4_096,
+        "medium" => 10_000,
+        "high" => 20_000,
+        "xhigh" | "max" => 32_000,
+        _ => 20_000,
+    };
+    Some(Thinking {
+        thinking_type: "enabled".to_string(),
+        budget_tokens,
     })
 }
 
@@ -532,12 +560,31 @@ pub(super) fn collect_text_strings(content: Option<&Value>) -> Vec<String> {
     out
 }
 
-/// 把 OpenAI image_url（仅支持 data: URL）转成 Anthropic image block
+/// 把 OpenAI image_url（支持 http(s):// 直链与 data: base64 URL）转成 Anthropic image block
 fn image_block(part: &Value) -> Option<Value> {
-    let url = part
-        .get("image_url")
-        .and_then(|iu| iu.get("url"))
-        .and_then(|v| v.as_str())?;
+    let iu = part.get("image_url")?;
+    let raw_url = iu
+        .get("url")
+        .and_then(|v| v.as_str())
+        .or_else(|| iu.as_str())?;
+    let url = raw_url.trim();
+    if url
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+        || url
+            .get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    {
+        return Some(json!({
+            "type": "image",
+            "source": {
+                "type": "url",
+                "media_type": "",
+                "data": "",
+                "url": url,
+            }
+        }));
+    }
     let rest = url.strip_prefix("data:")?;
     let (media_type, data) = rest.split_once(";base64,")?;
     Some(json!({
@@ -788,7 +835,12 @@ fn new_id() -> String {
     format!("chatcmpl-{}", Uuid::new_v4().to_string().replace('-', ""))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn build_completion_json(p: &ParsedResponse) -> Value {
+    build_completion_json_with_options(p, false)
+}
+
+fn build_completion_json_with_options(p: &ParsedResponse, hide_credit_fields: bool) -> Value {
     let content: Value = if p.text.is_empty() && !p.tool_calls.is_empty() {
         Value::Null
     } else {
@@ -796,6 +848,9 @@ fn build_completion_json(p: &ParsedResponse) -> Value {
     };
 
     let mut message = json!({ "role": "assistant", "content": content });
+    if !p.thinking.is_empty() {
+        message["reasoning_content"] = Value::String(p.thinking.clone());
+    }
     if !p.tool_calls.is_empty() {
         message["tool_calls"] = Value::Array(p.tool_calls.clone());
     }
@@ -810,7 +865,7 @@ fn build_completion_json(p: &ParsedResponse) -> Value {
             "message": message,
             "finish_reason": p.finish_reason,
         }],
-        "usage": build_usage_json(p),
+        "usage": build_usage_json_with_options(p, hide_credit_fields),
     })
 }
 
@@ -919,7 +974,26 @@ impl ChatStreamContext {
     }
 }
 
+fn strip_credit_fields_from_sse_data(data: &mut Value) {
+    for ptr in ["/usage", "/message/usage"] {
+        if let Some(usage) = data.pointer_mut(ptr).and_then(Value::as_object_mut) {
+            usage.remove("credit_usage");
+            usage.remove("credit_unit");
+            usage.remove("credit_unit_plural");
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn chat_streaming_response(body: Body, model: String) -> Response {
+    chat_streaming_response_with_options(body, model, false)
+}
+
+fn chat_streaming_response_with_options(
+    body: Body,
+    model: String,
+    hide_credit_fields: bool,
+) -> Response {
     let context = ChatStreamContext {
         id: new_id(),
         created: now_ts(),
@@ -936,7 +1010,7 @@ fn chat_streaming_response(body: Body, model: String) -> Response {
             context,
             std::collections::VecDeque::new(),
         ),
-        |(mut body, mut buffer, mut context, mut pending)| async move {
+        move |(mut body, mut buffer, mut context, mut pending)| async move {
             loop {
                 if let Some(chunk) = pending.pop_front() {
                     return Some((
@@ -955,7 +1029,10 @@ fn chat_streaming_response(body: Body, model: String) -> Response {
                                 break;
                             }
                             match super::responses::parse_sse_frame(&frame) {
-                                Ok(Some((event, data))) => {
+                                Ok(Some((event, mut data))) => {
+                                    if hide_credit_fields {
+                                        strip_credit_fields_from_sse_data(&mut data);
+                                    }
                                     pending.extend(context.handle(&event, data))
                                 }
                                 Ok(None) => {}
@@ -987,6 +1064,10 @@ fn chat_streaming_response(body: Body, model: String) -> Response {
 /// `prompt_tokens_details.cached_tokens` 是 OpenAI 口径的缓存命中量，下游
 /// （new-api / sub2api 等）据此按缓存价计费；`prompt_tokens` 已包含它。
 fn build_usage_json(p: &ParsedResponse) -> Value {
+    build_usage_json_with_options(p, false)
+}
+
+fn build_usage_json_with_options(p: &ParsedResponse, hide_credit_fields: bool) -> Value {
     let mut usage = json!({
         "prompt_tokens": p.prompt_tokens,
         "completion_tokens": p.completion_tokens,
@@ -995,14 +1076,16 @@ fn build_usage_json(p: &ParsedResponse) -> Value {
             "cached_tokens": p.cached_tokens,
         },
     });
-    if let Some(credit_usage) = p.credit_usage {
-        usage["credit_usage"] = json!(credit_usage);
-    }
-    if let Some(credit_unit) = &p.credit_unit {
-        usage["credit_unit"] = json!(credit_unit);
-    }
-    if let Some(credit_unit_plural) = &p.credit_unit_plural {
-        usage["credit_unit_plural"] = json!(credit_unit_plural);
+    if !hide_credit_fields {
+        if let Some(credit_usage) = p.credit_usage {
+            usage["credit_usage"] = json!(credit_usage);
+        }
+        if let Some(credit_unit) = &p.credit_unit {
+            usage["credit_unit"] = json!(credit_unit);
+        }
+        if let Some(credit_unit_plural) = &p.credit_unit_plural {
+            usage["credit_unit_plural"] = json!(credit_unit_plural);
+        }
     }
     usage
 }
@@ -1560,5 +1643,101 @@ mod tests {
         p.cached_tokens = 80;
         let usage = build_usage_json(&p);
         assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 80);
+    }
+
+    #[test]
+    fn reasoning_effort_sets_thinking_unless_none() {
+        let req_high: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{"role": "user", "content": "think"}],
+            "reasoning_effort": "high"
+        }))
+        .unwrap();
+        let anth_high = openai_to_anthropic(req_high, None).unwrap();
+        let thinking = anth_high.thinking.expect("thinking should be enabled");
+        assert_eq!(thinking.thinking_type, "enabled");
+        assert_eq!(thinking.budget_tokens, 20_000);
+        assert_eq!(anth_high.output_config.unwrap().effort, "high");
+
+        let req_none: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{"role": "user", "content": "fast"}],
+            "reasoning_effort": "None"
+        }))
+        .unwrap();
+        let anth_none = openai_to_anthropic(req_none, None).unwrap();
+        assert!(anth_none.thinking.is_none());
+        assert_eq!(anth_none.output_config.unwrap().effort, "None");
+    }
+
+    #[test]
+    fn build_completion_includes_non_stream_reasoning_content() {
+        let mut p = base_parsed();
+        p.thinking = "step by step reasoning".to_string();
+        let out = build_completion_json(&p);
+        assert_eq!(
+            out["choices"][0]["message"]["reasoning_content"],
+            json!("step by step reasoning")
+        );
+
+        let no_thinking = base_parsed();
+        let out_plain = build_completion_json(&no_thinking);
+        assert!(
+            out_plain["choices"][0]["message"]
+                .get("reasoning_content")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn image_url_supports_http_and_https_urls() {
+        let req: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "what is this?"},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/photo.png"}},
+                    {"type": "image_url", "image_url": {"url": "http://example.com/chart.jpg"}}
+                ]
+            }]
+        }))
+        .unwrap();
+        let anth = openai_to_anthropic(req, None).unwrap();
+        let blocks = anth.messages[0].content.as_array().unwrap();
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["source"]["type"], "url");
+        assert_eq!(blocks[1]["source"]["url"], "https://example.com/photo.png");
+        assert_eq!(blocks[2]["source"]["type"], "url");
+        assert_eq!(blocks[2]["source"]["url"], "http://example.com/chart.jpg");
+    }
+
+    #[tokio::test]
+    async fn hide_credit_fields_omits_credits_from_json_and_sse() {
+        let mut p = base_parsed();
+        p.credit_usage = Some(0.42);
+        p.credit_unit = Some("credit".to_string());
+        p.credit_unit_plural = Some("credits".to_string());
+
+        let hidden = build_completion_json_with_options(&p, true);
+        assert!(hidden["usage"].get("credit_usage").is_none());
+        assert!(hidden["usage"].get("credit_unit").is_none());
+        assert!(hidden["usage"].get("credit_unit_plural").is_none());
+        assert_eq!(hidden["usage"]["prompt_tokens"], json!(7));
+
+        let sse_input = stream::iter([Ok::<Bytes, std::convert::Infallible>(Bytes::from_static(
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n\
+              event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3,\"credit_usage\":0.42,\"credit_unit\":\"credit\",\"credit_unit_plural\":\"credits\"}}\n\n\
+              event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        ))]);
+        let resp =
+            chat_streaming_response_with_options(Body::from_stream(sse_input), "gpt-5.6-sol".into(), true);
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(!text.contains("credit_usage"), "{text}");
+        assert!(!text.contains("credit_unit"), "{text}");
+        assert!(text.contains("\"prompt_tokens\":5"), "{text}");
+        assert!(text.contains("\"completion_tokens\":3"), "{text}");
     }
 }

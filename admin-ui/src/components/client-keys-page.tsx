@@ -210,6 +210,24 @@ export function ClientKeysPage() {
   const [editBillingMode, setEditBillingMode] = useState<ClientKeyBillingMode>('credits')
   const [editMaxCalls, setEditMaxCalls] = useState('')
 
+  const resetCreateDraft = () => {
+    setCreateName('')
+    setCreateDesc('')
+    setCreateGroups(['default'])
+    setCreateMaxCredits('')
+    setCreateBillingMode('credits')
+    setCreateMaxCalls('')
+    setCreateBilling(emptyBillingDraft())
+    setCreateSellMultiplier('1')
+    setCreateHideCreditFields(false)
+    setCreateIdentityShield('inherit')
+  }
+
+  const closeCreateModal = () => {
+    setCreateOpen(false)
+    resetCreateDraft()
+  }
+
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault()
     const name = createName.trim()
@@ -248,17 +266,7 @@ export function ClientKeysPage() {
         identityShield: createIdentityShield === 'inherit' ? undefined : createIdentityShield === 'on',
       })
       setCreatedKey(res)
-      setCreateOpen(false)
-      setCreateName('')
-      setCreateDesc('')
-      setCreateGroups(['default'])
-      setCreateMaxCredits('')
-      setCreateBillingMode('credits')
-      setCreateMaxCalls('')
-      setCreateBilling(emptyBillingDraft())
-      setCreateSellMultiplier('1')
-      setCreateHideCreditFields(false)
-      setCreateIdentityShield('inherit')
+      closeCreateModal()
       setShowCreatedPlain(true)
     } catch (err) {
       toast.error('创建失败：' + extractErrorMessage(err))
@@ -277,6 +285,12 @@ export function ClientKeysPage() {
       return
     try {
       await deleteKey.mutateAsync(item.id)
+      setSelectedIds((prev) => {
+        if (!prev.has(item.id)) return prev
+        const next = new Set(prev)
+        next.delete(item.id)
+        return next
+      })
       toast.success(`已删除 Key #${item.id}`)
     } catch (err) {
       toast.error('删除失败：' + extractErrorMessage(err))
@@ -353,6 +367,11 @@ export function ClientKeysPage() {
   const handleEditSave = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!editTarget) return
+    const trimmedName = editName.trim()
+    if (!trimmedName) {
+      toast.error('请填写名称')
+      return
+    }
     const maxCredits = editBillingMode === 'credits' ? parseMaxCreditsInput(editMaxCredits) : (editTarget.maxCredits ?? null)
     if (maxCredits === 'invalid') {
       toast.error('积分上限必须是非负数')
@@ -377,7 +396,7 @@ export function ClientKeysPage() {
       await updateKey.mutateAsync({
         id: editTarget.id,
         req: {
-          name: editName.trim(),
+          name: trimmedName,
           description: editDesc.trim(),
           groups: editGroups,
           billingMode: editBillingMode,
@@ -436,9 +455,9 @@ export function ClientKeysPage() {
     }
     if (groupFilter) {
       if (groupFilter === '__none__') {
-        list = list.filter((k) => !k.group && !k.groups?.length)
+        list = list.filter((k) => !(k.groups ?? []).some((g) => g !== 'default'))
       } else {
-        list = list.filter((k) => k.group === groupFilter || k.groups?.includes(groupFilter))
+        list = list.filter((k) => (k.groups ?? []).includes(groupFilter))
       }
     }
     const dir = sortDir === 'asc' ? 1 : -1
@@ -767,7 +786,13 @@ export function ClientKeysPage() {
               <RefreshCw className={`h-3.5 w-3.5 ${isFetching ? 'animate-spin' : ''}`} />
               刷新
             </Button>
-            <Button onClick={() => setCreateOpen(true)} size="sm">
+            <Button
+              onClick={() => {
+                resetCreateDraft()
+                setCreateOpen(true)
+              }}
+              size="sm"
+            >
               <Plus className="h-3.5 w-3.5" />
               新建 Key
             </Button>
@@ -984,7 +1009,14 @@ export function ClientKeysPage() {
 
       {/* 新建对话框 */}
       {createOpen && (
-        <Dialog open={createOpen} onOpenChange={(o) => !createKey.isPending && setCreateOpen(o)}>
+        <Dialog
+          open={createOpen}
+          onOpenChange={(o) => {
+            if (createKey.isPending) return
+            if (!o) closeCreateModal()
+            else setCreateOpen(true)
+          }}
+        >
           <DialogContent className="sm:max-w-md">
             <DialogHeader>
               <DialogTitle>新建客户端 Key</DialogTitle>
@@ -1078,7 +1110,7 @@ export function ClientKeysPage() {
                 </Select>
               </div>
               <DialogFooter>
-                <Button type="button" variant="outline" onClick={() => setCreateOpen(false)} disabled={createKey.isPending}>
+                <Button type="button" variant="outline" onClick={closeCreateModal} disabled={createKey.isPending}>
                   取消
                 </Button>
                 <Button type="submit" disabled={createKey.isPending || !createName.trim()}>
@@ -1229,7 +1261,7 @@ export function ClientKeysPage() {
               </div>
               <DialogFooter>
                 <Button type="button" variant="outline" onClick={() => setEditOpen(false)} disabled={updateKey.isPending || setMaxCredits.isPending}>取消</Button>
-                <Button type="submit" disabled={updateKey.isPending || setMaxCredits.isPending}>
+                <Button type="submit" disabled={updateKey.isPending || setMaxCredits.isPending || !editName.trim()}>
                   {updateKey.isPending || setMaxCredits.isPending ? '保存中…' : '保存'}
                 </Button>
               </DialogFooter>

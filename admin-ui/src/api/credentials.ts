@@ -101,29 +101,58 @@ export async function setCredentialMetadataSchema(
 
 // ============ KAM 导出 ============
 
-/** KAM 导出账号（KAM 1.8.3+ 平铺格式） */
-export interface KamExportAccount {
-  email?: string
-  nickname?: string
-  idp?: string
-  provider?: string
-  status?: string
-  authMethod?: string
-  region?: string
-  startUrl?: string
+export interface KamExportCredentials {
+  accessToken: string
+  csrfToken: string
+  refreshToken?: string
   clientId?: string
   clientSecret?: string
-  refreshToken?: string
-  accessToken?: string
-  profileArn?: string
-  expiresAt?: string
+  region?: string
+  startUrl?: string
+  tokenEndpoint?: string
+  issuerUrl?: string
+  scopes?: string
+  expiresAt: number
+  authMethod?: string
+  provider?: string
+}
+
+export interface KamExportSubscription {
+  type: string
+  title?: string | null
+}
+
+export interface KamExportUsage {
+  current: number
+  limit: number
+  percentUsed: number
+  lastUpdated: number
+}
+
+/** KAM 导出账号（嵌套 Account + credentials 格式） */
+export interface KamExportAccount {
+  id: string
+  email: string
+  nickname?: string
+  idp: string
+  userId?: string
   machineId?: string
+  profileArn?: string
+  credentials: KamExportCredentials
+  subscription: KamExportSubscription
+  usage: KamExportUsage
+  tags: string[]
+  status: string
+  createdAt: number
+  lastUsedAt: number
 }
 
 export interface KamExportResponse {
   version: string
-  exportedAt: string
+  exportedAt: number
   accounts: KamExportAccount[]
+  groups: unknown[]
+  tags: unknown[]
 }
 
 /** 导出凭据为 KAM 兼容 JSON（含 refreshToken 等敏感字段）。

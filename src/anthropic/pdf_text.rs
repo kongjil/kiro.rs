@@ -14,20 +14,26 @@
 //!   由调用方给出「内容没有读到」的明确提示，而不是把垃圾塞给模型。
 
 use std::collections::HashMap;
+use std::io::Read;
 
 /// 单个 PDF 最多抽取的字符数，超出截断（防止一份超长 PDF 撑爆上游上下文）。
 const MAX_TEXT_CHARS: usize = 200_000;
+/// 单个 PDF 流解压后的最大字节数（8 MiB），防止单流解压炸弹 OOM。
+const MAX_SINGLE_STREAM_BYTES: usize = 8 * 1024 * 1024;
+/// 单个 PDF 所有流累计解码后的最大字节数（32 MiB），防止多流叠加炸弹 OOM。
+const MAX_TOTAL_DECODED_BYTES: usize = 32 * 1024 * 1024;
 
 /// 抽取 PDF 文字层。返回 `None` 表示没有可用的文字层（扫描件、或编码无法还原）。
 pub(crate) fn extract_pdf_text(data: &[u8]) -> Option<String> {
-    let cmap = parse_cmap(data);
+    let streams = decoded_streams(data);
+    let cmap = parse_cmap(&streams);
     let mut chunks = Vec::new();
 
-    for stream in decoded_streams(data) {
-        if stream.is_empty() || !looks_like_content_stream(&stream) {
+    for stream in &streams {
+        if stream.is_empty() || !looks_like_content_stream(stream) {
             continue;
         }
-        let text = collect_text(&stream, cmap.as_ref());
+        let text = collect_text(stream, cmap.as_ref());
         if !text.trim().is_empty() {
             chunks.push(text);
         }
@@ -40,11 +46,67 @@ pub(crate) fn extract_pdf_text(data: &[u8]) -> Option<String> {
     Some(truncate_chars(&joined, MAX_TEXT_CHARS))
 }
 
+fn is_pdf_ws(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | 0x0c | 0x00)
+}
+
+/// 定位当前流所属对象的字典切片，避免把前序对象的 `/FlateDecode` 误算到后续未压缩流上。
+fn extract_stream_dict(before_stream: &[u8]) -> &[u8] {
+    let obj_body_start = before_stream
+        .windows(3)
+        .enumerate()
+        .rev()
+        .find(|&(i, window)| {
+            window == b"obj"
+                && (i < 3 || &before_stream[i - 3..i] != b"end")
+                && (i == 0 || is_pdf_ws(before_stream[i - 1]))
+                && before_stream
+                    .get(i + 3)
+                    .is_none_or(|&next| is_pdf_ws(next) || next == b'<')
+        })
+        .map(|(i, _)| i + 3)
+        .or_else(|| {
+            before_stream
+                .windows(3)
+                .rposition(|window| window == b"obj")
+                .map(|i| i + 3)
+        })
+        .unwrap_or(0);
+
+    let obj_header = &before_stream[obj_body_start..];
+    if let Some(close_pos) = obj_header.windows(2).rposition(|w| w == b">>") {
+        let mut depth = 1usize;
+        let mut idx = close_pos;
+        while idx >= 2 {
+            idx -= 1;
+            if &obj_header[idx - 1..=idx] == b">>" {
+                depth += 1;
+                idx -= 1;
+            } else if &obj_header[idx - 1..=idx] == b"<<" {
+                depth -= 1;
+                if depth == 0 {
+                    return &obj_header[idx - 1..];
+                }
+                idx -= 1;
+            }
+        }
+    }
+    obj_header
+        .windows(2)
+        .rposition(|window| window == b"<<")
+        .map(|i| &obj_header[i..])
+        .unwrap_or(obj_header)
+}
+
 /// 把可能解压失败的流统一成可读字节序列。
 fn decoded_streams(data: &[u8]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut cursor = 0usize;
+    let mut remaining_budget = MAX_TOTAL_DECODED_BYTES;
     while let Some(pos) = find(&data[cursor..], b"stream") {
+        if remaining_budget == 0 {
+            break;
+        }
         let stream_kw = cursor + pos;
         // `endstream` 里也含 `stream`，跳过它。
         if stream_kw >= 3 && &data[stream_kw - 3..stream_kw] == b"end" {
@@ -64,15 +126,12 @@ fn decoded_streams(data: &[u8]) -> Vec<Vec<u8>> {
             break;
         };
         let end = start + len_pos;
-        let dict_start = data[..stream_kw]
-            .windows(2)
-            .rposition(|window| window == b"obj")
-            .map(|i| i + 3)
-            .unwrap_or(0);
-        let dict = &data[dict_start..stream_kw.min(data.len())];
+        let dict = extract_stream_dict(&data[..stream_kw.min(data.len())]);
 
         let raw = &data[start..end];
-        if let Some(decoded) = decode_stream(raw, dict) {
+        let stream_limit = MAX_SINGLE_STREAM_BYTES.min(remaining_budget);
+        if let Some(decoded) = decode_stream(raw, dict, stream_limit) {
+            remaining_budget = remaining_budget.saturating_sub(decoded.len());
             out.push(decoded);
         }
         cursor = end + 9;
@@ -80,35 +139,41 @@ fn decoded_streams(data: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
-fn decode_stream(raw: &[u8], dict: &[u8]) -> Option<Vec<u8>> {
+fn decode_stream(raw: &[u8], dict: &[u8], limit: usize) -> Option<Vec<u8>> {
+    if limit == 0 {
+        return None;
+    }
     if contains(dict, b"FlateDecode") {
         let mut out = Vec::new();
-        let mut decoder = flate2::read::ZlibDecoder::new(raw);
-        if std::io::Read::read_to_end(&mut decoder, &mut out).is_ok() && !out.is_empty() {
+        let decoder = flate2::read::ZlibDecoder::new(raw);
+        if decoder.take(limit as u64).read_to_end(&mut out).is_ok() && !out.is_empty() {
             return Some(out);
         }
         // 少数生成器写的是无 zlib 头的裸 deflate。
         let mut out = Vec::new();
-        let mut decoder = flate2::read::DeflateDecoder::new(raw);
-        if std::io::Read::read_to_end(&mut decoder, &mut out).is_ok() && !out.is_empty() {
+        let decoder = flate2::read::DeflateDecoder::new(raw);
+        if decoder.take(limit as u64).read_to_end(&mut out).is_ok() && !out.is_empty() {
             return Some(out);
         }
         return None;
     }
     if contains(dict, b"ASCIIHexDecode") {
-        return Some(decode_ascii_hex(raw));
+        return Some(decode_ascii_hex(raw, limit));
     }
     if contains(dict, b"ASCII85Decode") {
-        return Some(decode_ascii85(raw));
+        return Some(decode_ascii85(raw, limit));
     }
     // 其他过滤器（图片的 DCTDecode、字体子集等）交给可读性检查过滤。
-    Some(raw.to_vec())
+    Some(raw[..raw.len().min(limit)].to_vec())
 }
 
-fn decode_ascii_hex(raw: &[u8]) -> Vec<u8> {
+fn decode_ascii_hex(raw: &[u8], limit: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut high: Option<u8> = None;
     for byte in raw {
+        if out.len() >= limit {
+            break;
+        }
         let value = match byte {
             b'0'..=b'9' => byte - b'0',
             b'a'..=b'f' => byte - b'a' + 10,
@@ -124,25 +189,33 @@ fn decode_ascii_hex(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-fn decode_ascii85(raw: &[u8]) -> Vec<u8> {
+fn decode_ascii85(raw: &[u8], limit: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut group = Vec::with_capacity(5);
     for &byte in raw {
+        if out.len() >= limit {
+            group.clear();
+            break;
+        }
         match byte {
-            b'z' if group.is_empty() => out.extend_from_slice(&[0, 0, 0, 0]),
+            b'z' if group.is_empty() => {
+                let take_n = 4.min(limit - out.len());
+                out.extend_from_slice(&[0, 0, 0, 0][..take_n]);
+            }
             b'~' => break,
             b'!'..=b'u' => {
                 group.push(byte - b'!');
                 if group.len() == 5 {
-                    push_ascii85_group(&mut out, &group[..], 4);
+                    let take_n = 4.min(limit - out.len());
+                    push_ascii85_group(&mut out, &group[..], take_n);
                     group.clear();
                 }
             }
             _ => {}
         }
     }
-    if !group.is_empty() {
-        let written = group.len().saturating_sub(1);
+    if !group.is_empty() && out.len() < limit {
+        let written = group.len().saturating_sub(1).min(limit - out.len());
         group.resize(5, 84);
         push_ascii85_group(&mut out, &group[..], written);
     }
@@ -171,12 +244,12 @@ struct CMap {
     two_byte: bool,
 }
 
-fn parse_cmap(data: &[u8]) -> Option<CMap> {
-    for stream in decoded_streams(data) {
-        if !contains(&stream, b"beginbfchar") && !contains(&stream, b"beginbfrange") {
+fn parse_cmap(streams: &[Vec<u8>]) -> Option<CMap> {
+    for stream in streams {
+        if !contains(stream, b"beginbfchar") && !contains(stream, b"beginbfrange") {
             continue;
         }
-        let text = String::from_utf8_lossy(&stream).into_owned();
+        let text = String::from_utf8_lossy(stream).into_owned();
         let mut map = HashMap::new();
         let mut two_byte = false;
 
@@ -284,9 +357,13 @@ fn parse_bfrange_triples(body: &str) -> Vec<(u32, String)> {
                     .collect::<Vec<_>>(),
             );
             out.push((code, text));
-            // 递增目的码的末字节
-            if let Some(last) = base.last_mut() {
-                *last = last.wrapping_add(1);
+            // 按大端多字节序列递增并向前进位（例如 <00FE> -> <00FF> -> <0100>）
+            for b in base.iter_mut().rev() {
+                let (next, carry) = b.overflowing_add(1);
+                *b = next;
+                if !carry {
+                    break;
+                }
             }
         }
     }
@@ -755,5 +832,120 @@ mod tests {
         let pdf = pdf_with(&format!("BT ({long}) Tj ET"));
         let text = extract_pdf_text(&pdf).unwrap();
         assert!(text.contains("document truncated"), "{}", &text[..40]);
+    }
+
+    #[test]
+    fn zlib_bomb_decompression_is_bounded_per_stream_and_cumulatively() {
+        use flate2::{Compression, write::ZlibEncoder};
+        use std::io::Write;
+
+        // 构造一个 16 MiB 全零字节的 Zlib 压缩炸弹（压缩后仅十几 KB）
+        let raw_zeros = vec![0u8; 16 * 1024 * 1024];
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(&raw_zeros).unwrap();
+        let bomb = encoder.finish().unwrap();
+        assert!(bomb.len() < 64 * 1024, "compressed bomb should be tiny");
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        for obj_id in 1..=6 {
+            pdf.extend_from_slice(
+                format!("{obj_id} 0 obj\n<< /Filter /FlateDecode /Length {} >>\nstream\n", bomb.len())
+                    .as_bytes(),
+            );
+            pdf.extend_from_slice(&bomb);
+            pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        }
+        pdf.extend_from_slice(b"%%EOF\n");
+
+        let streams = decoded_streams(&pdf);
+        for s in &streams {
+            assert!(
+                s.len() <= MAX_SINGLE_STREAM_BYTES,
+                "single stream {} exceeded cap {}",
+                s.len(),
+                MAX_SINGLE_STREAM_BYTES
+            );
+        }
+        let total_decoded: usize = streams.iter().map(Vec::len).sum();
+        assert_eq!(total_decoded, MAX_TOTAL_DECODED_BYTES);
+        assert_eq!(extract_pdf_text(&pdf), None);
+    }
+
+    #[test]
+    fn uncompressed_stream_after_flate_object_is_not_misclassified() {
+        use flate2::{Compression, write::ZlibEncoder};
+        use std::io::Write;
+
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(b"BT (First compressed stream paragraph.) Tj ET")
+            .unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let plain = "BT (Second uncompressed stream paragraph is preserved.) Tj ET";
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        pdf.extend_from_slice(b"1 0 obj\n<< /Filter /FlateDecode >>\nstream\n");
+        pdf.extend_from_slice(&compressed);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        pdf.extend_from_slice(
+            format!(
+                "2 0 obj\n<< /Length {} >>\nstream\n{}\nendstream\nendobj\n%%EOF\n",
+                plain.len(),
+                plain
+            )
+            .as_bytes(),
+        );
+
+        let text = extract_pdf_text(&pdf).expect("both streams should be extracted");
+        assert!(text.contains("First compressed stream paragraph."), "{text}");
+        assert!(
+            text.contains("Second uncompressed stream paragraph is preserved."),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn bfrange_carries_across_multibyte_big_endian_target_sequences() {
+        let triples = parse_bfrange_triples("<0001> <0003> <00FE>");
+        assert_eq!(
+            triples,
+            vec![
+                (1, "\u{00FE}".to_string()),
+                (2, "\u{00FF}".to_string()),
+                (3, "\u{0100}".to_string()),
+            ]
+        );
+
+        let cmap = "/CIDInit /ProcSet findresource begin\n\
+                    1 begincodespacerange <0000> <FFFF> endcodespacerange\n\
+                    1 beginbfrange\n\
+                    <0101> <0104> <00FE>\n\
+                    endbfrange\n\
+                    end";
+        let content = "BT <0101010201030104> Tj ET";
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        pdf.extend_from_slice(
+            format!(
+                "3 0 obj\n<< /Length {} >>\nstream\n{}\nendstream\nendobj\n",
+                cmap.len(),
+                cmap
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(
+            format!(
+                "4 0 obj\n<< /Length {} >>\nstream\n{}\nendstream\nendobj\n%%EOF\n",
+                content.len(),
+                content
+            )
+            .as_bytes(),
+        );
+
+        let text = extract_pdf_text(&pdf).expect("CMap bfrange text should be extracted");
+        assert_eq!(text, "\u{00FE}\u{00FF}\u{0100}\u{0101}");
     }
 }

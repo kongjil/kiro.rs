@@ -292,14 +292,18 @@ pub fn configured_token_cost(
     usage: TokenUsage,
     prices: &HashMap<String, BillingPrice>,
 ) -> Option<f64> {
-    let key = model.to_ascii_lowercase();
-    let price = prices
-        .get(&key)
-        .or_else(|| {
+    let find_exact = |candidate: &str| -> Option<&BillingPrice> {
+        let lower = candidate.to_ascii_lowercase();
+        prices.get(&lower).or_else(|| {
             prices
                 .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(&key))
+                .find(|(name, _)| name.eq_ignore_ascii_case(&lower))
                 .map(|(_, price)| price)
+        })
+    };
+    let price = find_exact(model)
+        .or_else(|| {
+            super::converter::map_model(model).and_then(|mapped| find_exact(&mapped))
         })
         .or_else(|| prices.get("*"))?;
     let usage = usage.sanitized();

@@ -287,7 +287,7 @@ export function GroupsPage() {
         },
       })
       const renamed = newName !== editTarget.name
-      toast.success(renamed ? `已改名：${editTarget.name} → ${newName}` : '备注已更新')
+      toast.success(renamed ? `已改名：${editTarget.name} → ${newName}` : '分组配置已更新')
       setEditOpen(false)
     } catch (e) {
       toast.error(extractErrorMessage(e))

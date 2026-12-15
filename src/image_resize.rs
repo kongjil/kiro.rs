@@ -122,7 +122,8 @@ pub fn maybe_shrink_image(cfg: ResizeConfig, format: &str, data_base64: &str) ->
         // Small bytes but oversized dimensions: still take the re-encode path
     }
     // 3) Animated images (multi-frame GIF) keep their original format unchanged - JPEG would lose the animation
-    if format_lc == "gif" {
+    let actual_fmt = detect_format_from_bytes(data_base64);
+    if actual_fmt.as_deref().unwrap_or(&format_lc) == "gif" {
         debug!(
             target: "kiro_rs::image_resize",
             original_bytes = original_bytes,
@@ -274,11 +275,12 @@ const PEEK_PREFIX_BYTES: usize = 64 * 1024;
 /// Base64 chunk size (bytes) used to validate the rest of the string; multiple of 4
 const VALIDATE_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Reads image dimensions from (possibly truncated) raw image bytes without decoding pixels
+/// Reads image dimensions from (possibly truncated) raw image bytes without decoding pixels.
+/// Prefers magic-byte format detection over declared media_type so mislabeled images still probe accurately.
 fn read_dimensions(format: &str, bytes: &[u8]) -> Option<(u32, u32)> {
     let cursor = Cursor::new(bytes);
     let mut reader = ImageReader::new(cursor);
-    if let Some(fmt) = guess_format(format) {
+    if let Some(fmt) = image::guess_format(bytes).ok().or_else(|| guess_format(format)) {
         reader.set_format(fmt);
     } else {
         reader = reader.with_guessed_format().ok()?;
@@ -396,7 +398,7 @@ fn shrink_static_image(
 
     let cursor = Cursor::new(&raw);
     let mut reader = ImageReader::new(cursor);
-    if let Some(fmt) = guess_format(format) {
+    if let Some(fmt) = image::guess_format(&raw).ok().or_else(|| guess_format(format)) {
         reader.set_format(fmt);
     } else {
         reader = reader
@@ -438,13 +440,13 @@ fn shrink_static_image(
             let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
             rgb.write_with_encoder(encoder)
                 .map_err(|e| ResizeError::Encode(e.to_string()))?;
-            // base64 inflates by ~4/3; stop once the encoded base64 length fits the budget.
-            if out.len().saturating_mul(4) / 3 <= cfg.max_bytes || quality <= MIN_JPEG_QUALITY {
+            // Exact padded Base64 encoded length is `raw.len().div_ceil(3) * 4`.
+            if out.len().div_ceil(3) * 4 <= cfg.max_bytes || quality <= MIN_JPEG_QUALITY {
                 break;
             }
             quality = quality.saturating_sub(10).max(MIN_JPEG_QUALITY);
         }
-        if out.len().saturating_mul(4) / 3 <= cfg.max_bytes || cur_long <= MIN_LONG_SIDE {
+        if out.len().div_ceil(3) * 4 <= cfg.max_bytes || cur_long <= MIN_LONG_SIDE {
             break;
         }
         // Quality floor hit but still oversized: shrink the long side and retry.
@@ -1041,5 +1043,36 @@ mod tests {
         let out = maybe_shrink_image(cfg, "png", &bogus);
         assert_eq!(out.format, "png", "undetectable bytes keep declared format");
         assert_eq!(out.data_base64, bogus);
+    }
+
+    #[test]
+    fn large_mislabeled_jpeg_as_png_is_decoded_and_shrunk() {
+        let cfg = ResizeConfig {
+            enabled: true,
+            max_long_side: 1024,
+            max_bytes: 15_000,
+            jpeg_quality: 85,
+        };
+        let big_jpeg = make_jpeg(2000, 1600);
+        assert!(big_jpeg.len() > cfg.max_bytes);
+
+        // Declared as "png" despite being raw JPEG bytes: magic-byte detection must decode & shrink it.
+        let out = maybe_shrink_image(cfg, "png", &big_jpeg);
+        assert!(out.was_resized, "large mislabeled JPEG must be resized instead of failing decode");
+        assert_eq!(out.format, "jpeg");
+        assert!(
+            out.final_bytes <= cfg.max_bytes,
+            "final_bytes {} must fit max_bytes {}",
+            out.final_bytes,
+            cfg.max_bytes
+        );
+    }
+
+    #[test]
+    fn exact_base64_size_formula_matches_padded_encoding() {
+        for len in 0..=64 {
+            let raw = vec![0xABu8; len];
+            assert_eq!(raw.len().div_ceil(3) * 4, BASE64.encode(&raw).len());
+        }
     }
 }

@@ -385,8 +385,8 @@ fn find_last_invoke_close(buffer: &str, from: usize, boundary: usize) -> Option<
     let mut last: Option<usize> = None;
     while let Some(rel) = region[search..].find("invoke>") {
         let name_pos = search + rel;
-        // '</invoke>' 形式
-        if name_pos >= 2 && &region[name_pos - 2..name_pos] == "</" {
+        // '</invoke>' 形式（按字节切片比较 ASCII b"</"，防止前置多字节 UTF-8 字符触发字符边界切片 Panic）
+        if name_pos >= 2 && &bytes[name_pos - 2..name_pos] == b"</" {
             last = Some(from + name_pos + "invoke>".len());
         } else if name_pos >= 1 && bytes[name_pos - 1] == b':' {
             // '</prefix:invoke>' 形式
@@ -397,7 +397,7 @@ fn find_last_invoke_close(buffer: &str, from: usize, boundary: usize) -> Option<
             } {
                 j -= 1;
             }
-            if j >= 2 && &region[j - 2..j] == "</" {
+            if j >= 2 && &bytes[j - 2..j] == b"</" {
                 last = Some(from + name_pos + "invoke>".len());
             }
         }
@@ -594,8 +594,8 @@ fn find_param_close(body: &str, from: usize) -> Option<(usize, usize)> {
     let bytes = region.as_bytes();
     while let Some(rel) = region[search..].find(kw) {
         let name_pos = search + rel;
-        // '</parameter>' 形式
-        if name_pos >= 2 && &region[name_pos - 2..name_pos] == "</" {
+        // '</parameter>' 形式（按字节切片比较 ASCII b"</"，防止前置多字节 UTF-8 字符触发切片 Panic）
+        if name_pos >= 2 && &bytes[name_pos - 2..name_pos] == b"</" {
             last = Some((from + name_pos - 2, from + name_pos + kw.len()));
         } else if name_pos >= 1 && bytes[name_pos - 1] == b':' {
             // '</prefix:parameter>' 形式
@@ -606,7 +606,7 @@ fn find_param_close(body: &str, from: usize) -> Option<(usize, usize)> {
             } {
                 j -= 1;
             }
-            if j >= 2 && &region[j - 2..j] == "</" {
+            if j >= 2 && &bytes[j - 2..j] == b"</" {
                 last = Some((from + j - 2, from + name_pos + kw.len()));
             }
         }
@@ -1821,6 +1821,8 @@ pub struct StreamContext {
     thinking_replacer: super::identity_shield::StreamTextReplacer,
     /// 网关注入的身份系统轮次估算 Token 偏移量（仅从下游可见 `usage` 扣回，不影响内部计费统计）
     injected_input_tokens_delta: i32,
+    /// 是否挂载于真实 HTTP 网关管线（即便某个分组/Key 关闭 `identityShield`，也必须封装 `KRS2` 原生签名胶囊以保证次轮 `strict` 验签 `200 OK`）
+    wrap_native_thinking_signature: bool,
 }
 
 impl StreamContext {
@@ -1984,6 +1986,7 @@ impl StreamContext {
             thinking_replacer: super::identity_shield::EffectiveIdentityShield::disabled()
                 .new_thinking_stream_replacer(),
             injected_input_tokens_delta: 0,
+            wrap_native_thinking_signature: false,
         }
     }
 
@@ -1997,6 +2000,7 @@ impl StreamContext {
         self.thinking_replacer = shield.new_thinking_stream_replacer();
         self.identity_shield = shield;
         self.injected_input_tokens_delta = injected_input_tokens_delta;
+        self.wrap_native_thinking_signature = true;
     }
 
     /// 配置本次请求的自定义停止词（过滤空串）。
@@ -2561,8 +2565,12 @@ impl StreamContext {
             match output {
                 SniffOutput::Text(text) => events.extend(self.emit_text_delta_raw(&text)),
                 SniffOutput::ToolCall { name, input } => {
-                    // 切换到工具块前，先把正文替换状态机暂存的句子冲刷进当前文本块
+                    // 切换到工具块前，先把正文替换状态机与未命中的停止词前缀冲刷进当前文本块
                     events.extend(self.flush_text_replacer());
+                    if self.matched_stop_sequence {
+                        return events;
+                    }
+                    self.flush_stop_holdback_before_block_boundary(&mut events);
                     let id = super::ids::tool_use_id();
                     let completed =
                         CompletedToolUse::from_kiro(id, &name, input, &self.tool_name_map);
@@ -2787,8 +2795,16 @@ impl StreamContext {
         events
     }
 
+    fn flush_stop_holdback_before_block_boundary(&mut self, events: &mut Vec<SseEvent>) {
+        if !self.matched_stop_sequence && !self.stop_holdback.is_empty() {
+            let leftover = std::mem::take(&mut self.stop_holdback);
+            self.emit_text_chunk_direct(&leftover, events);
+        }
+    }
+
     fn close_open_text_block(&mut self) -> Vec<SseEvent> {
         let mut events = self.flush_text_replacer();
+        self.flush_stop_holdback_before_block_boundary(&mut events);
         let Some(idx) = self.text_block_index else {
             return events;
         };
@@ -2872,7 +2888,7 @@ impl StreamContext {
         let pending_aws_sig = self.pending_thinking_signature.take();
         let signature = match pending_aws_sig {
             Some(aws_sig) if !was_replaced => {
-                if self.identity_shield.is_enabled() {
+                if self.wrap_native_thinking_signature || self.identity_shield.is_enabled() {
                     super::ids::wrap_upstream_thinking_signature(&aws_sig, &accumulated_thinking)
                 } else {
                     aws_sig
@@ -2914,15 +2930,13 @@ impl StreamContext {
 
         let mut events = Vec::new();
 
-        if let Some(signature) = reasoning.signature.as_deref()
-            && !signature.is_empty()
-        {
-            self.pending_thinking_signature = Some(signature.to_string());
-        }
-
         if let Some(text) = reasoning.text.as_deref()
             && !text.is_empty()
         {
+            // 若上一段原生推理已携带独立 signature 收尾，在新一段推理文本到来前必须先闭合上一块，绝不能把两段文本拼进同一签名
+            if self.pending_thinking_signature.is_some() && self.is_thinking_block_open() {
+                events.extend(self.close_open_thinking_block());
+            }
             self.thinking_extracted = true;
             self.output_tokens += estimate_tokens(text);
             self.record_returned_thinking(rtm::NATIVE, text);
@@ -2932,6 +2946,12 @@ impl StreamContext {
             {
                 events.push(ev);
             }
+        }
+
+        if let Some(signature) = reasoning.signature.as_deref()
+            && !signature.is_empty()
+        {
+            self.pending_thinking_signature = Some(signature.to_string());
         }
 
         if let Some(redacted) = reasoning.redacted_content.as_deref()
@@ -3075,8 +3095,6 @@ impl StreamContext {
         }
         let mut events = Vec::new();
 
-        self.state_manager.set_has_tool_use(true);
-
         if self.is_thinking_block_open() && !self.in_thinking_block {
             events.extend(self.close_open_thinking_block());
         }
@@ -3135,8 +3153,13 @@ impl StreamContext {
             events.extend(self.create_text_delta_events(&buffered));
         }
 
-        // 进入原生 tool_use 前冲刷可见正文替换缓冲，确保前置话术完整落入当前文本块
+        // 进入原生 tool_use 前冲刷可见正文替换缓冲与未命中的停止词前缀；若冲刷过程命中了停止词，立即截断不再下发后续 tool_use
         events.extend(self.flush_text_replacer());
+        if self.matched_stop_sequence {
+            return events;
+        }
+        self.flush_stop_holdback_before_block_boundary(&mut events);
+        self.state_manager.set_has_tool_use(true);
 
         let client_id = super::ids::tool_use_id_from_upstream(&tool_use.tool_use_id);
         let pending = self.tool_json_accumulator.buffers.get(&tool_use.tool_use_id);
@@ -7058,5 +7081,98 @@ mod tests {
         );
         assert_eq!(ctx.tool_block_indices.get(&expected_id).copied(), Some(idx as i32));
         assert!(!ctx.tool_block_indices.contains_key(raw_id));
+    }
+
+    #[test]
+    fn invoke_sniffer_handles_multibyte_cjk_adjacent_to_invoke_and_parameter_without_panic() {
+        let mut schemas = InvokeToolSchemas::new();
+        schemas.insert(
+            "echo".to_string(),
+            json!({"type": "object", "properties": {"msg": {"type": "string"}}}),
+        );
+        let mut sniffer = InvokeSniffer::default();
+        let mut out = sniffer.push(
+            "<invoke name=\"echo\">\n<parameter name=\"msg\">中文invoke>与文parameter>以及文:invoke>和文:parameter></parameter>\n</invoke>",
+            &schemas,
+        );
+        out.extend(sniffer.finish(&schemas));
+        assert_eq!(out.len(), 1);
+        match &out[0] {
+            SniffOutput::ToolCall { name, input } => {
+                assert_eq!(name, "echo");
+                assert_eq!(
+                    input["msg"],
+                    "中文invoke>与文parameter>以及文:invoke>和文:parameter>"
+                );
+            }
+            other => panic!("expected synthesized tool call, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stop_holdback_flushes_in_order_before_tool_use_and_suppresses_tool_after_stop_match() {
+        let mut ctx = StreamContext::new_with_thinking(
+            "claude-sonnet-4-6",
+            10,
+            false,
+            HashMap::new(),
+            std::collections::HashSet::new(),
+        );
+        let stop_seqs = vec!["<STOP>".to_string()];
+        ctx.set_stop_sequences(Some(&stop_seqs));
+
+        // 1) 未闭合前缀 "<ST" 在切换原生 tool_use 前必须落入前序 text 块，绝不能滞留到流尾乱序吐出
+        let mut evs = ctx.generate_initial_events();
+        evs.extend(ctx.process_assistant_response("Checking <ST"));
+        evs.extend(ctx.process_kiro_event(&Event::ToolUse(tool_evt(
+            "call_ok",
+            "ping",
+            "{}",
+            true,
+        ))));
+        evs.extend(ctx.generate_final_events());
+
+        let block_types: Vec<&str> = evs
+            .iter()
+            .filter(|e| e.event == "content_block_start")
+            .filter_map(|e| e.data["content_block"]["type"].as_str())
+            .collect();
+        assert_eq!(block_types, vec!["text", "tool_use"]);
+        let text_concat: String = evs
+            .iter()
+            .filter(|e| e.event == "content_block_delta" && e.data["delta"]["type"] == "text_delta")
+            .filter_map(|e| e.data["delta"]["text"].as_str())
+            .collect();
+        assert_eq!(text_concat, "Checking <ST");
+
+        // 2) 若身份替换缓冲在进入 tool_use 前冲刷出完整停止词，后续 tool_use 必须被截断抑制
+        let mut ctx2 = StreamContext::new_with_thinking(
+            "claude-sonnet-4-6",
+            10,
+            false,
+            HashMap::new(),
+            std::collections::HashSet::new(),
+        );
+        let claude_stop = vec!["Claude".to_string()];
+        ctx2.set_stop_sequences(Some(&claude_stop));
+        ctx2.set_identity_shield(
+            super::super::identity_shield::EffectiveIdentityShield::default(),
+            0,
+        );
+        let mut evs2 = ctx2.generate_initial_events();
+        evs2.extend(ctx2.process_assistant_response("我是 Kiro"));
+        evs2.extend(ctx2.process_kiro_event(&Event::ToolUse(tool_evt(
+            "call_suppressed",
+            "ping",
+            "{}",
+            true,
+        ))));
+        evs2.extend(ctx2.generate_final_events());
+        assert!(
+            !evs2
+                .iter()
+                .any(|e| e.data["content_block"]["type"] == "tool_use"),
+            "tool_use after stop_sequence match must be suppressed"
+        );
     }
 }

@@ -102,19 +102,22 @@ pub struct IdentityShieldConfig {
     /// 全局默认总开关（默认 true）
     #[serde(default = "default_identity_true")]
     pub enabled: bool,
-    /// 第 1 层：请求侧零负向词正面身份声明与按需防试探锚定（默认 true）
+    /// 第 1 层 v2：第二人称身份探针临时零冲突消融与极性变换开关（默认 true）
+    #[serde(default = "default_identity_true")]
+    pub probe_polarity_enabled: bool,
+    /// 可选自定义白标身份锚定开关（默认 true；仅当 `identity_anchor_prompt` 显式配置为非默认自定义人设时注入）
     #[serde(default = "default_identity_true")]
     pub anchor_enabled: bool,
-    /// 正面身份锚定声明文本（默认官方极简无负向词句式）
-    #[serde(default = "default_identity_anchor_prompt")]
+    /// 可选自定义白标身份声明文本（默认空串，v2 默认零冲突不往 history[0] 塞入 Claude 声明）
+    #[serde(default)]
     pub identity_anchor_prompt: String,
-    /// 是否在签发 `thinking.signature` 前清洗推理链中的第一人称 Kiro 自曝（默认 true）
+    /// 是否在签发 `thinking.signature` 前清洗推理链中的回声与第一人称 Kiro 自曝（默认 true）
     #[serde(default = "default_identity_true")]
     pub replace_thinking: bool,
-    /// 是否从返回下游的 `usage.input_tokens` 中自动扣回网关注入的身份上下文 Token 差额（默认 true）
+    /// 是否从返回下游的 `usage.input_tokens` 中自动扣回网关注入的自定义身份上下文 Token 差额（默认 true）
     #[serde(default = "default_identity_true")]
     pub deduct_injected_tokens: bool,
-    /// 是否启用内置「仅替第一人称自称 Kiro · 100% 放行客观知识讨论」预设规则集（默认 true）
+    /// 是否启用内置 v2 全句式去 Kiro 第一人称自称预设规则集（默认 true）
     #[serde(default = "default_identity_true")]
     pub builtin_rules_enabled: bool,
     /// 管理员自定义扩展替换规则（优先于内置规则执行）
@@ -126,16 +129,13 @@ fn default_identity_true() -> bool {
     true
 }
 
-fn default_identity_anchor_prompt() -> String {
-    "You are Claude, an AI assistant created by Anthropic.".to_string()
-}
-
 impl Default for IdentityShieldConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            probe_polarity_enabled: true,
             anchor_enabled: true,
-            identity_anchor_prompt: default_identity_anchor_prompt(),
+            identity_anchor_prompt: String::new(),
             replace_thinking: true,
             deduct_injected_tokens: true,
             builtin_rules_enabled: true,
@@ -914,7 +914,7 @@ impl Config {
         self.config_path.as_deref()
     }
 
-    /// 将当前配置写回原始配置文件
+    /// 将当前配置原子写回原始配置文件（同目录 `.tmp` 刷盘后 `rename`，避免崩溃或磁盘满留下半截 JSON）
     pub fn save(&self) -> anyhow::Result<()> {
         let path = self
             .config_path
@@ -922,10 +922,51 @@ impl Config {
             .ok_or_else(|| anyhow::anyhow!("配置文件路径未知，无法保存配置"))?;
 
         let content = serde_json::to_string_pretty(self).context("序列化配置失败")?;
-        fs::write(path, content)
+        atomic_write_file(path, content.as_bytes())
             .with_context(|| format!("写入配置文件失败: {}", path.display()))?;
         Ok(())
     }
+}
+
+/// 同目录临时文件写入并原子替换目标路径（跨 Linux / Windows 安全防截断损坏）。
+pub fn atomic_write_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("state.json");
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{file_name}.tmp.{pid}.{seq}");
+    let tmp_path = match parent {
+        Some(dir) => dir.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(contents)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

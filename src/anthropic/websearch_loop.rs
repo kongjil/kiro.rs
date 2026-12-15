@@ -41,7 +41,9 @@ use super::billing::{BillingOutcome, BillingPolicy};
 use super::cache_metering::{CacheCreationTtl, CacheUsage, SharedCacheMeter};
 #[cfg(test)]
 use super::converter::convert_request_with_mode;
-use super::converter::{convert_request_with_shield, get_context_window_size};
+use super::converter::{
+    convert_request_with_shield, convert_request_with_shield_and_polarity, get_context_window_size,
+};
 use super::handlers::{
     RequestTracer, TraceUsage, UsageRecordHook, UsageSource, last_attempt_outcome,
     map_provider_error,
@@ -647,9 +649,16 @@ async fn run_round(
     group: Option<&str>,
     tool_compatibility_mode: ToolCompatibilityMode,
     identity_shield: &EffectiveIdentityShield,
-) -> Result<(RoundOutcome, u64), RoundFailure> {
-    let conversion =
-        match convert_request_with_shield(payload, tool_compatibility_mode, identity_shield) {
+    polarity_already_applied: bool,
+    first_hop_ready: &mut Option<tokio::sync::oneshot::Sender<Result<(), Response>>>,
+) -> Result<(RoundOutcome, u64, EffectiveIdentityShield), RoundFailure> {
+    let _ = convert_request_with_shield;
+    let conversion = match convert_request_with_shield_and_polarity(
+        payload,
+        tool_compatibility_mode,
+        identity_shield,
+        polarity_already_applied,
+    ) {
         Ok(c) => c,
         Err(e) => {
             let (et, msg) = ("invalid_request_error", e.client_message());
@@ -720,10 +729,13 @@ async fn run_round(
             });
         }
     };
-    // `call_api_stream` 成功返回即已收到上游 HTTP response headers；在 decode_round
-    // 读取 body 前标记，确保该窗口取消时不会被 RequestTracer::Drop 误归为等头中断。
+    // `call_api_stream` 成功返回即已收到上游 HTTP response headers；立即通知外层流式入口放行 HTTP 200 SSE 头。
+    if let Some(tx) = first_hop_ready.take() {
+        let _ = tx.send(Ok(()));
+    }
     tracer.mark_upstream_headers_received();
     let credential_id = call_result.credential_id;
+    let round_effective_shield = conversion.effective_shield;
     // 在途守卫需覆盖本轮响应体的完整读取；绑定到局部变量避免提前释放。
     let _in_flight = call_result._in_flight;
     let mut outcome = decode_round(
@@ -765,7 +777,7 @@ async fn run_round(
             credits: outcome.credits,
         });
     }
-    Ok((outcome, credential_id))
+    Ok((outcome, credential_id, round_effective_shield))
 }
 
 /// Feeds one round of assistant(text + server tool_use) + user(tool_result) back into
@@ -1424,6 +1436,7 @@ impl WebSearchSseEmitter {
         &mut self,
         content: Vec<Value>,
         stop_reason: &str,
+        stop_sequence: Option<&str>,
         token_usage: TokenUsage,
         thinking: &str,
         metering: Option<&MeteringEvent>,
@@ -1469,7 +1482,10 @@ impl WebSearchSseEmitter {
         }
         let mut message_delta = json!({
             "type": "message_delta",
-            "delta": {"stop_reason": stop_reason},
+            "delta": {
+                "stop_reason": stop_reason,
+                "stop_sequence": stop_sequence,
+            },
             "usage": usage
         });
         if !reasoning_attached_to_content && !thinking.is_empty() {
@@ -1779,6 +1795,7 @@ pub(super) async fn run_web_search_loop(
     custom_headers: Option<crate::model::custom_headers::CustomHeadersManager>,
     refusal_fallback: Option<WebSearchRefusalFallback>,
     identity_shield: EffectiveIdentityShield,
+    polarity_already_applied: bool,
 ) -> Response {
     if !stream_client {
         let mut resp = run_web_search_loop_inner(
@@ -1794,6 +1811,8 @@ pub(super) async fn run_web_search_loop(
             None,
             refusal_fallback,
             identity_shield,
+            polarity_already_applied,
+            None,
         )
         .await;
         super::handlers::attach_custom_headers(
@@ -1818,15 +1837,12 @@ pub(super) async fn run_web_search_loop(
         }),
     );
     let (sender, receiver) = mpsc::channel(WEB_SEARCH_PROGRESS_CAPACITY);
+    let (first_hop_tx, first_hop_rx) = tokio::sync::oneshot::channel::<Result<(), Response>>();
     let tracer_inner = tracer.clone();
     let group_inner = group.clone();
     tokio::spawn(async move {
         let receiver_guard = sender.clone();
         let mut emitter = WebSearchSseEmitter::new(sender);
-        // Guard against a panic anywhere in the agentic loop (upstream decode bug,
-        // MCP response parsing, etc.): without this, unwinding drops `emitter`
-        // (and its `sender`) with no terminal frame, so the client's SSE stream
-        // would just end silently instead of surfacing response.failed/error.
         let Some(outcome) = while_receiver_open(
             &receiver_guard,
             AssertUnwindSafe(run_web_search_loop_inner(
@@ -1842,6 +1858,8 @@ pub(super) async fn run_web_search_loop(
                 Some(&mut emitter),
                 refusal_fallback,
                 identity_shield,
+                polarity_already_applied,
+                Some(first_hop_tx),
             ))
             .catch_unwind(),
         )
@@ -1871,6 +1889,15 @@ pub(super) async fn run_web_search_loop(
         }
     });
 
+    if let Ok(Err(mut early_resp)) = first_hop_rx.await {
+        super::handlers::attach_custom_headers(
+            &mut early_resp,
+            custom_headers.as_ref(),
+            &tracer.header_context(None, group.as_deref()),
+        );
+        return early_resp;
+    }
+
     let mut resp = render_channel_sse(initial_event, receiver);
     super::handlers::attach_custom_headers(
         &mut resp,
@@ -1894,6 +1921,8 @@ async fn run_web_search_loop_inner(
     mut emitter: Option<&mut WebSearchSseEmitter>,
     mut refusal_fallback: Option<WebSearchRefusalFallback>,
     identity_shield: EffectiveIdentityShield,
+    polarity_already_applied: bool,
+    mut first_hop_ready: Option<tokio::sync::oneshot::Sender<Result<(), Response>>>,
 ) -> Response {
     let mut presentation: Vec<Value> = Vec::new();
     let mut settlement = WebSearchUsageSettlement::new(
@@ -1908,6 +1937,7 @@ async fn run_web_search_loop_inner(
     let mut all_thinking = String::new();
     let mut total_injected_delta: i32 = 0;
     let mut total_min_client_tokens: i32 = 0;
+    let mut response_shield = identity_shield.clone();
 
     for round_idx in 0..=max_rounds {
         let mut empty_retries = 0usize;
@@ -1924,7 +1954,7 @@ async fn run_web_search_loop_inner(
                 }
                 None => CacheUsage::default(),
             };
-            let (round, credential_id) = match run_round(
+            let (round, credential_id, round_shield) = match run_round(
                 &provider,
                 &payload,
                 round_fallback_input_tokens,
@@ -1933,18 +1963,36 @@ async fn run_web_search_loop_inner(
                 group.as_deref(),
                 tool_compatibility_mode,
                 &identity_shield,
+                polarity_already_applied,
+                &mut first_hop_ready,
             )
             .await
             {
                 Ok(v) => v,
                 Err(failure) => {
+                    let deliver_http_error = |resp: Response,
+                                              first_hop: &mut Option<
+                                                  tokio::sync::oneshot::Sender<Result<(), Response>>,
+                                              >,
+                                              em: &mut Option<&mut WebSearchSseEmitter>|
+                     -> Response {
+                        if let Some(tx) = first_hop.take() {
+                            if let Some(e) = em.as_deref_mut() {
+                                e.terminal = true;
+                            }
+                            let _ = tx.send(Err(resp));
+                            StatusCode::OK.into_response()
+                        } else {
+                            resp
+                        }
+                    };
                     if failure.response.status() == StatusCode::UNAUTHORIZED && round_idx == 0 && empty_retries == 0 {
                         settlement.discard();
-                        return failure.response;
+                        return deliver_http_error(failure.response, &mut first_hop_ready, &mut emitter);
                     }
                     if failure.response.status() == StatusCode::UNAUTHORIZED {
                         settlement.finish("error", "error", Some(failure.error_type), Some(&failure.error_message));
-                        return failure.response;
+                        return deliver_http_error(failure.response, &mut first_hop_ready, &mut emitter);
                     }
                     if let Some(usage) = failure.token_usage {
                         settlement.add(failure.credential_id, usage, failure.credits);
@@ -1962,9 +2010,12 @@ async fn run_web_search_loop_inner(
                         Some(failure.error_type),
                         Some(&failure.error_message),
                     );
-                    return failure.response;
+                    return deliver_http_error(failure.response, &mut first_hop_ready, &mut emitter);
                 }
             };
+            if round_idx == 0 {
+                response_shield = round_shield;
+            }
             let round_billed = settlement.add(
                 credential_id,
                 round.raw_token_usage(round_fallback_input_tokens, round_cache_usage),
@@ -2046,6 +2097,8 @@ async fn run_web_search_loop_inner(
                         tracer.record_refusal_fallback(&fb.target_model, detail);
                         tracer.clear_upstream_effort();
                         payload.model = fb.target_model;
+                        settlement.model = payload.model.clone();
+                        settlement.hook.model = payload.model.clone();
                         continue;
                     }
                 }
@@ -2148,31 +2201,54 @@ async fn run_web_search_loop_inner(
             &round.tool_name_map,
         );
         // 仅替换可见 text 内容块（此时 <invoke> 已捞回为 tool_use，工具参数与搜索结果绝不触碰）
-        if identity_shield.is_enabled() {
+        if response_shield.is_enabled() {
             for block in content.iter_mut() {
                 if block.get("type").and_then(Value::as_str) != Some("text") {
                     continue;
                 }
                 if let Some(text) = block.get("text").and_then(Value::as_str) {
-                    let (replaced, changed) = identity_shield.replace_sync(text);
+                    let (replaced, changed) = response_shield.replace_sync(text);
                     if changed {
                         block["text"] = json!(replaced);
                     }
                 }
             }
         }
-        if identity_shield.replace_thinking() && !all_thinking.is_empty() {
-            all_thinking = identity_shield.replace_sync(&all_thinking).0;
+        if response_shield.replace_thinking() && !all_thinking.is_empty() {
+            all_thinking = response_shield.replace_sync(&all_thinking).0;
         }
-        // stop_reason must be computed from the FINAL flushed content, not just
-        // round.tool_uses: the <invoke> fault tolerance can reclaim a structured tool_use
-        // out of the assistant text (the common leak case where the model emits the call as
-        // text and round.tool_uses is empty). See resolve_flush_stop_reason for the rules.
-        let stop_reason = resolve_flush_stop_reason(
-            round.stop_reason_override.as_deref(),
-            client_uses.is_empty(),
-            &content,
-        );
+        let mut matched_stop_sequence: Option<String> = None;
+        if !is_refusal(&round.stop_reason_override)
+            && let Some(seqs) = payload
+                .stop_sequences
+                .as_deref()
+                .filter(|s| s.iter().any(|item| !item.is_empty()))
+        {
+            for idx in 0..content.len() {
+                if content[idx].get("type").and_then(Value::as_str) != Some("text") {
+                    continue;
+                }
+                if let Some(text) = content[idx].get("text").and_then(Value::as_str)
+                    && let Some((pos, matched)) =
+                        super::stream::find_earliest_stop_sequence(text, seqs)
+                {
+                    let truncated = text[..pos].to_string();
+                    matched_stop_sequence = Some(matched.to_string());
+                    content[idx]["text"] = json!(truncated);
+                    content.truncate(idx + 1);
+                    break;
+                }
+            }
+        }
+        let stop_reason = if matched_stop_sequence.is_some() {
+            "stop_sequence".to_string()
+        } else {
+            resolve_flush_stop_reason(
+                round.stop_reason_override.as_deref(),
+                client_uses.is_empty(),
+                &content,
+            )
+        };
 
         let mut client_final_usage = settlement.usage();
         let (deducted_uncached, deducted_write) = super::identity_shield::deduct_client_input_tokens(
@@ -2212,6 +2288,7 @@ async fn run_web_search_loop_inner(
                 .finish(
                     content,
                     &stop_reason,
+                    matched_stop_sequence.as_deref(),
                     client_final_usage,
                     &all_thinking,
                     final_metering.as_ref(),
@@ -2220,10 +2297,11 @@ async fn run_web_search_loop_inner(
                 .await;
             StatusCode::OK.into_response()
         } else {
-            render_json(
+            render_json_with_stop_sequence(
                 &payload.model,
                 content,
                 &stop_reason,
+                matched_stop_sequence.as_deref(),
                 client_final_usage,
                 &all_thinking,
                 final_metering.as_ref(),
@@ -2265,6 +2343,28 @@ pub(crate) fn render_json(
     metering: Option<&MeteringEvent>,
     creation_ttl: CacheCreationTtl,
 ) -> Response {
+    render_json_with_stop_sequence(
+        model,
+        content,
+        stop_reason,
+        None,
+        token_usage,
+        thinking,
+        metering,
+        creation_ttl,
+    )
+}
+
+pub(crate) fn render_json_with_stop_sequence(
+    model: &str,
+    content: Vec<Value>,
+    stop_reason: &str,
+    stop_sequence: Option<&str>,
+    token_usage: TokenUsage,
+    thinking: &str,
+    metering: Option<&MeteringEvent>,
+    creation_ttl: CacheCreationTtl,
+) -> Response {
     let token_usage = token_usage.sanitized();
     let mut usage = json!({
         "input_tokens": token_usage.uncached_input_tokens,
@@ -2294,7 +2394,7 @@ pub(crate) fn render_json(
         "content": content,
         "model": model,
         "stop_reason": stop_reason,
-        "stop_sequence": null,
+        "stop_sequence": stop_sequence,
         "usage": usage
     });
     if !thinking.is_empty() {
@@ -2604,6 +2704,7 @@ mod tests {
                     }),
                 ],
                 "tool_use",
+                None,
                 TokenUsage {
                     uncached_input_tokens: 3,
                     output_tokens: 5,

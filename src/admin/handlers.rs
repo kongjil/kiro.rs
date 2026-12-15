@@ -279,8 +279,21 @@ pub async fn add_credential(
     State(state): State<AdminState>,
     Json(payload): Json<AddCredentialRequest>,
 ) -> impl IntoResponse {
+    let valid_groups = match validate_requested_groups(Some(&payload.groups), None) {
+        Ok(groups) => groups,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(super::types::AdminErrorResponse::invalid_request(msg)),
+            )
+                .into_response();
+        }
+    };
     match state.service.add_credential(payload).await {
-        Ok(response) => Json(response).into_response(),
+        Ok(response) => {
+            state.groups.ensure_registered(&valid_groups);
+            Json(response).into_response()
+        }
         Err(e) => e.into_http_response(),
     }
 }
@@ -303,15 +316,17 @@ pub async fn batch_import_credentials(
 
     let (tx, rx) = futures::channel::mpsc::unbounded::<BatchImportEvent>();
     let service = state.service.clone();
+    let groups_mgr = state.groups.clone();
 
     // 单个 orchestrator 任务：buffer_unordered 提供有界并发，逐条把结果写回 SSE 流。
     tokio::spawn(async move {
         let mut work = futures::stream::iter(req.credentials.into_iter().enumerate())
             .map(|(index, cred_req)| {
                 let service = Arc::clone(&service);
+                let cred_groups = cred_req.groups.clone();
                 async move {
                     let result = service.import_one_credential(cred_req, verify).await;
-                    (index, result)
+                    (index, cred_groups, result)
                 }
             })
             .buffer_unordered(concurrency);
@@ -323,11 +338,17 @@ pub async fn batch_import_credentials(
         let mut rolled_back = 0_usize;
         let mut cancelled = false;
 
-        while let Some((index, result)) = work.next().await {
+        while let Some((index, cred_groups, result)) = work.next().await {
             let event = result.into_event(index);
             match event.status.as_str() {
-                "imported" => imported += 1,
-                "verified" => verified += 1,
+                "imported" => {
+                    imported += 1;
+                    groups_mgr.ensure_registered(&cred_groups);
+                }
+                "verified" => {
+                    verified += 1;
+                    groups_mgr.ensure_registered(&cred_groups);
+                }
                 "duplicate" => duplicate += 1,
                 "failed" => {
                     failed += 1;
@@ -410,8 +431,26 @@ pub async fn update_credential(
     Path(id): Path<u64>,
     Json(payload): Json<UpdateCredentialRequest>,
 ) -> impl IntoResponse {
+    let valid_groups = match payload.groups.as_deref() {
+        Some(groups) => match validate_requested_groups(Some(groups), None) {
+            Ok(valid) => Some(valid),
+            Err(msg) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(super::types::AdminErrorResponse::invalid_request(msg)),
+                )
+                    .into_response();
+            }
+        },
+        None => None,
+    };
     match state.service.update_credential(id, payload) {
-        Ok(_) => Json(SuccessResponse::new(format!("凭据 #{} 已更新", id))).into_response(),
+        Ok(_) => {
+            if let Some(groups) = &valid_groups {
+                state.groups.ensure_registered(groups);
+            }
+            Json(SuccessResponse::new(format!("凭据 #{} 已更新", id))).into_response()
+        }
         Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
     }
 }
@@ -1213,6 +1252,44 @@ fn key_to_item(k: &super::client_keys::ClientKey) -> ClientKeyItem {
     }
 }
 
+/// 校验创建 / 更新请求里的分组列表（忽略空元素，拒绝包含 `|`、超长或 `__none__` 的非法分组名）。
+fn validate_requested_groups<'a>(
+    groups: Option<&'a [String]>,
+    legacy_group: Option<&'a str>,
+) -> Result<Vec<String>, &'static str> {
+    let mut valid = Vec::new();
+    if let Some(list) = groups {
+        for raw in list {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let name = super::groups::validate_group_name(trimmed)?;
+            if !valid.iter().any(|existing| existing == &name) {
+                valid.push(name);
+            }
+        }
+    }
+    if let Some(raw) = legacy_group {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let name = super::groups::validate_group_name(trimmed)?;
+            if !valid.iter().any(|existing| existing == &name) {
+                valid.push(name);
+            }
+        }
+    }
+    Ok(valid)
+}
+
+fn client_key_matches_group_filter(groups: &[String], group_filter: &str) -> bool {
+    if group_filter == "__none__" {
+        groups.is_empty() || groups.iter().all(|g| g == "default")
+    } else {
+        groups.iter().any(|g| g == group_filter)
+    }
+}
+
 /// 校验创建 / 更新请求里的计费字段，返回解析后的策略（未提供时为 None）。
 fn parse_billing_payload(
     billing: Option<&super::types::BillingPolicyDto>,
@@ -1265,14 +1342,10 @@ pub async fn list_client_keys(
                 }
             }
 
-            if let Some(group) = query.effective_group() {
-                if group == "__none__" {
-                    if k.group.is_some() {
-                        return false;
-                    }
-                } else if k.group.as_deref() != Some(group) {
-                    return false;
-                }
+            if let Some(group) = query.effective_group()
+                && !client_key_matches_group_filter(&k.groups, group)
+            {
+                return false;
             }
 
             true
@@ -1378,9 +1451,20 @@ pub async fn create_client_key(
                 .into_response();
         }
     };
+    let valid_groups =
+        match validate_requested_groups(payload.groups.as_deref(), payload.group.as_deref()) {
+            Ok(groups) => groups,
+            Err(msg) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(super::types::AdminErrorResponse::invalid_request(msg)),
+                )
+                    .into_response();
+            }
+        };
     let group_scope = Some(super::client_keys::normalize_group_scope(
-        payload.groups.clone(),
-        payload.group.clone(),
+        Some(valid_groups.clone()),
+        None,
     ));
     let entry = state.client_keys.create(
         name.to_string(),
@@ -1390,6 +1474,7 @@ pub async fn create_client_key(
             .filter(|d| !d.is_empty()),
         group_scope,
     );
+    state.groups.ensure_registered(&valid_groups);
     // 创建后若指定了上限则应用
     state.client_keys.update_meta(
         entry.id,
@@ -1501,6 +1586,22 @@ pub async fn update_client_key(
     Json(payload): Json<UpdateClientKeyRequest>,
 ) -> impl IntoResponse {
     use axum::http::StatusCode;
+    let normalized_name = match payload.name {
+        Some(ref n) => {
+            let trimmed = n.trim();
+            if trimmed.is_empty() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(super::types::AdminErrorResponse::invalid_request(
+                        "Key 名称不能为空",
+                    )),
+                )
+                    .into_response();
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
     if payload.max_calls.is_some() && payload.billing_mode.is_none() {
         return (
             StatusCode::BAD_REQUEST,
@@ -1526,24 +1627,36 @@ pub async fn update_client_key(
     let description = payload
         .description
         .map(|d| if d.is_empty() { None } else { Some(d) });
-    let group = if payload.groups.is_some() || payload.group.is_some() {
-        Some(Some(super::client_keys::normalize_group_scope(
-            payload.groups.clone(),
-            payload.group.clone(),
-        )))
+    let (group, valid_groups_opt) = if payload.groups.is_some() || payload.group.is_some() {
+        let valid_groups =
+            match validate_requested_groups(payload.groups.as_deref(), payload.group.as_deref()) {
+                Ok(groups) => groups,
+                Err(msg) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(super::types::AdminErrorResponse::invalid_request(msg)),
+                    )
+                        .into_response();
+                }
+            };
+        let scope = super::client_keys::normalize_group_scope(Some(valid_groups.clone()), None);
+        (Some(Some(scope)), Some(valid_groups))
     } else {
-        None
+        (None, None)
     };
     if state
         .client_keys
         .update_meta(
             id,
-            payload.name,
+            normalized_name,
             description,
             group,
             payload.billing_mode.map(|mode| (mode, payload.max_calls)),
         )
     {
+        if let Some(valid_groups) = &valid_groups_opt {
+            state.groups.ensure_registered(valid_groups);
+        }
         if let Some(policy) = &billing {
             state.client_keys.set_billing_policy(id, policy);
         }
@@ -2402,6 +2515,15 @@ pub async fn delete_group(
     Path(name): Path<String>,
     Query(query): Query<super::types::DeleteGroupQuery>,
 ) -> impl IntoResponse {
+    if name.trim() == "default" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(super::types::AdminErrorResponse::invalid_request(
+                "内置分组 default 不允许删除",
+            )),
+        )
+            .into_response();
+    }
     if !state.groups.exists(&name) {
         return (
             StatusCode::NOT_FOUND,
@@ -2450,4 +2572,228 @@ pub async fn delete_group(
         name
     )))
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::admin::{
+        AdminService, ClientKeyManager, GroupManager, TraceStore, UsageAggregator,
+    };
+    use crate::kiro::model::credentials::KiroCredentials;
+    use crate::kiro::token_manager::MultiTokenManager;
+    use crate::model::config::Config;
+
+    fn test_admin_state() -> AdminState {
+        let mut cred = KiroCredentials::default();
+        cred.auth_method = Some("api_key".to_string());
+        cred.kiro_api_key = Some("ksk_handler_test_initial_0001".to_string());
+        let tm = Arc::new(
+            MultiTokenManager::new(Config::default(), vec![cred], None, None, false).unwrap(),
+        );
+        let service = AdminService::new(tm, Vec::new());
+        let client_keys = Arc::new(ClientKeyManager::new());
+        let usage = Arc::new(UsageAggregator::new());
+        let trace_store = Arc::new(TraceStore::open_in_memory().unwrap());
+        let groups = Arc::new(GroupManager::new());
+        groups.create("default".into(), None).unwrap();
+        AdminState::new("test-admin-key", service, client_keys, usage, trace_store, groups)
+    }
+
+    async fn response_json(resp: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn list_client_keys_filters_by_none_and_named_groups() {
+        let state = test_admin_state();
+        state
+            .client_keys
+            .create("only-default".into(), None, Some("default".into()));
+        state
+            .client_keys
+            .create("legacy-empty".into(), None, None);
+        state
+            .client_keys
+            .create("team-a-key".into(), None, Some("default|teamA".into()));
+        state.client_keys.create(
+            "multi-team-key".into(),
+            None,
+            Some("default|teamA|teamB".into()),
+        );
+
+        let none_resp = list_client_keys(
+            State(state.clone()),
+            Query(ClientKeysQuery {
+                group: Some("__none__".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(none_resp.status(), StatusCode::OK);
+        let none_json = response_json(none_resp).await;
+        let none_names: Vec<&str> = none_json["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(none_names, vec!["only-default", "legacy-empty"]);
+
+        let team_a_resp = list_client_keys(
+            State(state.clone()),
+            Query(ClientKeysQuery {
+                group: Some("teamA".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .into_response();
+        let team_a_json = response_json(team_a_resp).await;
+        let team_a_names: Vec<&str> = team_a_json["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(team_a_names, vec!["team-a-key", "multi-team-key"]);
+
+        let team_b_resp = list_client_keys(
+            State(state),
+            Query(ClientKeysQuery {
+                group: Some("teamB".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .into_response();
+        let team_b_json = response_json(team_b_resp).await;
+        assert_eq!(team_b_json["keys"].as_array().unwrap().len(), 1);
+        assert_eq!(team_b_json["keys"][0]["name"], "multi-team-key");
+    }
+
+    #[tokio::test]
+    async fn client_key_and_credential_group_validation_and_auto_registration() {
+        let state = test_admin_state();
+
+        // 非法分组名（含 | 或 __none__）返回 400
+        let bad_pipe: CreateClientKeyRequest = serde_json::from_value(serde_json::json!({
+            "name": "k1",
+            "groups": ["a|b"]
+        }))
+        .unwrap();
+        assert_eq!(
+            create_client_key(State(state.clone()), Json(bad_pipe))
+                .await
+                .into_response()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let bad_none: CreateClientKeyRequest = serde_json::from_value(serde_json::json!({
+            "name": "k2",
+            "groups": ["__NONE__"]
+        }))
+        .unwrap();
+        assert_eq!(
+            create_client_key(State(state.clone()), Json(bad_none))
+                .await
+                .into_response()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // 合法创建自动注册非 default 分组
+        let ok_create: CreateClientKeyRequest = serde_json::from_value(serde_json::json!({
+            "name": "k-valid",
+            "groups": ["default", "auto-key-group"]
+        }))
+        .unwrap();
+        let create_resp = create_client_key(State(state.clone()), Json(ok_create))
+            .await
+            .into_response();
+        assert_eq!(create_resp.status(), StatusCode::OK);
+        assert!(state.groups.exists("auto-key-group"));
+
+        // 更新凭据分组同样校验非法值并自动注册新分组
+        let bad_cred_update: UpdateCredentialRequest = serde_json::from_value(serde_json::json!({
+            "groups": ["bad|cred"]
+        }))
+        .unwrap();
+        assert_eq!(
+            update_credential(State(state.clone()), Path(1), Json(bad_cred_update))
+                .await
+                .into_response()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let ok_cred_update: UpdateCredentialRequest = serde_json::from_value(serde_json::json!({
+            "groups": ["auto-cred-group"]
+        }))
+        .unwrap();
+        assert_eq!(
+            update_credential(State(state.clone()), Path(1), Json(ok_cred_update))
+                .await
+                .into_response()
+                .status(),
+            StatusCode::OK
+        );
+        assert!(state.groups.exists("auto-cred-group"));
+
+        // 禁止删除内置 default 分组（即便带 force=true）
+        let del_default = delete_group(
+            State(state.clone()),
+            Path("default".into()),
+            Query(crate::admin::types::DeleteGroupQuery { force: true }),
+        )
+        .await
+        .into_response();
+        assert_eq!(del_default.status(), StatusCode::BAD_REQUEST);
+        assert!(state.groups.exists("default"));
+    }
+
+    #[tokio::test]
+    async fn update_client_key_rejects_empty_name_and_clears_sell_multiplier() {
+        let state = test_admin_state();
+        let created = state
+            .client_keys
+            .create("initial-name".into(), None, None);
+        state
+            .client_keys
+            .set_sell_multiplier(created.id, Some(2.5));
+        assert_eq!(state.client_keys.sell_multiplier_of(created.id), 2.5);
+
+        let empty_name_req: UpdateClientKeyRequest =
+            serde_json::from_str(r#"{"name": "   "}"#).unwrap();
+        let bad_resp = update_client_key(
+            State(state.clone()),
+            Path(created.id),
+            Json(empty_name_req),
+        )
+        .await
+        .into_response();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+        let bad_body = response_json(bad_resp).await;
+        assert_eq!(bad_body["error"]["message"], "Key 名称不能为空");
+        assert_eq!(state.client_keys.list()[0].name, "initial-name");
+
+        // 显式 null 清除 sellMultiplier 回到 1.0
+        let clear_mult_req: UpdateClientKeyRequest =
+            serde_json::from_str(r#"{"name": "renamed-key", "sellMultiplier": null}"#).unwrap();
+        let ok_resp = update_client_key(
+            State(state.clone()),
+            Path(created.id),
+            Json(clear_mult_req),
+        )
+        .await
+        .into_response();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(state.client_keys.list()[0].name, "renamed-key");
+        assert_eq!(state.client_keys.sell_multiplier_of(created.id), 1.0);
+    }
 }

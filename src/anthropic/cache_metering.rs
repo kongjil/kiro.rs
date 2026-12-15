@@ -345,9 +345,11 @@ impl RemoteCacheStore for RedisCacheStore {
                         let now = now_secs();
                         if entry.expires_at > now {
                             let ttl = entry.ttl_secs.clamp(60, MAX_TTL_SECS);
+                            let target_expires = entry.expires_at.max(now + ttl);
+                            let redis_ex = (target_expires - now).clamp(60, MAX_TTL_SECS);
                             let _: redis::RedisResult<()> = redis::cmd("EXPIRE")
                                 .arg(&key)
-                                .arg(ttl)
+                                .arg(redis_ex)
                                 .query_async(&mut conn)
                                 .await;
                             return Ok::<Option<u32>, redis::RedisError>(Some(entry.tokens));
@@ -375,27 +377,42 @@ impl RemoteCacheStore for RedisCacheStore {
         Box::pin(async move {
             let ttl = ttl_secs.clamp(60, MAX_TTL_SECS);
             let now = now_secs();
-            let entry = CacheEntry {
-                tokens,
-                ttl_secs: ttl,
-                expires_at: now + ttl,
-                last_hit_at: now,
-            };
-            let json = match serde_json::to_string(&entry) {
-                Ok(j) => j,
-                Err(e) => {
-                    self.logger.warn("record 序列化", &e);
-                    return;
-                }
-            };
+            let new_expires_at = now + ttl;
             let key = redis_entry_key(hash);
             let mut conn = self.manager.clone();
             let fut = async {
+                let existing_raw: Option<String> =
+                    redis::cmd("GET").arg(&key).query_async(&mut conn).await?;
+                let (effective_ttl, effective_expires_at) = existing_raw
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<CacheEntry>(s).ok())
+                    .filter(|existing| existing.expires_at > now)
+                    .map(|existing| {
+                        (
+                            existing.ttl_secs.max(ttl),
+                            existing.expires_at.max(new_expires_at),
+                        )
+                    })
+                    .unwrap_or((ttl, new_expires_at));
+                let entry = CacheEntry {
+                    tokens,
+                    ttl_secs: effective_ttl,
+                    expires_at: effective_expires_at,
+                    last_hit_at: now,
+                };
+                let json = match serde_json::to_string(&entry) {
+                    Ok(j) => j,
+                    Err(e) => {
+                        self.logger.warn("record 序列化", &e);
+                        return Ok(());
+                    }
+                };
+                let redis_ex = (effective_expires_at - now).clamp(60, MAX_TTL_SECS);
                 redis::cmd("SET")
                     .arg(&key)
                     .arg(&json)
                     .arg("EX")
-                    .arg(ttl)
+                    .arg(redis_ex)
                     .query_async(&mut conn)
                     .await
             };
@@ -462,7 +479,7 @@ impl RemoteCacheStore for FakeRemoteStore {
                 if entry.expires_at > now {
                     let ttl = entry.ttl_secs.clamp(60, MAX_TTL_SECS);
                     entry.last_hit_at = now;
-                    entry.expires_at = now + ttl;
+                    entry.expires_at = entry.expires_at.max(now + ttl);
                     return Some(entry.tokens);
                 }
             }
@@ -479,13 +496,21 @@ impl RemoteCacheStore for FakeRemoteStore {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let ttl = ttl_secs.clamp(60, MAX_TTL_SECS);
             let now = now_secs();
+            let new_expires_at = now + ttl;
             let mut map = self.entries.lock();
+            let (effective_ttl, effective_expires_at) = match map.get(&hash) {
+                Some(existing) if existing.expires_at > now => (
+                    existing.ttl_secs.max(ttl),
+                    existing.expires_at.max(new_expires_at),
+                ),
+                _ => (ttl, new_expires_at),
+            };
             map.insert(
                 hash,
                 CacheEntry {
                     tokens,
-                    ttl_secs: ttl,
-                    expires_at: now + ttl,
+                    ttl_secs: effective_ttl,
+                    expires_at: effective_expires_at,
                     last_hit_at: now,
                 },
             );
@@ -843,7 +868,7 @@ impl CacheMeter {
                 let ttl = entry.ttl_secs.clamp(60, MAX_TTL_SECS);
                 entry.ttl_secs = ttl;
                 entry.last_hit_at = now;
-                entry.expires_at = now + ttl;
+                entry.expires_at = entry.expires_at.max(now + ttl);
                 Some(entry.tokens)
             } else {
                 None
@@ -938,17 +963,26 @@ impl CacheMeter {
         tracing::debug!("cache_meter miss reason=no_seed");
     }
 
-    /// 写入单个断点条目，按指定的 ttl_secs 设置过期时间
+    /// 写入单个断点条目，按指定的 ttl_secs 设置过期时间。
+    /// 若同一指纹已有未过期且更晚过期的条目，保留较晚的 `expires_at`（绝不把剩余 1h TTL 降级为 5m）。
     pub fn record_entry(&self, hash: u64, tokens: u32, ttl_secs: i64) {
         let ttl = ttl_secs.clamp(60, MAX_TTL_SECS);
         let now = now_secs();
+        let new_expires_at = now + ttl;
         let mut inner = self.inner.lock();
+        let (effective_ttl, effective_expires_at) = match inner.entries.get(&hash) {
+            Some(existing) if existing.expires_at > now => (
+                existing.ttl_secs.max(ttl),
+                existing.expires_at.max(new_expires_at),
+            ),
+            _ => (ttl, new_expires_at),
+        };
         inner.entries.insert(
             hash,
             CacheEntry {
                 tokens,
-                ttl_secs: ttl,
-                expires_at: now + ttl,
+                ttl_secs: effective_ttl,
+                expires_at: effective_expires_at,
                 last_hit_at: now,
             },
         );
@@ -1587,9 +1621,10 @@ pub async fn compute_cache_usage(
         // 本地必须记录
         cache.record_entry(hash, tokens, bp.ttl_secs);
 
-        // 若配置了远端，写入远端（附带轻量去重锁尝试，不阻塞）
-        if let Some(remote) = &cache.remote {
-            let _ = remote.try_acquire_lock(hash, 1500).await;
+        // 若配置了远端，仅在获取轻量去重短锁成功时写入远端，避免多实例并发重复写
+        if let Some(remote) = &cache.remote
+            && remote.try_acquire_lock(hash, 1500).await
+        {
             remote.record_entry(hash, tokens, bp.ttl_secs).await;
         }
     }
@@ -4983,6 +5018,73 @@ mod tests {
             flush_count_within(10, 200, false).await,
             0,
             "persist 关闭时落盘分支必须完全不执行"
+        );
+    }
+
+    #[tokio::test]
+    async fn record_entry_never_downgrades_longer_unexpired_ttl() {
+        let now = now_secs();
+        let hash = 0x1122_3344_5566_7788;
+
+        // 1. 本地内存存储：先写入 1h (3600s)，再用 5m (300s) 覆盖写入同一指纹
+        let cache = CacheMeter::new(None);
+        cache.record_entry(hash, 500, 3_600);
+        let initial_exp = cache.inner.lock().entries[&hash].expires_at;
+        assert!(initial_exp >= now + 3_590);
+
+        cache.record_entry(hash, 500, 300);
+        {
+            let entry = &cache.inner.lock().entries[&hash];
+            assert!(
+                entry.expires_at >= initial_exp,
+                "5m record_entry must not downgrade 1h expires_at ({} < {})",
+                entry.expires_at,
+                initial_exp
+            );
+            assert_eq!(entry.ttl_secs, 3_600);
+        }
+
+        // 模拟 400 秒后（超过 5m，但远未到 1h）：依然必须命中
+        cache.inner.lock().entries.get_mut(&hash).unwrap().expires_at -= 400;
+        assert_eq!(cache.lookup_and_renew(hash), Some(500));
+
+        // 2. 远端存储实现：同样保留更晚的 expires_at
+        let remote = FakeRemoteStore::default();
+        remote.record_entry(hash, 500, 3_600).await;
+        let remote_initial_exp = remote.entries.lock()[&hash].expires_at;
+        remote.record_entry(hash, 500, 300).await;
+        let remote_after_exp = remote.entries.lock()[&hash].expires_at;
+        assert!(
+            remote_after_exp >= remote_initial_exp,
+            "remote 5m record_entry must not downgrade 1h expires_at"
+        );
+    }
+
+    #[tokio::test]
+    async fn compute_cache_usage_respects_remote_try_acquire_lock() {
+        let remote = Arc::new(FakeRemoteStore::default());
+        // 模拟冷启动并发：关闭远端 lookup 命中，使两个实例同时走冷启动写入分支
+        remote
+            .fail_lookups
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let req = build_request_with_system_breakpoint();
+        let instance_a = CacheMeter::with_remote(None, Some(remote.clone()));
+        let instance_b = CacheMeter::with_remote(None, Some(remote.clone()));
+
+        let _ = compute_cache_usage(&instance_a, &req, 42).await;
+        assert_eq!(
+            remote.record_count.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "first instance acquires lock and records entry"
+        );
+
+        // 锁仍在有效期内，第二个并发冷启动实例在 try_acquire_lock 返回 false 时应跳过重复写远端
+        let _ = compute_cache_usage(&instance_b, &req, 42).await;
+        assert_eq!(
+            remote.record_count.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "second concurrent instance must respect false from try_acquire_lock"
         );
     }
 }

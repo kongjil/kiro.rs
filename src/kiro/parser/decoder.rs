@@ -232,9 +232,13 @@ impl EventStreamDecoder {
                     });
                 }
 
-                // 根据错误类型采用不同的恢复策略
-                self.try_recover(&e);
-                self.state = DecoderState::Recovering;
+                // 根据错误类型采用不同的恢复策略；成功推进缓冲区后回到 Ready 状态，
+                // 使 decode_iter() 能在后续迭代继续消费当前缓冲区内剩余的合法帧。
+                if self.try_recover(&e) {
+                    self.state = DecoderState::Ready;
+                } else {
+                    self.state = DecoderState::Recovering;
+                }
                 Err(e)
             }
         }
@@ -250,9 +254,11 @@ impl EventStreamDecoder {
     /// 根据错误类型采用不同的恢复策略（参考 kiro-kt 的设计）：
     /// - Prelude 阶段错误（CRC 失败、长度异常）：跳过 1 字节，尝试找下一帧边界
     /// - Data 阶段错误（Message CRC 失败、Header 解析失败）：跳过整个损坏帧
-    fn try_recover(&mut self, error: &ParseError) {
+    ///
+    /// 返回是否成功推进了内部缓冲区。
+    fn try_recover(&mut self, error: &ParseError) -> bool {
         if self.buffer.is_empty() {
-            return;
+            return false;
         }
 
         match error {
@@ -268,6 +274,7 @@ impl EventStreamDecoder {
                     skipped_byte,
                     self.bytes_skipped
                 );
+                true
             }
 
             // Data 阶段错误：帧边界正确但数据损坏，跳过整个帧
@@ -286,7 +293,7 @@ impl EventStreamDecoder {
                         tracing::warn!("Data 错误恢复: 跳过损坏帧 ({} 字节)", total_length);
                         self.buffer.advance(total_length);
                         self.bytes_skipped += total_length;
-                        return;
+                        return true;
                     }
                 }
 
@@ -299,6 +306,7 @@ impl EventStreamDecoder {
                     skipped_byte,
                     self.bytes_skipped
                 );
+                true
             }
 
             // 其他错误：逐字节跳过
@@ -311,6 +319,7 @@ impl EventStreamDecoder {
                     skipped_byte,
                     self.bytes_skipped
                 );
+                true
             }
         }
     }
@@ -358,5 +367,38 @@ mod tests {
 
         let result = decoder.decode();
         assert!(matches!(result, Ok(None)));
+    }
+
+    fn build_raw_frame(payload: &[u8]) -> Vec<u8> {
+        use super::super::crc::crc32;
+
+        let total_length = (PRELUDE_SIZE + payload.len() + 4) as u32;
+        let mut frame = Vec::with_capacity(total_length as usize);
+        frame.extend_from_slice(&total_length.to_be_bytes());
+        frame.extend_from_slice(&0u32.to_be_bytes()); // header_length = 0
+        let prelude_crc = crc32(&frame[0..8]);
+        frame.extend_from_slice(&prelude_crc.to_be_bytes());
+        frame.extend_from_slice(payload);
+        let msg_crc = crc32(&frame);
+        frame.extend_from_slice(&msg_crc.to_be_bytes());
+        frame
+    }
+
+    #[test]
+    fn test_decode_iter_continues_decoding_buffered_frames_after_recovery() {
+        let mut chunk = vec![0x00]; // 1 个错位垃圾字节（使前 4 字节看起来像一个大 total_length）
+        chunk.extend_from_slice(&build_raw_frame(br#"{"seq":1}"#));
+        chunk.extend_from_slice(&build_raw_frame(br#"{"seq":2}"#));
+
+        let mut decoder = EventStreamDecoder::new();
+        decoder.feed(&chunk).unwrap();
+
+        let results: Vec<_> = decoder.decode_iter().collect();
+        assert_eq!(results.len(), 3, "expected 1 error followed by 2 frames");
+        assert!(results[0].is_err());
+        assert_eq!(results[1].as_ref().unwrap().payload, br#"{"seq":1}"#);
+        assert_eq!(results[2].as_ref().unwrap().payload, br#"{"seq":2}"#);
+        assert!(!decoder.has_pending_data());
+        assert_eq!(decoder.state, DecoderState::Ready);
     }
 }

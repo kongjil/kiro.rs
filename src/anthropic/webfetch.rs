@@ -11,7 +11,9 @@
 //! - 重定向手动跟随，每一跳重新校验；
 //! - 响应体与正文都有上限，避免被超大文件拖死。
 
-use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(test)]
+use std::net::ToSocketAddrs;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -22,6 +24,10 @@ use super::stream::CompletedToolUse;
 const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
 /// 单张直链图片最多允许下载的字节数（20 MiB）。
 const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+/// 单次请求最多允许解析下载的直链图片数量。
+const MAX_URL_IMAGES_PER_REQUEST: usize = 32;
+/// 单次请求所有直链图片累计允许下载的最大原始字节数（64 MiB）。
+const MAX_TOTAL_URL_IMAGE_BYTES_PER_REQUEST: usize = 64 * 1024 * 1024;
 /// 回喂给模型 / 返回给客户端的正文上限（字符）。
 const MAX_TEXT_CHARS: usize = 100_000;
 /// 最多跟随的重定向次数。
@@ -247,20 +253,22 @@ async fn fetch_text(
     raw_url: &str,
     policy: &WebFetchPolicy,
 ) -> Result<(String, String, String, bool), &'static str> {
+    fetch_text_with_options(raw_url, policy, false).await
+}
+
+async fn fetch_text_with_options(
+    raw_url: &str,
+    policy: &WebFetchPolicy,
+    allow_loopback: bool,
+) -> Result<(String, String, String, bool), &'static str> {
     if raw_url.len() > 8192 {
         return Err("url_too_long");
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
-        // 重定向自己跟随：每一跳都要重新做域名策略与内网校验。
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| "unavailable")?;
 
     let mut current = normalize_url(raw_url)?;
 
     let mut hops = 0usize;
-    let response = loop {
+    let (final_url, response) = loop {
         if !super::websearch::is_url_allowed_by_domain_policy(
             &current,
             policy.allowed_domains.as_deref(),
@@ -268,16 +276,23 @@ async fn fetch_text(
         ) {
             return Err("url_not_allowed");
         }
-        let target = parse_and_check(&current)?;
+        let hop = resolve_and_check_hop(&current, allow_loopback)
+            .await
+            .map_err(|_| "url_not_accessible")?;
+        let client = build_pinned_client(
+            Duration::from_secs(REQUEST_TIMEOUT_SECS),
+            hop.pinned_domain.as_ref(),
+        )
+        .map_err(|_| "unavailable")?;
         let response = client
-            .get(target.clone())
+            .get(hop.url.clone())
             .header(reqwest::header::USER_AGENT, USER_AGENT)
             .send()
             .await
             .map_err(|_| "url_not_accessible")?;
 
-        if !response.status().is_redirection() {
-            break (target, response);
+        if !is_redirect_status(response.status()) {
+            break (hop.url, response);
         }
         if hops >= MAX_REDIRECTS {
             return Err("url_not_accessible");
@@ -288,12 +303,10 @@ async fn fetch_text(
             .get(reqwest::header::LOCATION)
             .and_then(|value| value.to_str().ok())
             .ok_or("url_not_accessible")?;
-        current = target
-            .join(location)
+        current = resolve_redirect_url(&hop.url, location)
             .map_err(|_| "url_not_accessible")?
             .to_string();
     };
-    let (final_url, response) = response;
 
     if !response.status().is_success() {
         return Err("url_not_accessible");
@@ -344,7 +357,13 @@ async fn fetch_text(
 
 fn normalize_url(raw: &str) -> Result<String, &'static str> {
     let trimmed = raw.trim();
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    if trimmed
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    {
         return Ok(trimmed.to_string());
     }
     if trimmed.contains("://") {
@@ -354,42 +373,183 @@ fn normalize_url(raw: &str) -> Result<String, &'static str> {
     Ok(format!("https://{trimmed}"))
 }
 
-/// 解析并校验目标：只允许 http/https，且解析结果不得落在内网。
+enum ParsedHost<'a> {
+    Ip(IpAddr),
+    Domain(&'a str),
+}
+
+/// 从 `reqwest::Url` 提取规范化主机（正确识别带方括号的 IPv6 字面量如 `http://[::1]:8080/`）。
+fn extract_url_host(parsed: &reqwest::Url) -> Option<ParsedHost<'_>> {
+    if let Some(domain) = parsed.domain() {
+        if domain.is_empty() {
+            return None;
+        }
+        if let Ok(ip) = domain.parse::<IpAddr>() {
+            return Some(ParsedHost::Ip(ip));
+        }
+        return Some(ParsedHost::Domain(domain));
+    }
+    let host_str = parsed.host_str()?;
+    if let Some(v6_str) = host_str.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let v6 = v6_str.parse::<Ipv6Addr>().ok()?;
+        return Some(ParsedHost::Ip(IpAddr::V6(v6)));
+    }
+    if let Ok(ip) = host_str.parse::<IpAddr>() {
+        return Some(ParsedHost::Ip(ip));
+    }
+    None
+}
+
+fn is_redirect_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedirectError {
+    InvalidLocation,
+    SchemeDowngrade,
+    UnsupportedScheme,
+}
+
+fn resolve_redirect_url(
+    current: &reqwest::Url,
+    location: &str,
+) -> Result<reqwest::Url, RedirectError> {
+    let next = current
+        .join(location)
+        .map_err(|_| RedirectError::InvalidLocation)?;
+    match next.scheme() {
+        "http" | "https" => {}
+        _ => return Err(RedirectError::UnsupportedScheme),
+    }
+    if current.scheme() == "https" && next.scheme() != "https" {
+        return Err(RedirectError::SchemeDowngrade);
+    }
+    Ok(next)
+}
+
+struct ValidatedHop {
+    url: reqwest::Url,
+    pinned_domain: Option<(String, Vec<SocketAddr>)>,
+}
+
+enum HopCheckError {
+    InvalidUrl,
+    UnsupportedScheme,
+    MissingHost,
+    DnsFailed,
+    DisallowedAddress,
+}
+
+async fn resolve_and_check_hop(
+    url: &str,
+    allow_loopback: bool,
+) -> Result<ValidatedHop, HopCheckError> {
+    let parsed = reqwest::Url::parse(url.trim()).map_err(|_| HopCheckError::InvalidUrl)?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        _ => return Err(HopCheckError::UnsupportedScheme),
+    }
+
+    let is_disallowed = |ip: IpAddr| {
+        if allow_loopback && ip.is_loopback() {
+            false
+        } else {
+            is_blocked_ip(ip)
+        }
+    };
+
+    match extract_url_host(&parsed).ok_or(HopCheckError::MissingHost)? {
+        ParsedHost::Ip(ip) => {
+            if is_disallowed(ip) {
+                return Err(HopCheckError::DisallowedAddress);
+            }
+            Ok(ValidatedHop {
+                url: parsed,
+                pinned_domain: None,
+            })
+        }
+        ParsedHost::Domain(domain) => {
+            let domain_owned = domain.to_string();
+            let port = parsed.port_or_known_default().unwrap_or(443);
+            let resolved = tokio::net::lookup_host((domain_owned.as_str(), port))
+                .await
+                .map_err(|_| HopCheckError::DnsFailed)?;
+            let mut checked_addrs = Vec::new();
+            for addr in resolved {
+                if is_disallowed(addr.ip()) {
+                    return Err(HopCheckError::DisallowedAddress);
+                }
+                checked_addrs.push(addr);
+            }
+            if checked_addrs.is_empty() {
+                return Err(HopCheckError::DnsFailed);
+            }
+            Ok(ValidatedHop {
+                url: parsed,
+                pinned_domain: Some((domain_owned, checked_addrs)),
+            })
+        }
+    }
+}
+
+fn build_pinned_client(
+    timeout: Duration,
+    pinned_domain: Option<&(String, Vec<SocketAddr>)>,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .no_proxy()
+        // 重定向自己跟随：每一跳都要重新做域名策略、降级检查与 DNS 钉扎校验。
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some((domain, addrs)) = pinned_domain {
+        builder = builder.resolve_to_addrs(domain, addrs);
+        if let Some(stripped) = domain.strip_suffix('.')
+            && !stripped.is_empty()
+        {
+            builder = builder.resolve_to_addrs(stripped, addrs);
+        }
+    }
+    builder.build()
+}
+
+/// 同步解析并校验目标（供同步单测使用）：只允许 http/https，且解析结果不得落在内网。
+#[cfg(test)]
 fn parse_and_check(url: &str) -> Result<reqwest::Url, &'static str> {
     let parsed = reqwest::Url::parse(url).map_err(|_| "url_not_accessible")?;
     match parsed.scheme() {
         "http" | "https" => {}
         _ => return Err("url_not_accessible"),
     }
-    let host = parsed.host_str().ok_or("url_not_accessible")?;
-
-    // IP 字面量直接判定；域名解析后逐个判定（避免 DNS 指向内网）。
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return if is_blocked_ip(ip) {
-            Err("url_not_accessible")
-        } else {
+    match extract_url_host(&parsed).ok_or("url_not_accessible")? {
+        ParsedHost::Ip(ip) => {
+            if is_blocked_ip(ip) {
+                Err("url_not_accessible")
+            } else {
+                Ok(parsed)
+            }
+        }
+        ParsedHost::Domain(domain) => {
+            let port = parsed.port_or_known_default().unwrap_or(443);
+            let mut resolved = false;
+            for addr in (domain, port)
+                .to_socket_addrs()
+                .map_err(|_| "url_not_accessible")?
+            {
+                resolved = true;
+                if is_blocked_ip(addr.ip()) {
+                    return Err("url_not_accessible");
+                }
+            }
+            if !resolved {
+                return Err("url_not_accessible");
+            }
             Ok(parsed)
-        };
-    }
-
-    let port = parsed.port_or_known_default().unwrap_or(443);
-    let mut resolved = false;
-    for addr in (host, port)
-        .to_socket_addrs()
-        .map_err(|_| "url_not_accessible")?
-    {
-        resolved = true;
-        if is_blocked_ip(addr.ip()) {
-            return Err("url_not_accessible");
         }
     }
-    if !resolved {
-        return Err("url_not_accessible");
-    }
-    Ok(parsed)
 }
 
-/// 回环、私网、链路本地、ULA、云元数据网段一律拒绝。
+/// 回环、私网、链路本地、ULA、组播、保留段、NAT64/6to4/v4-compat 与云元数据网段一律拒绝。
 fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_blocked_v4(v4),
@@ -397,10 +557,25 @@ fn is_blocked_ip(ip: IpAddr) -> bool {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_blocked_v4(mapped);
             }
+            let seg = v6.segments();
+            // NAT64 well-known prefix 64:ff9b::/96 与 local-use 64:ff9b:1::/48
+            let is_nat64_wkp =
+                seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0];
+            let is_nat64_local = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001;
+            // 6to4 2002::/16（内嵌任意 IPv4）
+            let is_6to4 = seg[0] == 0x2002;
+            // 已废弃的 IPv4-compatible ::/96（含 :: 与 ::1）
+            let is_v4_compat = seg[0..6] == [0; 6];
+
             v6.is_loopback()
                 || v6.is_unspecified()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA
-                || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10 链路本地
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA
+                || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 链路本地
+                || is_nat64_wkp
+                || is_nat64_local
+                || is_6to4
+                || is_v4_compat
         }
     }
 }
@@ -413,57 +588,96 @@ fn is_blocked_v4(v4: Ipv4Addr) -> bool {
         || v4.is_unspecified()
         || v4.is_broadcast()
         || v4.is_documentation()
+        || v4.is_multicast()
         || a == 0
+        // 240.0.0.0/4：Class E 保留网段
+        || a >= 240
         // 100.64.0.0/10：运营商级 NAT，常被用作内网跳板
         || (a == 100 && (64..128).contains(&b))
 }
 
+fn starts_with_ignore_ascii_case(bytes: &[u8], prefix: &[u8]) -> bool {
+    bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+fn find_bytes_ignore_ascii_case(haystack: &[u8], closing: &[u8]) -> Option<usize> {
+    haystack
+        .windows(closing.len())
+        .position(|w| w.eq_ignore_ascii_case(closing))
+}
+
 /// 极简 HTML 转文本：去掉脚本 / 样式 / 注释与标签，压缩空白，还原常见实体。
+///
+/// 全程基于原始字节切片与 ASCII 大小写不敏感窗口匹配，零临时堆分配，避免在多字节 CJK
+/// 文本上退化为 `O(N^2)` 拷贝风暴。
 fn html_to_text(html: &str) -> String {
+    const SKIP_SECTIONS: &[(&[u8], &[u8])] = &[
+        (b"<script", b"</script>"),
+        (b"<style", b"</style>"),
+        (b"<noscript", b"</noscript>"),
+    ];
+    const BLOCK_TAGS: &[&[u8]] = &[
+        b"<br", b"<p", b"<div", b"<li", b"<tr", b"<h1", b"<h2", b"<h3", b"<h4", b"<h5", b"<h6",
+        b"</p", b"</div", b"</li", b"</tr", b"</h1", b"</h2", b"</h3", b"</h4", b"</h5", b"</h6",
+    ];
+
     let mut out = String::with_capacity(html.len() / 2);
     let mut index = 0usize;
 
     while index < html.len() {
         let rest = &html[index..];
+        let rest_bytes = rest.as_bytes();
 
-        if rest.starts_with('<') {
-            let head = rest.get(..16).unwrap_or(rest).to_ascii_lowercase();
-            // 整段跳过的内容：脚本、样式、注释
-            let skip_to = ["<script", "<style", "<noscript", "<!--"]
-                .iter()
-                .find(|tag| head.starts_with(*tag))
-                .map(|tag| match *tag {
-                    "<script" => "</script",
-                    "<style" => "</style",
-                    "<noscript" => "</noscript",
-                    _ => "-->",
-                });
-            if let Some(closing) = skip_to {
-                let consumed = rest
-                    .to_ascii_lowercase()
-                    .find(closing)
-                    .map(|pos| pos + closing.len())
-                    .unwrap_or(rest.len());
+        if rest_bytes[0] == b'<' {
+            let head = &rest_bytes[..rest_bytes.len().min(16)];
+
+            if starts_with_ignore_ascii_case(head, b"<!--") {
+                let consumed = find_bytes_ignore_ascii_case(&rest_bytes[4..], b"-->")
+                    .map(|pos| 4 + pos + 3)
+                    .unwrap_or(rest_bytes.len());
                 index += consumed;
                 out.push(' ');
                 continue;
             }
 
-            let block = head.as_str();
-            let is_block = [
-                "<br", "<p", "<div", "<li", "<tr", "<h1", "<h2", "<h3", "<h4", "<h5", "<h6",
-                "</p", "</div", "</li", "</tr", "</h1", "</h2", "</h3", "</h4", "</h5", "</h6",
-            ]
-            .iter()
-            .any(|tag| block.starts_with(tag));
-            index += rest.find('>').map(|pos| pos + 1).unwrap_or(rest.len());
+            // 整段跳过的内容：脚本、样式、noscript
+            let skip_to = SKIP_SECTIONS
+                .iter()
+                .find(|(open, _)| {
+                    starts_with_ignore_ascii_case(head, open)
+                        && head
+                            .get(open.len())
+                            .is_none_or(|b| !b.is_ascii_alphanumeric())
+                })
+                .map(|(_, closing)| *closing);
+            if let Some(closing) = skip_to {
+                let consumed = find_bytes_ignore_ascii_case(rest_bytes, closing)
+                    .map(|pos| pos + closing.len())
+                    .unwrap_or(rest_bytes.len());
+                index += consumed;
+                out.push(' ');
+                continue;
+            }
+
+            let is_block = BLOCK_TAGS
+                .iter()
+                .any(|tag| starts_with_ignore_ascii_case(head, tag));
+            let tag_end = rest_bytes
+                .iter()
+                .position(|&b| b == b'>')
+                .map(|pos| pos + 1)
+                .unwrap_or(rest_bytes.len());
+            index += tag_end;
             out.push(if is_block { '\n' } else { ' ' });
             continue;
         }
 
-        // 实体
-        if rest.starts_with('&')
-            && let Some(end) = rest.find(';').filter(|pos| *pos <= 10)
+        // 实体：仅在最多前 12 字节内查找 `;`，保持严格 O(N)
+        if rest_bytes[0] == b'&'
+            && let Some(end) = rest_bytes[..rest_bytes.len().min(12)]
+                .iter()
+                .position(|&b| b == b';')
+                .filter(|&pos| pos <= 10)
             && let Some(ch) = decode_entity(&rest[1..end])
         {
             out.push(ch);
@@ -551,57 +765,28 @@ fn detect_supported_image_media_type(bytes: &[u8], content_type_hdr: Option<&str
     }
 }
 
-fn parse_and_check_image_url(url: &str, allow_loopback: bool) -> Result<reqwest::Url, String> {
-    let parsed = reqwest::Url::parse(url.trim())
-        .map_err(|_| "Invalid image URL: must be a valid http or https URL".to_string())?;
-    match parsed.scheme() {
-        "http" | "https" => {}
-        _ => {
-            return Err("Invalid image URL: scheme must be http or https".to_string());
+fn map_image_hop_error(err: HopCheckError) -> String {
+    match err {
+        HopCheckError::InvalidUrl => {
+            "Invalid image URL: must be a valid http or https URL".to_string()
+        }
+        HopCheckError::UnsupportedScheme => {
+            "Invalid image URL: scheme must be http or https".to_string()
+        }
+        HopCheckError::MissingHost => "Invalid image URL: missing host".to_string(),
+        HopCheckError::DnsFailed => {
+            "Unable to download image from URL: DNS resolution failed".to_string()
+        }
+        HopCheckError::DisallowedAddress => {
+            "Unable to download image from URL: target address is not allowed".to_string()
         }
     }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| "Invalid image URL: missing host".to_string())?;
-
-    let is_disallowed = |ip: IpAddr| {
-        if allow_loopback && ip.is_loopback() {
-            false
-        } else {
-            is_blocked_ip(ip)
-        }
-    };
-
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return if is_disallowed(ip) {
-            Err("Unable to download image from URL: target address is not allowed".to_string())
-        } else {
-            Ok(parsed)
-        };
-    }
-
-    let port = parsed.port_or_known_default().unwrap_or(443);
-    let mut resolved = false;
-    for addr in (host, port)
-        .to_socket_addrs()
-        .map_err(|_| "Unable to download image from URL: DNS resolution failed".to_string())?
-    {
-        resolved = true;
-        if is_disallowed(addr.ip()) {
-            return Err(
-                "Unable to download image from URL: target address is not allowed".to_string(),
-            );
-        }
-    }
-    if !resolved {
-        return Err("Unable to download image from URL: DNS resolution failed".to_string());
-    }
-    Ok(parsed)
 }
 
 async fn fetch_image_as_base64_with_policy(
     raw_url: &str,
     allow_loopback: bool,
+    total_downloaded_bytes: &mut usize,
 ) -> Result<(String, String), String> {
     use base64::{Engine, engine::general_purpose::STANDARD};
 
@@ -612,23 +797,25 @@ async fn fetch_image_as_base64_with_policy(
     if trimmed.len() > 8192 {
         return Err("image.source.url exceeds maximum length".to_string());
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| "Unable to initialize HTTP client for image download".to_string())?;
 
     let mut current = trimmed.to_string();
     let mut hops = 0usize;
     let mut response = loop {
-        let target = parse_and_check_image_url(&current, allow_loopback)?;
+        let hop = resolve_and_check_hop(&current, allow_loopback)
+            .await
+            .map_err(map_image_hop_error)?;
+        let client = build_pinned_client(
+            Duration::from_secs(20),
+            hop.pinned_domain.as_ref(),
+        )
+        .map_err(|_| "Unable to initialize HTTP client for image download".to_string())?;
         let resp = client
-            .get(target.clone())
+            .get(hop.url.clone())
             .header(reqwest::header::USER_AGENT, USER_AGENT)
             .send()
             .await
             .map_err(|_| "Unable to download image from URL".to_string())?;
-        if !resp.status().is_redirection() {
+        if !is_redirect_status(resp.status()) {
             break resp;
         }
         if hops >= MAX_REDIRECTS {
@@ -640,9 +827,19 @@ async fn fetch_image_as_base64_with_policy(
             .get(reqwest::header::LOCATION)
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| "Unable to download image from URL: invalid redirect".to_string())?;
-        current = target
-            .join(location)
-            .map_err(|_| "Unable to download image from URL: invalid redirect".to_string())?
+        current = resolve_redirect_url(&hop.url, location)
+            .map_err(|err| match err {
+                RedirectError::SchemeDowngrade => {
+                    "Unable to download image from URL: redirect from https to http is not allowed"
+                        .to_string()
+                }
+                RedirectError::UnsupportedScheme => {
+                    "Invalid image URL: scheme must be http or https".to_string()
+                }
+                RedirectError::InvalidLocation => {
+                    "Unable to download image from URL: invalid redirect".to_string()
+                }
+            })?
             .to_string();
     };
 
@@ -668,11 +865,22 @@ async fn fetch_image_as_base64_with_policy(
         if body.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
             return Err("Image at URL exceeds maximum allowed size (20 MB)".to_string());
         }
+        if total_downloaded_bytes
+            .saturating_add(body.len())
+            .saturating_add(chunk.len())
+            > MAX_TOTAL_URL_IMAGE_BYTES_PER_REQUEST
+        {
+            return Err(
+                "Total downloaded URL images in request exceed maximum allowed size (64 MiB)"
+                    .to_string(),
+            );
+        }
         body.extend_from_slice(&chunk);
     }
     if body.is_empty() {
         return Err("Unable to download image from URL: response body is empty".to_string());
     }
+    *total_downloaded_bytes = total_downloaded_bytes.saturating_add(body.len());
 
     let media_type = detect_supported_image_media_type(&body, content_type_hdr.as_deref())
         .ok_or_else(|| {
@@ -682,19 +890,17 @@ async fn fetch_image_as_base64_with_policy(
     Ok((media_type.to_string(), STANDARD.encode(&body)))
 }
 
+fn is_url_image_block(block: &Value) -> bool {
+    block.get("type").and_then(Value::as_str) == Some("image")
+        && block.pointer("/source/type").and_then(Value::as_str) == Some("url")
+}
+
 async fn resolve_url_image_block(
     block: &mut Value,
     allow_loopback: bool,
+    total_downloaded_bytes: &mut usize,
 ) -> Result<(), super::types::ErrorResponse> {
-    if block.get("type").and_then(Value::as_str) != Some("image") {
-        return Ok(());
-    }
-    let is_url_source = block
-        .get("source")
-        .and_then(|s| s.get("type"))
-        .and_then(Value::as_str)
-        == Some("url");
-    if !is_url_source {
+    if !is_url_image_block(block) {
         return Ok(());
     }
     let raw_url = block
@@ -703,9 +909,10 @@ async fn resolve_url_image_block(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let (media_type, data_b64) = fetch_image_as_base64_with_policy(&raw_url, allow_loopback)
-        .await
-        .map_err(|msg| super::types::ErrorResponse::new("invalid_request_error", msg))?;
+    let (media_type, data_b64) =
+        fetch_image_as_base64_with_policy(&raw_url, allow_loopback, total_downloaded_bytes)
+            .await
+            .map_err(|msg| super::types::ErrorResponse::new("invalid_request_error", msg))?;
     block["source"] = json!({
         "type": "base64",
         "media_type": media_type,
@@ -718,38 +925,52 @@ async fn resolve_url_images_with_policy(
     payload: &mut super::types::MessagesRequest,
     allow_loopback: bool,
 ) -> Result<(), super::types::ErrorResponse> {
-    let has_any_url_image = payload.messages.iter().any(|msg| {
-        msg.content.as_array().is_some_and(|blocks| {
-            blocks.iter().any(|b| match b.get("type").and_then(Value::as_str) {
-                Some("image") => b.pointer("/source/type").and_then(Value::as_str) == Some("url"),
-                Some("tool_result") => b
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .is_some_and(|inner| {
-                        inner.iter().any(|ib| {
-                            ib.get("type").and_then(Value::as_str) == Some("image")
-                                && ib.pointer("/source/type").and_then(Value::as_str) == Some("url")
-                        })
-                    }),
-                _ => false,
-            })
+    let url_image_count: usize = payload
+        .messages
+        .iter()
+        .filter_map(|msg| msg.content.as_array())
+        .flat_map(|blocks| blocks.iter())
+        .map(|b| match b.get("type").and_then(Value::as_str) {
+            Some("image") => usize::from(is_url_image_block(b)),
+            Some("tool_result") => b
+                .get("content")
+                .and_then(Value::as_array)
+                .map_or(0, |inner| inner.iter().filter(|ib| is_url_image_block(ib)).count()),
+            _ => 0,
         })
-    });
-    if !has_any_url_image {
+        .sum();
+    if url_image_count == 0 {
         return Ok(());
     }
+    if url_image_count > MAX_URL_IMAGES_PER_REQUEST {
+        return Err(super::types::ErrorResponse::new(
+            "invalid_request_error",
+            format!(
+                "Too many URL images in request: maximum allowed is {MAX_URL_IMAGES_PER_REQUEST}"
+            ),
+        ));
+    }
 
+    let mut total_downloaded_bytes = 0usize;
     for msg in &mut payload.messages {
         let Some(blocks) = msg.content.as_array_mut() else {
             continue;
         };
         for block in blocks {
             match block.get("type").and_then(Value::as_str) {
-                Some("image") => resolve_url_image_block(block, allow_loopback).await?,
+                Some("image") => {
+                    resolve_url_image_block(block, allow_loopback, &mut total_downloaded_bytes)
+                        .await?;
+                }
                 Some("tool_result") => {
                     if let Some(inner) = block.get_mut("content").and_then(Value::as_array_mut) {
                         for ib in inner {
-                            resolve_url_image_block(ib, allow_loopback).await?;
+                            resolve_url_image_block(
+                                ib,
+                                allow_loopback,
+                                &mut total_downloaded_bytes,
+                            )
+                            .await?;
                         }
                     }
                 }
@@ -1033,5 +1254,130 @@ mod tests {
         assert_eq!(blocks[1]["content"][0]["source"]["data"], expected_b64);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn bracketed_ipv6_loopback_and_special_ranges_are_blocked() {
+        assert!(parse_and_check("http://[::1]:8990/").is_err());
+        assert!(parse_and_check("http://[64:ff9b::a9fe:a9fe]/").is_err());
+
+        for ip in [
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b:1::1",
+            "2002:7f00:1::1",
+            "::7f00:1",
+            "ff02::1",
+            "224.0.0.1",
+            "240.0.0.1",
+        ] {
+            assert!(is_blocked_ip(ip.parse().unwrap()), "{ip} must be blocked");
+        }
+
+        let outcome = fetch(&tool(json!({"url": "http://[::1]:8990/"}))).await;
+        assert!(matches!(
+            outcome,
+            FetchOutcome::Failed {
+                error_code: "url_not_accessible",
+                ..
+            }
+        ));
+
+        let nat64_outcome = fetch(&tool(json!({"url": "http://[64:ff9b::a9fe:a9fe]/"}))).await;
+        assert!(matches!(
+            nat64_outcome,
+            FetchOutcome::Failed {
+                error_code: "url_not_accessible",
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn redirect_rejects_https_to_http_downgrade_and_rechecks_ssrf() {
+        use axum::{Router, http::StatusCode, http::header, routing::get};
+
+        let https_origin = reqwest::Url::parse("https://example.com/start").unwrap();
+        assert_eq!(
+            resolve_redirect_url(&https_origin, "http://example.com/downgrade").unwrap_err(),
+            RedirectError::SchemeDowngrade
+        );
+        assert_eq!(
+            resolve_redirect_url(&https_origin, "/still-https")
+                .unwrap()
+                .as_str(),
+            "https://example.com/still-https"
+        );
+
+        let app = Router::new().route(
+            "/hop",
+            get(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "http://[64:ff9b::a9fe:a9fe]/meta")],
+                    "",
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let res = fetch_text_with_options(
+            &format!("http://{addr}/hop"),
+            &WebFetchPolicy::default(),
+            true,
+        )
+        .await;
+        assert_eq!(res.unwrap_err(), "url_not_accessible");
+
+        server.abort();
+    }
+
+    #[test]
+    fn html_to_text_handles_cjk_with_script_and_style_tags_without_copy_storm() {
+        // 构造 16 字节切分点恰好落在多字节中文字符内部，且含大小写混合 <SCRIPT>/<STYLE>/注释
+        let cjk_body = "中文段落测试内容，验证多字节边界不会触发全串重分配。".repeat(200);
+        let html = format!(
+            "<html><head><STYLE type=\"text/css\">body{{font-family:'宋体'}}/*中文样式*/</STYLE>\
+             <SCRIPT type=\"module\">const s = \"中文脚本 </p> <div>\";</SCRIPT></head>\
+             <body><!-- 顶部中文注释 --><h1>中文主标题</h1><p>{cjk_body}&amp;尾注</p></body></html>"
+        );
+        let text = html_to_text(&html);
+        assert!(text.contains("中文主标题"), "{text}");
+        assert!(text.contains("中文段落测试内容"), "{text}");
+        assert!(text.contains("&尾注"), "{text}");
+        assert!(!text.contains("中文脚本"), "{text}");
+        assert!(!text.contains("中文样式"), "{text}");
+        assert!(!text.contains("顶部中文注释"), "{text}");
+        assert!(!text.contains('<'), "{text}");
+        assert!(!text.contains('>'), "{text}");
+    }
+
+    #[tokio::test]
+    async fn url_image_resolver_enforces_per_request_image_count_cap() {
+        let images: Vec<Value> = (0..=MAX_URL_IMAGES_PER_REQUEST)
+            .map(|i| {
+                json!({
+                    "type": "image",
+                    "source": {
+                        "type": "url",
+                        "url": format!("https://example.com/img_{i}.png")
+                    }
+                })
+            })
+            .collect();
+        let mut req: super::super::types::MessagesRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": images}]
+        }))
+        .unwrap();
+        let err = resolve_url_images_with_policy(&mut req, true)
+            .await
+            .expect_err("more than 32 URL images must be rejected");
+        assert_eq!(err.error.error_type, "invalid_request_error");
+        assert!(err.error.message.contains("32"), "{}", err.error.message);
     }
 }

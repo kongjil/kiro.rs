@@ -384,7 +384,7 @@ pub struct AdminService {
     /// 已注册的端点名称集合（用于 add_credential 校验）
     known_endpoints: HashSet<String>,
     /// 代理 IP 池管理器
-    proxy_pool: ProxyPoolManager,
+    proxy_pool: Arc<ProxyPoolManager>,
     /// 在线镜像更新运行时配置
     update_config: Mutex<RuntimeUpdateConfig>,
     /// 凭据 metadata schema；设置页修改后即时生效。
@@ -715,6 +715,24 @@ fn subscription_type_from_title(title: Option<&str>) -> &'static str {
 /// 在线更新所需的版本号、changelog、二进制资产都从这里取。
 const GITHUB_RELEASES_REPO: &str = "ZyphrZero/kiro.rs";
 
+fn validate_and_normalize_credential_groups(
+    groups: Vec<String>,
+) -> Result<Vec<String>, AdminServiceError> {
+    let mut normalized = Vec::with_capacity(groups.len());
+    for raw in groups {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let valid = super::groups::validate_group_name(trimmed)
+            .map_err(|msg| AdminServiceError::InvalidCredential(msg.to_string()))?;
+        if !normalized.iter().any(|existing| existing == &valid) {
+            normalized.push(valid);
+        }
+    }
+    Ok(normalized)
+}
+
 impl AdminService {
     pub fn new(
         token_manager: Arc<MultiTokenManager>,
@@ -748,13 +766,16 @@ impl AdminService {
                 None => credential_metadata_schema(),
             };
 
-        let svc = Self {
+        Self {
             token_manager,
             kiro_provider: None,
             balance_cache: Mutex::new(balance_cache),
             cache_path,
             known_endpoints: known_endpoints.into_iter().collect(),
-            proxy_pool: ProxyPoolManager::new(proxy_pool_path, token_manager_tls_backend),
+            proxy_pool: Arc::new(ProxyPoolManager::new(
+                proxy_pool_path,
+                token_manager_tls_backend,
+            )),
             update_config: Mutex::new(update_config),
             credential_metadata_schema: Mutex::new(credential_metadata_schema),
             update_check_cache: Mutex::new(None),
@@ -769,24 +790,16 @@ impl AdminService {
             refusal_fallback: None,
             refusal_fallback_update_lock: Mutex::new(()),
             quota_alerts: Err("额度告警服务尚未初始化".into()),
-        };
-
-        // 后台任务：每 5 分钟清理过期的登录会话，防止内存泄漏
-        {
-            let idc = Arc::clone(&svc.idc_sessions);
-            let social = Arc::clone(&svc.social_sessions);
-            tokio::spawn(async move {
-                let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
-                loop {
-                    interval.tick().await;
-                    let now = Utc::now();
-                    idc.lock().retain(|_, s| now < s.expires_at);
-                    social.lock().retain(|_, s| now < s.expires_at);
-                }
-            });
         }
+    }
 
-        svc
+    /// 清理已过期的 Social / IdC 登录会话（释放临时回调服务器与端口）。
+    pub fn cleanup_expired_auth_sessions(&self) {
+        let now = Utc::now();
+        self.social_sessions
+            .lock()
+            .retain(|_, s| now < s.expires_at);
+        self.idc_sessions.lock().retain(|_, s| now < s.expires_at);
     }
 
     pub fn cost_store(&self) -> Option<&super::costs::CostStore> {
@@ -1505,8 +1518,10 @@ impl AdminService {
             .set_disabled(id, disabled)
             .map_err(|e| self.classify_error(e, id))?;
 
-        // 只有禁用的是当前凭据时才尝试切换到下一个
-        if disabled && id == current_id {
+        if !disabled {
+            self.token_manager.warm_model_cache_for(id);
+        } else if id == current_id {
+            // 只有禁用的是当前凭据时才尝试切换到下一个
             let _ = self.token_manager.switch_to_next();
         }
         Ok(())
@@ -1537,7 +1552,9 @@ impl AdminService {
         }
         self.token_manager
             .reset_and_enable(id)
-            .map_err(|e| self.classify_error(e, id))
+            .map_err(|e| self.classify_error(e, id))?;
+        self.token_manager.warm_model_cache_for(id);
+        Ok(())
     }
 
     pub fn clear_throttle(&self, id: u64) -> Result<(), AdminServiceError> {
@@ -2373,8 +2390,14 @@ impl AdminService {
         }
 
         // 构建凭据对象
+        let normalized_groups = validate_and_normalize_credential_groups(req.groups)?;
+        let proxy_url = req
+            .proxy_url
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty());
         let email = req.email.clone();
-        let wait_for_proxy_precheck = self.proxy_pool.quality_config().enabled;
+        let wait_for_proxy_precheck =
+            self.should_quarantine_for_proxy_precheck(proxy_url.as_deref());
         let new_cred = KiroCredentials {
             id: None,
             access_token: req.access_token,
@@ -2397,7 +2420,7 @@ impl AdminService {
             machine_id: req.machine_id,
             email: req.email,
             subscription_title: None, // 将在首次获取使用额度时自动更新
-            proxy_url: req.proxy_url,
+            proxy_url,
             proxy_username: req.proxy_username,
             proxy_password: req.proxy_password,
             proxy_auto_assigned: false,
@@ -2411,7 +2434,7 @@ impl AdminService {
             self_heal_model: None,
             kiro_api_key: req.kiro_api_key,
             endpoint: req.endpoint,
-            groups: req.groups,
+            groups: normalized_groups,
             source_channel: req.source_channel,
             metadata,
             // 并发 / RPM 默认跟随全局配置，添加后在编辑里单独覆盖
@@ -2427,6 +2450,10 @@ impl AdminService {
             .add_credential(new_cred)
             .await
             .map_err(|e| self.classify_add_error(e))?;
+
+        if wait_for_proxy_precheck {
+            self.spawn_proxy_quality_precheck();
+        }
 
         // 主动获取余额（含订阅等级 / 邮箱）并写入缓存，添加后立即可见。
         // 仅验活路径需要；"直接导入"路径跳过以省掉这次上游往返。
@@ -2586,6 +2613,10 @@ impl AdminService {
                 )));
             }
         }
+        let normalized_groups = req
+            .groups
+            .map(validate_and_normalize_credential_groups)
+            .transpose()?;
         self.token_manager
             .update_credential(
                 id,
@@ -2596,7 +2627,7 @@ impl AdminService {
                     .map(|v| if v.is_empty() { None } else { Some(v) }),
                 req.proxy_password
                     .map(|v| if v.is_empty() { None } else { Some(v) }),
-                req.groups,
+                normalized_groups,
                 req.source_channel
                     .map(|v| if v.is_empty() { None } else { Some(v) }),
                 metadata,
@@ -4361,12 +4392,49 @@ impl AdminService {
         })
     }
 
+    /// 判断新增凭据在入库前是否需要进入 `ProxyPrecheck` 隔离态：
+    /// 仅当代理纯净度检查开启且新凭据未显式指定独立代理时进入隔离。
+    fn should_quarantine_for_proxy_precheck(&self, proxy_url: Option<&str>) -> bool {
+        let has_explicit_proxy = proxy_url
+            .map(str::trim)
+            .is_some_and(|url| !url.is_empty());
+        self.proxy_pool.quality_config().enabled && !has_explicit_proxy
+    }
+
+    /// 异步触发一次后台代理纯净度预检与唯一出口 IP 分配（不阻塞添加/登录响应）。
+    fn spawn_proxy_quality_precheck(&self) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let proxy_pool = Arc::clone(&self.proxy_pool);
+        let token_manager = Arc::clone(&self.token_manager);
+        tokio::spawn(async move {
+            let result = Self::run_proxy_quality_check_inner(&proxy_pool, &token_manager).await;
+            tracing::info!(
+                "新增凭据后台代理预检完成：检查 {}，干净 {}，脏 {}，错误 {}，生成 {}，分配 {}",
+                result.checked,
+                result.clean,
+                result.dirty,
+                result.errors,
+                result.generated,
+                result.assigned
+            );
+        });
+    }
+
     /// 检查正在使用的代理；若账号数大于健康且出口 IP 唯一的代理数，
     /// 从 sid 模板生成候选链接并继续检查，直到满足账号数或模板耗尽。
     /// 重新分配后删除被替换下来的旧链接，池中只留在用和本轮检出的干净链接。
     pub async fn run_proxy_quality_check(&self) -> ProxyQualityRunResponse {
-        let _run_guard = self.proxy_pool.lock_quality_run().await;
-        let snapshot = self.token_manager.snapshot();
+        Self::run_proxy_quality_check_inner(&self.proxy_pool, &self.token_manager).await
+    }
+
+    async fn run_proxy_quality_check_inner(
+        proxy_pool: &ProxyPoolManager,
+        token_manager: &Arc<MultiTokenManager>,
+    ) -> ProxyQualityRunResponse {
+        let _run_guard = proxy_pool.lock_quality_run().await;
+        let snapshot = token_manager.snapshot();
         // 正常账号 + 等待代理预检的新账号都需要占用一个独立出口；手动禁用或
         // 因额度/鉴权失败禁用的账号不参与本轮预检。
         let target_credentials: Vec<_> = snapshot.entries.iter()
@@ -4379,48 +4447,48 @@ impl AdminService {
         let run_started = Utc::now().to_rfc3339();
         // 兼容直接在凭据编辑器中填入代理的旧用法：先把这些 URL 纳入代理池，
         // 这样插件可以记录 sid 模板并在后续缺口时自动生成替代链接。
-        let known_urls: HashSet<String> = self.proxy_pool.list().into_iter().map(|entry| entry.url).collect();
+        let known_urls: HashSet<String> = proxy_pool.list().into_iter().map(|entry| entry.url).collect();
         for url in target_credentials.iter().filter_map(|entry| entry.proxy_url.clone()) {
             if !known_urls.contains(&url) {
-                let _ = self.proxy_pool.add(url, Some("credential-imported".to_string()));
+                let _ = proxy_pool.add(url, Some("credential-imported".to_string()));
             }
         }
         let mut used_urls: HashSet<String> = target_credentials.iter()
             .filter_map(|entry| entry.proxy_url.clone()).collect();
-        let mut summary = self.proxy_pool.quality_check_urls(Some(&used_urls)).await;
+        let mut summary = proxy_pool.quality_check_urls(Some(&used_urls)).await;
         let required_credentials = target_credentials.len();
-        let required = required_credentials.max(self.proxy_pool.quality_config().precheck_min_ips);
-        let mut clean = self.proxy_pool.clean_entries();
+        let required = required_credentials.max(proxy_pool.quality_config().precheck_min_ips);
+        let mut clean = proxy_pool.clean_entries();
         clean.retain(|entry| entry.last_quality_checked_at.as_deref().is_some_and(|checked_at| checked_at >= run_started.as_str()));
-        if self.proxy_pool.quality_config().auto_assign && clean.len() < required {
+        if proxy_pool.quality_config().auto_assign && clean.len() < required {
             // 先检查池中已有的备用链接，只有备用链接不足时才生成新的 sid。
-            let standby_urls = self.proxy_pool.candidate_urls(&used_urls, required - clean.len());
+            let standby_urls = proxy_pool.candidate_urls(&used_urls, required - clean.len());
             used_urls.extend(standby_urls);
-            let standby_summary = self.proxy_pool.quality_check_urls(Some(&used_urls)).await;
+            let standby_summary = proxy_pool.quality_check_urls(Some(&used_urls)).await;
             summary.checked += standby_summary.checked;
             summary.clean += standby_summary.clean;
             summary.dirty += standby_summary.dirty;
             summary.errors += standby_summary.errors;
             summary.disabled += standby_summary.disabled;
-            clean = self.proxy_pool.clean_entries();
+            clean = proxy_pool.clean_entries();
             clean.retain(|entry| entry.last_quality_checked_at.as_deref().is_some_and(|checked_at| checked_at >= run_started.as_str()));
         }
-        if self.proxy_pool.quality_config().auto_assign && clean.len() < required {
+        if proxy_pool.quality_config().auto_assign && clean.len() < required {
             let needed = required - clean.len();
-            let before: HashSet<String> = self.proxy_pool.list().into_iter().map(|entry| entry.url).collect();
-            let generated = self.proxy_pool.generate_candidates(needed);
-            let generated_urls: HashSet<String> = self.proxy_pool.list().into_iter()
+            let before: HashSet<String> = proxy_pool.list().into_iter().map(|entry| entry.url).collect();
+            let generated = proxy_pool.generate_candidates(needed);
+            let generated_urls: HashSet<String> = proxy_pool.list().into_iter()
                 .filter(|entry| !before.contains(&entry.url))
                 .map(|entry| entry.url).collect();
             used_urls.extend(generated_urls.iter().cloned());
-            let generated_summary = self.proxy_pool.quality_check_urls(Some(&used_urls)).await;
+            let generated_summary = proxy_pool.quality_check_urls(Some(&used_urls)).await;
             summary.checked += generated_summary.checked;
             summary.clean += generated_summary.clean;
             summary.dirty += generated_summary.dirty;
             summary.errors += generated_summary.errors;
             summary.disabled += generated_summary.disabled;
             summary.generated = generated;
-            clean = self.proxy_pool.clean_entries();
+            clean = proxy_pool.clean_entries();
             clean.retain(|entry| entry.last_quality_checked_at.as_deref().is_some_and(|checked_at| checked_at >= run_started.as_str()));
         }
 
@@ -4441,7 +4509,7 @@ impl AdminService {
             });
             let Some(selected) = selected else {
                 if credential.proxy_url.is_some() {
-                    let _ = self.token_manager.update_credential(credential.id, None, Some(None), None, None, None, None, None, None);
+                    let _ = token_manager.update_credential(credential.id, None, Some(None), None, None, None, None, None, None);
                 }
                 continue;
             };
@@ -4452,7 +4520,7 @@ impl AdminService {
                 ready_pending_ids.insert(credential.id);
             }
             if credential.proxy_url.as_deref() != Some(selected.url.as_str()) {
-                if self.token_manager.update_credential(credential.id, None, Some(Some(selected.url.clone())), None, None, None, None, None, None).is_ok() {
+                if token_manager.update_credential(credential.id, None, Some(Some(selected.url.clone())), None, None, None, None, None, None).is_ok() {
                     assigned += 1;
                 }
             }
@@ -4460,8 +4528,11 @@ impl AdminService {
         // 只有预检达到最低库存，且每个等待账号都已经拿到唯一 IP，才解除等待状态。
         if clean.len() >= required {
             for id in pending_ids.intersection(&ready_pending_ids) {
-                if let Err(error) = self.token_manager.set_disabled(*id, false) {
-                    tracing::warn!("代理预检完成后启用凭据 #{} 失败: {}", id, error);
+                match token_manager.set_disabled(*id, false) {
+                    Ok(()) => token_manager.warm_model_cache_for(*id),
+                    Err(error) => {
+                        tracing::warn!("代理预检完成后启用凭据 #{} 失败: {}", id, error);
+                    }
                 }
             }
         }
@@ -4469,10 +4540,10 @@ impl AdminService {
         let removed = if clean.is_empty() {
             0
         } else {
-            let mut keep: HashSet<String> = self.token_manager.snapshot().entries.into_iter()
+            let mut keep: HashSet<String> = token_manager.snapshot().entries.into_iter()
                 .filter_map(|entry| entry.proxy_url).collect();
             keep.extend(clean.iter().map(|entry| entry.url.clone()));
-            self.proxy_pool.prune_replaced(&keep)
+            proxy_pool.prune_replaced(&keep)
         };
         ProxyQualityRunResponse {
             checked: summary.checked,
@@ -4860,9 +4931,14 @@ impl AdminService {
         &self,
         req: StartSocialLoginRequest,
     ) -> Result<StartSocialLoginResponse, AdminServiceError> {
-        let global_proxy = self.token_manager.proxy();
-        let proxy = req
+        self.cleanup_expired_auth_sessions();
+
+        let req_proxy_url = req
             .proxy_url
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty());
+        let global_proxy = self.token_manager.proxy();
+        let proxy = req_proxy_url
             .as_deref()
             .map(ProxyConfig::new)
             .or(global_proxy);
@@ -4891,7 +4967,7 @@ impl AdminService {
             auth_method: Some("social".to_string()),
             priority: req.priority,
             email: req.email,
-            proxy_url: req.proxy_url,
+            proxy_url: req_proxy_url,
             ..Default::default()
         };
 
@@ -5037,8 +5113,20 @@ impl AdminService {
                     "Social 登录未返回 refreshToken，无法更新凭据".to_string(),
                 )
             })?;
-            self.do_relogin_update(target_id, refresh_token)
-                .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
+            let expires_at = token.expires_at.or_else(|| {
+                token
+                    .expires_in
+                    .map(|secs| (Utc::now() + Duration::seconds(secs)).to_rfc3339())
+            });
+            self.do_relogin_update(
+                target_id,
+                refresh_token,
+                Some(token.access_token),
+                expires_at,
+                token.profile_arn,
+            )
+            .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
+            self.invalidate_balance_cache(target_id);
             tracing::info!("Social 重新登录成功，凭据 #{} Token 已更新", target_id);
             return Ok(PollIdcLoginResponse::Success {
                 credential_id: target_id,
@@ -5056,12 +5144,20 @@ impl AdminService {
         if let Some(arn) = token.profile_arn {
             new_cred.profile_arn = Some(arn);
         }
+        let wait_for_proxy_precheck =
+            self.should_quarantine_for_proxy_precheck(new_cred.proxy_url.as_deref());
+        new_cred.disabled = wait_for_proxy_precheck;
+        new_cred.disabled_reason = wait_for_proxy_precheck.then(|| "ProxyPrecheck".to_string());
 
         let credential_id = self
             .token_manager
             .add_credential(new_cred)
             .await
             .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
+
+        if wait_for_proxy_precheck {
+            self.spawn_proxy_quality_precheck();
+        }
 
         // 主动刷新余额（含订阅等级 / 邮箱）并写入缓存，登录后立即可见
         if let Err(e) = self.get_balance(credential_id).await {
@@ -5081,13 +5177,16 @@ impl AdminService {
         login_option: String,
         path: String,
     ) -> Result<PollIdcLoginResponse, AdminServiceError> {
-        // 过期检查
+        // 过期检查（已过期时立即移除会话以释放回调端口）
         {
-            let sessions = self.social_sessions.lock();
-            let s = sessions
+            let mut sessions = self.social_sessions.lock();
+            let expired = sessions
                 .get(session_id)
-                .ok_or(AdminServiceError::NotFound { id: 0 })?;
-            if Utc::now() >= s.expires_at {
+                .ok_or(AdminServiceError::NotFound { id: 0 })?
+                .expires_at
+                <= Utc::now();
+            if expired {
+                sessions.remove(session_id);
                 return Ok(PollIdcLoginResponse::Expired);
             }
         }
@@ -5121,9 +5220,14 @@ impl AdminService {
         &self,
         req: StartIdcLoginRequest,
     ) -> Result<StartIdcLoginResponse, AdminServiceError> {
-        // 代理：优先用请求级，否则回退全局
-        let proxy = req
+        self.cleanup_expired_auth_sessions();
+
+        let req_proxy_url = req
             .proxy_url
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty());
+        // 代理：优先用请求级，否则回退全局
+        let proxy = req_proxy_url
             .as_deref()
             .map(ProxyConfig::new)
             .or(self.token_manager.proxy());
@@ -5136,7 +5240,7 @@ impl AdminService {
         let cred_template = KiroCredentials {
             priority: req.priority,
             email: req.email,
-            proxy_url: req.proxy_url,
+            proxy_url: req_proxy_url,
             ..Default::default()
         };
 
@@ -5227,15 +5331,17 @@ impl AdminService {
             cred_template,
             relogin_target_id,
         ) = {
-            let sessions = self.idc_sessions.lock();
-            let s = sessions
+            let mut sessions = self.idc_sessions.lock();
+            let expired = sessions
                 .get(session_id)
-                .ok_or_else(|| AdminServiceError::NotFound { id: 0 })?;
-
-            if Utc::now() >= s.expires_at {
+                .ok_or(AdminServiceError::NotFound { id: 0 })?
+                .expires_at
+                <= Utc::now();
+            if expired {
+                sessions.remove(session_id);
                 return Ok(PollIdcLoginResponse::Expired);
             }
-
+            let s = sessions.get(session_id).expect("session checked above");
             (
                 s.region.clone(),
                 s.start_url.clone(),
@@ -5314,12 +5420,21 @@ impl AdminService {
                 if let Some(secs) = token.expires_in {
                     new_cred.expires_at = Some((Utc::now() + Duration::seconds(secs)).to_rfc3339());
                 }
+                let wait_for_proxy_precheck =
+                    self.should_quarantine_for_proxy_precheck(new_cred.proxy_url.as_deref());
+                new_cred.disabled = wait_for_proxy_precheck;
+                new_cred.disabled_reason =
+                    wait_for_proxy_precheck.then(|| "ProxyPrecheck".to_string());
 
                 let credential_id = self
                     .token_manager
                     .add_credential(new_cred)
                     .await
                     .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
+
+                if wait_for_proxy_precheck {
+                    self.spawn_proxy_quality_precheck();
+                }
 
                 // 主动刷新余额（含订阅等级 / 邮箱）并写入缓存，登录后立即可见
                 if let Err(e) = self.get_balance(credential_id).await {
@@ -5332,15 +5447,31 @@ impl AdminService {
         }
     }
 
-    /// 内部：重新登录完成后更新已有凭据的 Token（禁用→更新→重置→启用）
-    fn do_relogin_update(&self, target_id: u64, refresh_token: String) -> anyhow::Result<()> {
-        // 先禁用（update_refresh_token 要求凭据处于禁用状态）
-        self.token_manager.set_disabled(target_id, true)?;
-        // 更新 refreshToken（同时清空 accessToken 和 expiresAt，系统会在下次使用时自动刷新）
-        self.token_manager
-            .update_refresh_token(target_id, refresh_token, None, None)?;
-        // 重置失败计数并重新启用
-        self.token_manager.reset_and_enable(target_id)?;
+    /// 内部：Social 重新登录完成后原子校验并更新已有凭据的 Token 与 profileArn
+    fn do_relogin_update(
+        &self,
+        target_id: u64,
+        refresh_token: String,
+        access_token: Option<String>,
+        expires_at: Option<String>,
+        profile_arn: Option<String>,
+    ) -> anyhow::Result<()> {
+        self.token_manager.replace_social_relogin_credentials(
+            target_id,
+            refresh_token,
+            access_token,
+            expires_at,
+            profile_arn,
+        )?;
+        if self
+            .token_manager
+            .snapshot()
+            .entries
+            .iter()
+            .any(|e| e.id == target_id && !e.disabled)
+        {
+            self.token_manager.warm_model_cache_for(target_id);
+        }
         Ok(())
     }
 
@@ -5350,6 +5481,8 @@ impl AdminService {
         target_id: u64,
         req: StartSocialLoginRequest,
     ) -> Result<StartSocialLoginResponse, AdminServiceError> {
+        self.cleanup_expired_auth_sessions();
+
         // 验证目标凭据存在
         {
             let snapshot = self.token_manager.snapshot();
@@ -5413,6 +5546,8 @@ impl AdminService {
         target_id: u64,
         req: StartIdcLoginRequest,
     ) -> Result<StartIdcLoginResponse, AdminServiceError> {
+        self.cleanup_expired_auth_sessions();
+
         let existing_credential = self
             .token_manager
             .clone_credential(target_id)
@@ -6842,5 +6977,194 @@ mod cache_metering_config_tests {
             assert_eq!(overview.quota_exceeded_accounts, 0);
             assert!(!overview.complete);
         }
+    }
+
+    #[tokio::test]
+    async fn cleanup_expired_auth_sessions_and_expired_branches_release_sessions() {
+        let service = service_with(Config::default());
+
+        // 1. 发起 Social 登录（占用回调端口），将其置为过期后调用 complete_social_login，验证被立即移除
+        let started = service
+            .start_social_login(StartSocialLoginRequest {
+                priority: 0,
+                email: None,
+                proxy_url: None,
+                auth_endpoint: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(service.social_sessions.lock().len(), 1);
+        service
+            .social_sessions
+            .lock()
+            .get_mut(&started.session_id)
+            .unwrap()
+            .expires_at = Utc::now() - Duration::seconds(5);
+
+        let resp = service
+            .complete_social_login(
+                &started.session_id,
+                "dummy_code".to_string(),
+                "dummy_state".to_string(),
+                String::new(),
+                "/oauth/callback".to_string(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(resp, PollIdcLoginResponse::Expired));
+        assert!(service.social_sessions.lock().is_empty());
+
+        // 2. 过期 IdC 会话在 poll_idc_login 中也应立即移除
+        service.idc_sessions.lock().insert(
+            "expired-idc".to_string(),
+            IdcAuthSession {
+                region: "us-east-1".to_string(),
+                start_url: BUILDER_ID_START_URL.to_string(),
+                client_id: "cid".to_string(),
+                client_secret: "csec".to_string(),
+                device_code: "dcode".to_string(),
+                expires_at: Utc::now() - Duration::seconds(10),
+                poll_interval: 5,
+                cred_template: KiroCredentials::default(),
+                proxy: None,
+                relogin_target_id: None,
+            },
+        );
+        let idc_resp = service.poll_idc_login("expired-idc").await.unwrap();
+        assert!(matches!(idc_resp, PollIdcLoginResponse::Expired));
+        assert!(service.idc_sessions.lock().is_empty());
+
+        // 3. cleanup_expired_auth_sessions 仅移除已过期会话，保留未过期会话
+        service.idc_sessions.lock().insert(
+            "stale-idc".to_string(),
+            IdcAuthSession {
+                region: "us-east-1".to_string(),
+                start_url: BUILDER_ID_START_URL.to_string(),
+                client_id: "cid".to_string(),
+                client_secret: "csec".to_string(),
+                device_code: "dcode".to_string(),
+                expires_at: Utc::now() - Duration::seconds(1),
+                poll_interval: 5,
+                cred_template: KiroCredentials::default(),
+                proxy: None,
+                relogin_target_id: None,
+            },
+        );
+        service.idc_sessions.lock().insert(
+            "fresh-idc".to_string(),
+            IdcAuthSession {
+                region: "us-east-1".to_string(),
+                start_url: BUILDER_ID_START_URL.to_string(),
+                client_id: "cid".to_string(),
+                client_secret: "csec".to_string(),
+                device_code: "dcode".to_string(),
+                expires_at: Utc::now() + Duration::minutes(5),
+                poll_interval: 5,
+                cred_template: KiroCredentials::default(),
+                proxy: None,
+                relogin_target_id: None,
+            },
+        );
+        service.cleanup_expired_auth_sessions();
+        let remaining_idc = service.idc_sessions.lock();
+        assert_eq!(remaining_idc.len(), 1);
+        assert!(remaining_idc.contains_key("fresh-idc"));
+    }
+
+    #[tokio::test]
+    async fn proxy_precheck_quarantine_applies_only_when_enabled_and_no_explicit_proxy() {
+        let service1 = service_with(Config::default());
+        assert!(service1.should_quarantine_for_proxy_precheck(None));
+        assert!(service1.should_quarantine_for_proxy_precheck(Some("   ")));
+        assert!(!service1.should_quarantine_for_proxy_precheck(Some("socks5://127.0.0.1:1080")));
+
+        // 无显式代理 + proxy_quality.enabled=true -> 进入 ProxyPrecheck 隔离
+        let req_no_proxy: AddCredentialRequest = serde_json::from_value(serde_json::json!({
+            "authMethod": "api_key",
+            "kiroApiKey": "ksk_precheck_test_no_proxy_001"
+        }))
+        .unwrap();
+        let res1 = service1
+            .add_credential_inner(req_no_proxy, false)
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        let snap1 = service1.token_manager.snapshot();
+        let e1 = snap1
+            .entries
+            .iter()
+            .find(|e| e.id == res1.credential_id)
+            .unwrap();
+        assert!(e1.disabled);
+        assert_eq!(e1.disabled_reason.as_deref(), Some("ProxyPrecheck"));
+
+        // 有显式代理 -> 不进入 ProxyPrecheck 隔离
+        let service2 = service_with(Config::default());
+        let req_with_proxy: AddCredentialRequest = serde_json::from_value(serde_json::json!({
+            "authMethod": "api_key",
+            "kiroApiKey": "ksk_precheck_test_with_proxy_002",
+            "proxyUrl": "socks5://127.0.0.1:1080"
+        }))
+        .unwrap();
+        let res2 = service2
+            .add_credential_inner(req_with_proxy, false)
+            .await
+            .unwrap();
+        let snap2 = service2.token_manager.snapshot();
+        let e2 = snap2
+            .entries
+            .iter()
+            .find(|e| e.id == res2.credential_id)
+            .unwrap();
+        assert!(!e2.disabled);
+        assert_eq!(e2.disabled_reason, None);
+    }
+
+    #[tokio::test]
+    async fn do_relogin_update_preserves_active_credential_on_conflict_and_updates_tokens() {
+        let rt1 = "a".repeat(120);
+        let rt2 = "b".repeat(120);
+        let rt_fresh = "c".repeat(120);
+
+        let c1 = KiroCredentials {
+            refresh_token: Some(rt1.clone()),
+            access_token: Some("old-acc-1".to_string()),
+            ..KiroCredentials::default()
+        };
+        let c2 = KiroCredentials {
+            refresh_token: Some(rt2.clone()),
+            access_token: Some("old-acc-2".to_string()),
+            ..KiroCredentials::default()
+        };
+        let manager = Arc::new(
+            MultiTokenManager::new(Config::default(), vec![c1, c2], None, None, false).unwrap(),
+        );
+        let service = AdminService::new(manager, Vec::new());
+
+        // 冲突时返回错误，且 #1 仍保持启用
+        assert!(
+            service
+                .do_relogin_update(1, rt2, Some("bad".to_string()), None, None)
+                .is_err()
+        );
+        assert!(!service.token_manager.snapshot().entries[0].disabled);
+
+        // 成功时同步更新 refreshToken / accessToken / expiresAt / profileArn
+        let arn = "arn:aws:codewhisperer:us-east-1:333333333333:profile/TEST".to_string();
+        service
+            .do_relogin_update(
+                1,
+                rt_fresh.clone(),
+                Some("new-acc-1".to_string()),
+                Some("2099-06-01T00:00:00Z".to_string()),
+                Some(arn.clone()),
+            )
+            .unwrap();
+        let updated = service.token_manager.clone_credential(1).unwrap();
+        assert!(!updated.disabled);
+        assert_eq!(updated.refresh_token.as_deref(), Some(rt_fresh.as_str()));
+        assert_eq!(updated.access_token.as_deref(), Some("new-acc-1"));
+        assert_eq!(updated.expires_at.as_deref(), Some("2099-06-01T00:00:00Z"));
+        assert_eq!(updated.profile_arn.as_deref(), Some(arn.as_str()));
     }
 }

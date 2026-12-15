@@ -2227,7 +2227,10 @@ impl MultiTokenManager {
     /// 业务请求不会写模型缓存，运行时新增的凭据若不主动拉取会一直是 Unknown：
     /// 它其实不支持的模型也不会被标记为 Unsupported，选号时照样会分到这些
     /// 模型的请求并返回 400。拉取失败时保持 Unknown，与改动前行为一致。
-    fn warm_model_cache_for(self: &Arc<Self>, id: u64) {
+    pub(crate) fn warm_model_cache_for(self: &Arc<Self>, id: u64) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
         let manager = Arc::clone(self);
         tokio::spawn(async move {
             match manager.refresh_model_cache_for(id, false).await {
@@ -3245,21 +3248,15 @@ impl MultiTokenManager {
         let persisted: Vec<_> = credentials.iter().chain(self.unassigned_credentials.iter()).collect();
         let json = serde_json::to_string_pretty(&persisted).context("序列化凭据失败")?;
 
-        // 原子落盘：先写临时文件再 rename（同目录 rename 原子），避免崩溃 / 并发导致半截文件。
-        let tmp = path.with_extension("json.tmp");
-        let write_atomic = || -> std::io::Result<()> {
-            std::fs::write(&tmp, &json)?;
-            std::fs::rename(&tmp, path)
+        // 原子落盘：仅在多线程 Tokio 运行时下使用 block_in_place，避免 current_thread 运行时（如 #[tokio::test]）触发 panic。
+        let write_atomic = || crate::model::config::atomic_write_file(path, json.as_bytes());
+        let write_result = match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(write_atomic)
+            }
+            _ => write_atomic(),
         };
-        let write_result = if tokio::runtime::Handle::try_current().is_ok() {
-            tokio::task::block_in_place(write_atomic)
-        } else {
-            write_atomic()
-        };
-        if let Err(e) = write_result {
-            let _ = std::fs::remove_file(&tmp); // 清理可能残留的临时文件
-            return Err(e).with_context(|| format!("回写凭据文件失败: {:?}", path));
-        }
+        write_result.with_context(|| format!("回写凭据文件失败: {:?}", path))?;
 
         tracing::debug!("已回写凭据到文件: {:?}", path);
         Ok(true)
@@ -4277,6 +4274,9 @@ impl MultiTokenManager {
                 entry.clear_self_heal_streak();
             }
         }
+        if !disabled {
+            self.select_highest_priority();
+        }
         // 持久化更改
         self.persist_credentials()?;
         Ok(())
@@ -4526,6 +4526,7 @@ impl MultiTokenManager {
             }
             entry.reset_health();
         }
+        self.select_highest_priority();
         // 持久化更改
         self.persist_credentials()?;
         Ok(())
@@ -5112,6 +5113,25 @@ impl MultiTokenManager {
         validated_cred.proxy_password = new_cred.proxy_password;
         validated_cred.kiro_api_key = new_cred.kiro_api_key;
         validated_cred.metadata = new_cred.metadata;
+        validated_cred.disabled = new_cred.disabled;
+        validated_cred.disabled_reason = if validated_cred.disabled {
+            new_cred.disabled_reason
+        } else {
+            None
+        };
+        let is_disabled = validated_cred.disabled;
+        let entry_disabled_reason = if is_disabled {
+            Some(
+                validated_cred
+                    .disabled_reason
+                    .as_deref()
+                    .and_then(DisabledReason::from_str)
+                    .unwrap_or(DisabledReason::Manual),
+            )
+        } else {
+            None
+        };
+        validated_cred.disabled_reason = entry_disabled_reason.map(|r| r.as_str().to_string());
         // 记录添加时间：保留导入时携带的原值（如 KAM 迁移），否则以当前时间入库。
         // 此处为所有添加路径（单条添加 / 批量导入 / 登录回调）的唯一收口。
         if validated_cred.created_at.is_none() {
@@ -5150,8 +5170,8 @@ impl MultiTokenManager {
                 failure_count: 0,
                 total_failure_count: 0,
                 refresh_failure_count: 0,
-                disabled: false,
-                disabled_reason: None,
+                disabled: is_disabled,
+                disabled_reason: entry_disabled_reason,
                 quota_exceeded_at: None,
                 success_count: 0,
                 last_used_at: None,
@@ -5170,18 +5190,19 @@ impl MultiTokenManager {
             });
         }
 
-        // 新凭据可能比当前凭据优先级更高，入库后立即重选，确保 priority 模式
-        // 不会继续粘滞在旧的低优先级凭据上。即使后续持久化失败，内存中的
-        // entries 与 current_id 也应保持一致。
-        self.select_highest_priority();
+        // 新凭据仅在启用状态下参与优先级重选；被隔离（如 ProxyPrecheck）或禁用的新凭据不抢占 current_id。
+        if !is_disabled {
+            self.select_highest_priority();
+        }
 
         // 6. 升级为多凭据格式（确保后续 token rotation 能写盘）并持久化
         self.is_multiple_format.store(true, Ordering::Relaxed);
         self.persist_credentials()?;
 
-        // 7. 后台拉取模型列表：入库后它已参与调度，缓存越早就绪，越早避开它
-        //    不支持的模型。所有添加路径都经过这里，不必在各调用方重复触发。
-        self.warm_model_cache_for(new_id);
+        // 7. 后台拉取模型列表：仅在凭据处于启用状态时立即预热；隔离中的凭据延后至启用时再预热。
+        if !is_disabled {
+            self.warm_model_cache_for(new_id);
+        }
 
         tracing::info!("成功添加凭据 #{}", new_id);
         Ok(new_id)
@@ -5463,6 +5484,59 @@ impl MultiTokenManager {
         Ok(())
     }
 
+    /// 用一次 Social OAuth 重新登录返回的新凭证原子更新现有凭据。
+    ///
+    /// 在修改原凭据状态前先完成目标存在性、refreshToken 格式及跨凭据重复校验，
+    /// 确保失败的重新登录不会把在线可用凭据误置为禁用状态。
+    pub fn replace_social_relogin_credentials(
+        &self,
+        id: u64,
+        new_refresh_token: String,
+        new_access_token: Option<String>,
+        new_expires_at: Option<String>,
+        new_profile_arn: Option<String>,
+    ) -> anyhow::Result<()> {
+        validate_refresh_token_str(&new_refresh_token)?;
+
+        let enabled_after = {
+            let mut entries = self.entries.lock();
+            let idx = entries
+                .iter()
+                .position(|entry| entry.id == id)
+                .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
+
+            if refresh_token_duplicate_exists(&entries, &new_refresh_token, Some(idx)) {
+                anyhow::bail!("refreshToken 与其他凭据重复");
+            }
+
+            let entry = &mut entries[idx];
+            let keep_proxy_precheck =
+                entry.disabled && entry.disabled_reason == Some(DisabledReason::ProxyPrecheck);
+
+            entry.credentials.refresh_token = Some(new_refresh_token);
+            entry.credentials.access_token = new_access_token.filter(|s| !s.is_empty());
+            entry.credentials.expires_at = new_expires_at.filter(|s| !s.is_empty());
+            if let Some(arn) = new_profile_arn.filter(|s| !s.is_empty()) {
+                entry.credentials.profile_arn = Some(arn);
+            }
+
+            entry.reset_health();
+            if keep_proxy_precheck {
+                entry.disabled = true;
+                entry.disabled_reason = Some(DisabledReason::ProxyPrecheck);
+            }
+            !entry.disabled
+        };
+
+        self.invalidate_model_cache(id);
+        self.persist_credentials()?;
+        if enabled_after {
+            self.select_highest_priority();
+        }
+        tracing::info!("凭据 #{} Social 登录凭据已完整更新", id);
+        Ok(())
+    }
+
     /// Replaces an existing account with the complete credential set from one AWS IdC login.
     pub async fn replace_idc_relogin_credentials(
         &self,
@@ -5633,11 +5707,8 @@ impl MultiTokenManager {
     pub fn resolve_load_balancing_for_group(&self, group: Option<&str>) -> (String, bool) {
         let global_mode = self.load_balancing_mode.lock().clone();
         let global_invert = self.invert_priority.load(Ordering::Relaxed);
-        let Some(g) = group else {
-            return (global_mode, global_invert);
-        };
         if let Some(mgr) = self.group_manager.read().as_ref() {
-            let (group_mode, group_invert) = mgr.resolve_load_balancing(g);
+            let (group_mode, group_invert) = mgr.resolve_load_balancing(group);
             let mode = group_mode.unwrap_or(global_mode);
             let invert = group_invert.unwrap_or(global_invert);
             (mode, invert)
@@ -10941,6 +11012,174 @@ mod tests {
         let (mode, invert) = manager.resolve_load_balancing_for_group(Some("group_balanced"));
         assert_eq!(mode, "balanced");
         assert!(invert);
+    }
+
+    #[test]
+    fn test_resolve_load_balancing_for_pipe_joined_group_scope() {
+        let group_mgr = Arc::new(crate::admin::GroupManager::new());
+        group_mgr
+            .create_with_dispatch("default".into(), None, Some("priority".into()), Some(false))
+            .unwrap();
+        group_mgr
+            .create_with_dispatch("teamA".into(), None, Some("balanced".into()), Some(true))
+            .unwrap();
+
+        let manager = MultiTokenManager::new(
+            Config::default(),
+            vec![grouped_cred("c1", &["default", "teamA"])],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        manager.set_group_manager(group_mgr);
+
+        let (mode, invert) = manager.resolve_load_balancing_for_group(Some("default|teamA"));
+        assert_eq!(mode, "balanced");
+        assert!(invert);
+    }
+
+    #[tokio::test]
+    async fn test_add_credential_preserves_proxy_precheck_and_current_thread_persist() {
+        let creds_path = std::env::temp_dir().join(format!(
+            "kiro-precheck-persist-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        let mut active = KiroCredentials::default();
+        active.auth_method = Some("api_key".to_string());
+        active.kiro_api_key = Some("ksk_active_existing_key_0001".to_string());
+        active.priority = 100;
+
+        let manager = Arc::new(
+            MultiTokenManager::new(
+                Config::default(),
+                vec![active],
+                None,
+                Some(creds_path.clone()),
+                true,
+            )
+            .unwrap(),
+        );
+        let warm_calls = Arc::new(AtomicU32::new(0));
+        let warm_calls_clone = Arc::clone(&warm_calls);
+        manager.set_test_models_fetcher(Arc::new(move |_id| {
+            let warm_calls_clone = Arc::clone(&warm_calls_clone);
+            Box::pin(async move {
+                warm_calls_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(ListAvailableModelsResponse { models: Vec::new() })
+            })
+        }));
+
+        assert_eq!(manager.snapshot().current_id, 1);
+
+        let mut quarantined = KiroCredentials::default();
+        quarantined.auth_method = Some("api_key".to_string());
+        quarantined.kiro_api_key = Some("ksk_quarantined_new_key_0002".to_string());
+        quarantined.priority = 0; // 比 #1 优先级更高，但处于 ProxyPrecheck 隔离态
+        quarantined.disabled = true;
+        quarantined.disabled_reason = Some("ProxyPrecheck".to_string());
+
+        let new_id = manager.add_credential(quarantined).await.unwrap();
+        assert_eq!(new_id, 2);
+
+        // 等待一拍确认后台未对隔离凭据发起 warm_model_cache_for
+        tokio::task::yield_now().await;
+        assert_eq!(warm_calls.load(Ordering::SeqCst), 0);
+
+        let snap = manager.snapshot();
+        assert_eq!(snap.current_id, 1, "隔离态新凭据不得抢占 current_id");
+        let entry2 = snap.entries.iter().find(|e| e.id == 2).unwrap();
+        assert!(entry2.disabled);
+        assert_eq!(entry2.disabled_reason.as_deref(), Some("ProxyPrecheck"));
+
+        // 验证 current_thread 运行时下原子持久化成功且保留 ProxyPrecheck
+        let persisted_raw = std::fs::read_to_string(&creds_path).unwrap();
+        let persisted: Vec<KiroCredentials> = serde_json::from_str(&persisted_raw).unwrap();
+        let disk2 = persisted.iter().find(|c| c.id == Some(2)).unwrap();
+        assert!(disk2.disabled);
+        assert_eq!(disk2.disabled_reason.as_deref(), Some("ProxyPrecheck"));
+
+        // 解除隔离后应切换到更高优先级的 #2
+        manager.set_disabled(2, false).unwrap();
+        assert_eq!(manager.snapshot().current_id, 2);
+
+        let _ = std::fs::remove_file(&creds_path);
+    }
+
+    #[test]
+    fn test_replace_social_relogin_credentials_preserves_active_on_conflict_and_updates_fields() {
+        let rt1 = "r".repeat(120);
+        let rt2 = "s".repeat(120);
+        let rt_new = "t".repeat(120);
+
+        let mut c1 = KiroCredentials::default();
+        c1.refresh_token = Some(rt1.clone());
+        c1.access_token = Some("old-access-1".to_string());
+        c1.expires_at = Some("2026-01-01T00:00:00Z".to_string());
+        c1.profile_arn = Some("arn:aws:codewhisperer:us-east-1:111111111111:profile/OLD".to_string());
+
+        let mut c2 = KiroCredentials::default();
+        c2.refresh_token = Some(rt2.clone());
+        c2.access_token = Some("old-access-2".to_string());
+
+        let manager =
+            MultiTokenManager::new(Config::default(), vec![c1, c2], None, None, false).unwrap();
+
+        // 1. 与 #2 的 refreshToken 冲突：返回错误，且原本在线的 #1 保持启用、旧凭证不变
+        assert!(
+            manager
+                .replace_social_relogin_credentials(
+                    1,
+                    rt2.clone(),
+                    Some("bad-access".to_string()),
+                    Some("2099-01-01T00:00:00Z".to_string()),
+                    None,
+                )
+                .is_err()
+        );
+        let snap_after_dup = manager.snapshot();
+        let e1_dup = snap_after_dup.entries.iter().find(|e| e.id == 1).unwrap();
+        assert!(!e1_dup.disabled, "重新登录冲突失败后不得把在线凭据置为禁用");
+        assert_eq!(e1_dup.disabled_reason, None);
+        let cloned_dup = manager.clone_credential(1).unwrap();
+        assert_eq!(cloned_dup.refresh_token.as_deref(), Some(rt1.as_str()));
+        assert_eq!(cloned_dup.access_token.as_deref(), Some("old-access-1"));
+
+        // 2. 非法（截断）refreshToken：同样保持 #1 在线
+        assert!(
+            manager
+                .replace_social_relogin_credentials(1, "short_token".to_string(), None, None, None)
+                .is_err()
+        );
+        assert!(!manager.snapshot().entries[0].disabled);
+
+        // 3. 合法更新（即使此前因失败被禁用也会恢复启用，并同步 accessToken / expiresAt / profileArn）
+        manager.report_refresh_token_invalid(1);
+        assert!(manager.snapshot().entries[0].disabled);
+
+        let new_arn = "arn:aws:codewhisperer:us-east-1:222222222222:profile/NEW".to_string();
+        manager
+            .replace_social_relogin_credentials(
+                1,
+                rt_new.clone(),
+                Some("fresh-access".to_string()),
+                Some("2099-12-31T23:59:59Z".to_string()),
+                Some(new_arn.clone()),
+            )
+            .unwrap();
+
+        let snap_ok = manager.snapshot();
+        let e1_ok = snap_ok.entries.iter().find(|e| e.id == 1).unwrap();
+        assert!(!e1_ok.disabled);
+        assert_eq!(e1_ok.disabled_reason, None);
+        let cloned_ok = manager.clone_credential(1).unwrap();
+        assert_eq!(cloned_ok.refresh_token.as_deref(), Some(rt_new.as_str()));
+        assert_eq!(cloned_ok.access_token.as_deref(), Some("fresh-access"));
+        assert_eq!(
+            cloned_ok.expires_at.as_deref(),
+            Some("2099-12-31T23:59:59Z")
+        );
+        assert_eq!(cloned_ok.profile_arn.as_deref(), Some(new_arn.as_str()));
     }
 }
 

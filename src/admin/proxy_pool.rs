@@ -408,6 +408,7 @@ impl ProxyPoolManager {
     pub fn batch_add(&self, urls: Vec<String>) -> (Vec<ProxyEntry>, Vec<String>) {
         let mut added = vec![];
         let mut errors = vec![];
+        let mut templates_added = false;
 
         let mut entries = self.entries.lock();
         for url in urls {
@@ -445,8 +446,10 @@ impl ProxyPoolManager {
                 runtime_proxy: None,
             };
             if let Some(template) = entry.source_template.clone() {
-                if !self.templates.lock().iter().any(|existing| existing == &template) {
-                    self.templates.lock().push(template);
+                let mut templates = self.templates.lock();
+                if !templates.iter().any(|existing| existing == &template) {
+                    templates.push(template);
+                    templates_added = true;
                 }
             }
             entries.push(entry.clone());
@@ -454,6 +457,11 @@ impl ProxyPoolManager {
         }
         drop(entries);
 
+        if templates_added {
+            if let Err(e) = self.persist_templates() {
+                tracing::warn!("批量添加代理后保存生成模板失败: {}", e);
+            }
+        }
         if !added.is_empty() {
             if let Err(e) = self.persist() {
                 tracing::warn!("批量添加代理后持久化失败: {}", e);
@@ -635,7 +643,7 @@ impl ProxyPoolManager {
         };
         let entries = self.entries.lock();
         let json = serde_json::to_string_pretty(&*entries)?;
-        std::fs::write(path, json)?;
+        crate::model::config::atomic_write_file(path, json.as_bytes())?;
         Ok(())
     }
 }
@@ -833,14 +841,16 @@ impl ProxyPoolManager {
     fn persist_templates(&self) -> anyhow::Result<()> {
         let Some(path) = &self.templates_path else { return Ok(()) };
         let templates = self.templates.lock();
-        std::fs::write(path, serde_json::to_string_pretty(&*templates)?)?;
+        let json = serde_json::to_string_pretty(&*templates)?;
+        crate::model::config::atomic_write_file(path, json.as_bytes())?;
         Ok(())
     }
 
     fn persist_quality_config(&self) -> anyhow::Result<()> {
         let Some(path) = &self.quality_config_path else { return Ok(()) };
         let config = self.quality_config.lock();
-        std::fs::write(path, serde_json::to_string_pretty(&*config)?)?;
+        let json = serde_json::to_string_pretty(&*config)?;
+        crate::model::config::atomic_write_file(path, json.as_bytes())?;
         Ok(())
     }
 
@@ -1334,5 +1344,35 @@ mod tests {
         assert!(e.enabled);
         assert!(!e.auto_disabled);
         assert_eq!(e.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn batch_add_persists_derived_templates_to_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "kiro-proxy-templates-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool_path = dir.join("proxy_pool.json");
+        let templates_path = dir.join("proxy_templates.json");
+
+        let mgr = ProxyPoolManager::new(Some(pool_path.clone()), TlsBackend::Rustls);
+        let (added, errors) = mgr.batch_add(vec![
+            "socks5://user-sid-AbCd1234-t-5:pass@host.example:3010".to_string(),
+        ]);
+        assert_eq!(added.len(), 1);
+        assert!(errors.is_empty());
+        assert!(templates_path.exists());
+
+        let persisted: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(&templates_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted,
+            vec!["socks5://user-sid-{sid}-t-5:pass@host.example:3010".to_string()]
+        );
+
+        let _ = std::fs::remove_file(&pool_path);
+        let _ = std::fs::remove_file(&templates_path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

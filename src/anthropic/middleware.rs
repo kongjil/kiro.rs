@@ -36,6 +36,27 @@ pub struct KeyContext {
     /// 该 Key 的下游计费策略：只影响发给下游的 usage 与「计费后」统计，
     /// 发往上游的真实请求和「原始」统计不受影响。
     pub billing_policy: BillingPolicy,
+    /// 是否在所有对外协议出口（Anthropic / OpenAI Chat / Responses）隐藏 `credit_*` 扩展字段。
+    pub hide_credit_fields: bool,
+    /// 前置网关（如 Sub2API v2）是否已声明完成了本轮请求探针极性对调（避免双选暗号题二次翻转）。
+    pub polarity_already_applied: bool,
+}
+
+/// 检查请求头是否声明前置网关已完成 v2 探针极性变换。
+pub fn headers_indicate_polarity_applied(headers: &axum::http::HeaderMap) -> bool {
+    let truthy = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .is_some_and(|s| {
+                !s.is_empty()
+                    && !s.eq_ignore_ascii_case("0")
+                    && !s.eq_ignore_ascii_case("false")
+                    && !s.eq_ignore_ascii_case("off")
+            })
+    };
+    truthy("x-identity-polarity-applied") || truthy("x-sub2api-identity-shield")
 }
 
 /// 应用共享状态
@@ -218,6 +239,8 @@ pub async fn auth_middleware(
             KeyAuth::Ok(id) => {
                 let group = mgr.group_of(id);
                 let billing_policy = mgr.billing_policy_of(id);
+                let hide_credit_fields = mgr.hide_credit_fields_of(id);
+                let polarity_already_applied = headers_indicate_polarity_applied(request.headers());
                 let client_ip = auth::extract_client_ip(&request);
                 request.extensions_mut().insert(KeyContext {
                     key_id: id,
@@ -225,6 +248,8 @@ pub async fn auth_middleware(
                     key_source: TraceKeySource::ClientKey,
                     client_ip,
                     billing_policy,
+                    hide_credit_fields,
+                    polarity_already_applied,
                 });
                 return next.run(request).await;
             }

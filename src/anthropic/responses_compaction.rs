@@ -76,10 +76,13 @@ pub(super) fn classify(input: &Value) -> Result<Operation, String> {
 
 pub(super) async fn handle(
     state: AppState,
-    key_ctx: KeyContext,
+    mut key_ctx: KeyContext,
     headers: HeaderMap,
     mut req: ResponsesRequest,
 ) -> Response {
+    key_ctx.polarity_already_applied |=
+        super::super::middleware::headers_indicate_polarity_applied(&headers);
+    let hide_credits = key_ctx.hide_credit_fields;
     let state = state.snapshot_tool_compatibility_mode();
     let want_stream = req.stream;
     let client_keys = state.client_keys.clone();
@@ -203,7 +206,7 @@ pub(super) async fn handle(
         };
     }
 
-    let usage = accumulated_usage.into_json();
+    let usage = accumulated_usage.into_json(hide_credits);
     let outcome = match final_parsed {
         Some(parsed) => validate(parsed, usage),
         None => context_overflow_outcome(usage),
@@ -630,7 +633,7 @@ impl CompactionUsage {
         self.credit_usage = Some(self.credit_usage.unwrap_or(0.0).max(0.0) + credit_usage.max(0.0));
     }
 
-    fn into_json(self) -> Value {
+    fn into_json(self, hide_credit_fields: bool) -> Value {
         let mut usage = json!({
             "input_tokens": self.input_tokens,
             "input_tokens_details": { "cached_tokens": self.cached_tokens },
@@ -638,7 +641,7 @@ impl CompactionUsage {
             "output_tokens_details": { "reasoning_tokens": 0 },
             "total_tokens": self.input_tokens.saturating_add(self.output_tokens),
         });
-        if self.credit_units_consistent {
+        if !hide_credit_fields && self.credit_units_consistent {
             if let Some(credit_usage) = self.credit_usage {
                 usage["credit_usage"] = json!(credit_usage);
             }
@@ -864,7 +867,7 @@ mod tests {
     fn validated(parsed: ParsedResponse) -> Outcome {
         let mut usage = CompactionUsage::default();
         usage.add(&parsed);
-        validate(parsed, usage.into_json())
+        validate(parsed, usage.into_json(false))
     }
 
     #[test]
@@ -1448,7 +1451,7 @@ mod tests {
         let mut usage = CompactionUsage::default();
         usage.add(&first);
         usage.add(&second);
-        let usage = usage.into_json();
+        let usage = usage.into_json(false);
         assert_eq!(usage["input_tokens"], 30);
         assert_eq!(usage["input_tokens_details"]["cached_tokens"], 5);
         assert_eq!(usage["output_tokens"], 10);
@@ -1456,6 +1459,16 @@ mod tests {
         assert_eq!(usage["credit_usage"], 0.75);
         assert_eq!(usage["credit_unit"], "credit");
         assert_eq!(usage["credit_unit_plural"], "credits");
+
+        let mut hidden_usage = CompactionUsage::default();
+        hidden_usage.add(&first);
+        hidden_usage.add(&second);
+        let hidden = hidden_usage.into_json(true);
+        assert!(hidden.get("credit_usage").is_none());
+        assert!(hidden.get("credit_unit").is_none());
+        assert!(hidden.get("credit_unit_plural").is_none());
+        assert_eq!(hidden["input_tokens"], 30);
+        assert_eq!(hidden["output_tokens"], 10);
     }
 
     #[test]

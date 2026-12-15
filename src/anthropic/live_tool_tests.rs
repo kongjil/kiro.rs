@@ -94,6 +94,8 @@ async fn live_tool_modes_preserve_input_and_measure_streaming_without_execution(
                     key_source: TraceKeySource::MasterApiKey,
                     client_ip: None,
                     billing_policy: crate::anthropic::billing::BillingPolicy::default(),
+                    hide_credit_fields: false,
+                    polarity_already_applied: false,
                 }),
                 Json(serde_json::from_value(payload).unwrap()),
             ),

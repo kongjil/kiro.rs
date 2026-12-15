@@ -466,6 +466,18 @@ async fn main() {
             // 且开启 update_auto_apply 时执行一次更新；否则静默等待。
             admin_state.service.start_auto_update_scheduler();
 
+            // 定期后台维护：每 5 分钟清理过期的 OAuth 登录会话与回调端口
+            {
+                let admin_service = admin_state.service.clone();
+                tokio::spawn(async move {
+                    let interval = std::time::Duration::from_secs(300);
+                    loop {
+                        tokio::time::sleep(interval).await;
+                        admin_service.cleanup_expired_auth_sessions();
+                    }
+                });
+            }
+
             let admin_app = admin::create_admin_router(admin_state);
 
             // 创建 Admin UI 路由

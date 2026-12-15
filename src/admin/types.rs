@@ -1229,7 +1229,7 @@ pub struct SetGlobalProxyRequest {
     pub proxy_username: Option<String>,
     /// 代理认证密码（仅 proxy_url 不为 null 时有效）。省略表示保留现有密码，
     /// 显式 null 表示清除密码。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present")]
     pub proxy_password: Option<Option<String>>,
 }
 
@@ -1606,7 +1606,7 @@ pub struct UpdateClientKeyRequest {
     /// 下游计费策略（省略表示不修改；提供时整体替换）
     #[serde(default)]
     pub billing: Option<BillingPolicyDto>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present")]
     pub sell_multiplier: Option<Option<f64>>,
     #[serde(default)]
     pub hide_credit_fields: Option<bool>,
@@ -2204,5 +2204,34 @@ mod query_tests {
         .unwrap();
         assert_eq!(snake.effective_sort_by(), Some("createdAt"));
         assert_eq!(snake.effective_sort_dir(), "desc");
+    }
+
+    #[test]
+    fn nullable_double_option_fields_distinguish_null_from_omitted() {
+        let clear_sell: UpdateClientKeyRequest =
+            serde_json::from_str(r#"{"sellMultiplier": null}"#).unwrap();
+        assert_eq!(clear_sell.sell_multiplier, Some(None));
+
+        let set_sell: UpdateClientKeyRequest =
+            serde_json::from_str(r#"{"sellMultiplier": 1.75}"#).unwrap();
+        assert_eq!(set_sell.sell_multiplier, Some(Some(1.75)));
+
+        let omit_sell: UpdateClientKeyRequest = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(omit_sell.sell_multiplier, None);
+
+        let clear_pwd: SetGlobalProxyRequest = serde_json::from_str(
+            r#"{"proxyUrl": "http://127.0.0.1:8080", "proxyPassword": null}"#,
+        )
+        .unwrap();
+        assert_eq!(clear_pwd.proxy_password, Some(None));
+
+        let set_pwd: SetGlobalProxyRequest = serde_json::from_str(
+            r#"{"proxyUrl": "http://127.0.0.1:8080", "proxyPassword": "secret"}"#,
+        )
+        .unwrap();
+        assert_eq!(set_pwd.proxy_password, Some(Some("secret".to_string())));
+
+        let omit_pwd: SetGlobalProxyRequest = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(omit_pwd.proxy_password, None);
     }
 }

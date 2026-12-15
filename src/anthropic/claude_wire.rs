@@ -215,6 +215,8 @@ fn normalize_json_body(value: &mut Value, hide_credits: bool) {
 
 /// 补齐消息对象上的官方固定字段。`streaming` 为 `message_start.message`。
 fn normalize_message(message: &mut Map<String, Value>, streaming: bool, hide_credits: bool) {
+    // 剥离内部供 OpenAI / Responses 桥接消费的推理暂存字段，严禁向 Anthropic 客户端泄露内部键名
+    message.remove("kiro_thinking");
     let refusal = message.get("stop_reason").and_then(Value::as_str) == Some("refusal");
     normalize_stop_details(message, refusal);
     if !streaming {
@@ -513,6 +515,7 @@ impl SseRewriter {
         let Value::Object(event) = data else {
             return Vec::new();
         };
+        event.remove("kiro_thinking");
         let event_type = event
             .get("type")
             .and_then(Value::as_str)
@@ -956,5 +959,43 @@ mod tests {
         assert!(!out_sse.contains("credit_"), "{out_sse}");
         assert!(!out_sse.lines().find(|l| l.contains("\"message_start\"")).unwrap().contains("\"iterations\""), "{out_sse}");
         assert!(out_sse.lines().find(|l| l.contains("\"message_delta\"")).unwrap().contains("\"iterations\":null"), "{out_sse}");
+    }
+
+    #[tokio::test]
+    async fn claude_wire_always_strips_internal_kiro_thinking_bridge_field() {
+        let json_body = json!({
+            "id": "msg_bridge",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "result"}],
+            "model": "claude-sonnet-4-6",
+            "stop_reason": "end_turn",
+            "stop_sequence": null,
+            "kiro_thinking": "internal bridge reasoning",
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0
+            }
+        });
+        let out_json = body_string(into_claude_wire(Json(json_body).into_response()).await).await;
+        assert!(!out_json.contains("kiro_thinking"), "{out_json}");
+
+        let raw_sse = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-6\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"},\"kiro_thinking\":\"secret\"}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"kiro_thinking\":\"secret2\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+        let sse_resp = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .header("x-accel-buffering", "no")
+            .body(Body::from(raw_sse))
+            .unwrap();
+        let out_sse = body_string(into_claude_wire(sse_resp).await).await;
+        assert!(!out_sse.contains("kiro_thinking"), "{out_sse}");
     }
 }

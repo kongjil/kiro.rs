@@ -51,7 +51,7 @@ use super::handlers::post_messages;
 use super::middleware::{AppState, KeyContext};
 use super::openai::{
     ParsedResponse, collect_text_strings, now_ts, parse_anthropic_message, push_merged,
-    resolve_session_metadata,
+    resolve_session_metadata, thinking_from_effort,
 };
 use super::types::{
     CacheControl, Message, MessagesRequest, Metadata, OutputConfig, SystemMessage, Thinking, Tool,
@@ -179,6 +179,7 @@ struct ResponsesResponseConfig {
     parallel_tool_calls: bool,
     tool_choice: Value,
     tools: Vec<Value>,
+    hide_credit_fields: bool,
 }
 
 impl Default for ResponsesResponseConfig {
@@ -187,6 +188,7 @@ impl Default for ResponsesResponseConfig {
             parallel_tool_calls: true,
             tool_choice: json!("auto"),
             tools: Vec::new(),
+            hide_credit_fields: false,
         }
     }
 }
@@ -207,6 +209,7 @@ impl ResponsesResponseConfig {
             parallel_tool_calls: req.parallel_tool_calls,
             tool_choice: req.tool_choice.clone().unwrap_or_else(|| json!("auto")),
             tools,
+            hide_credit_fields: false,
         }
     }
 }
@@ -216,10 +219,14 @@ impl ResponsesResponseConfig {
 /// `POST /v1/responses`
 pub async fn post_responses(
     State(state): State<AppState>,
-    Extension(key_ctx): Extension<KeyContext>,
+    Extension(mut key_ctx): Extension<KeyContext>,
     headers: HeaderMap,
     Json(req): Json<ResponsesRequest>,
 ) -> Response {
+    key_ctx.polarity_already_applied |=
+        super::middleware::headers_indicate_polarity_applied(&headers);
+    let hide_credits = key_ctx.hide_credit_fields;
+
     let operation = match compaction::classify(&req.input) {
         Ok(operation) => operation,
         Err(message) => {
@@ -232,7 +239,8 @@ pub async fn post_responses(
 
     let want_stream = req.stream;
     let model = req.model.clone();
-    let response_config = ResponsesResponseConfig::from_request(&req);
+    let mut response_config = ResponsesResponseConfig::from_request(&req);
+    response_config.hide_credit_fields = hide_credits;
     let metadata = resolve_session_metadata(req.prompt_cache_key.as_deref(), &headers);
 
     tracing::info!(
@@ -417,22 +425,25 @@ fn responses_to_anthropic(
         return Err("input must contain at least one user/assistant message".to_string());
     }
 
-    let hosted_web_search_declared = declared_entries
-        .iter()
-        .any(|entry| entry.get("type").and_then(Value::as_str) == Some("web_search"));
+    let hosted_web_search_declared = declared_entries.iter().any(|entry| {
+        entry
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|ty| ty == "web_search" || ty.starts_with("web_search_preview"))
+    });
+
+    // 翻译 codex 声明的本地工具，并记录每个工具的声明类型（出方向与 tool_choice 解析要用）。
+    let mut tool_kinds: ToolKindMap = HashMap::new();
+    let mut tool_list = convert_responses_tools(&declared_entries, &mut tool_kinds, None);
 
     let tool_choice = req
         .tool_choice
         .as_ref()
-        .map(convert_tool_choice)
+        .map(|tc| convert_tool_choice_with_kinds(tc, &tool_kinds))
         .transpose()?;
     let tool_choice_none = tool_choice
         .as_ref()
         .is_some_and(|choice| choice.get("type").and_then(Value::as_str) == Some("none"));
-
-    // 翻译 codex 声明的本地工具，并记录每个工具的声明类型（出方向要用）。
-    let mut tool_kinds: ToolKindMap = HashMap::new();
-    let mut tool_list = convert_responses_tools(&declared_entries, &mut tool_kinds, None);
 
     // `tool_choice: none` 是显式禁止工具调用，不能让 hosted web_search
     // 注入工具，也不能把声明的工具继续转发给上游。
@@ -491,15 +502,11 @@ fn responses_to_anthropic(
             effort,
             format: None,
         });
-    let thinking = req.reasoning.and_then(|reasoning| {
-        reasoning
-            .effort
-            .filter(|effort| !effort.trim().is_empty())
-            .map(|_| Thinking {
-                thinking_type: "enabled".to_string(),
-                budget_tokens: 20_000,
-            })
-    });
+    let thinking: Option<Thinking> = req
+        .reasoning
+        .as_ref()
+        .and_then(|r| r.effort.as_deref())
+        .and_then(thinking_from_effort);
 
     Ok((
         MessagesRequest {
@@ -684,8 +691,9 @@ fn convert_responses_tools(
                     out.extend(converted);
                 }
             }
-            // 托管 web_search 声明：原生注入统一代答，无需单独转发。
+            // 托管 web_search / web_search_preview 声明：原生注入统一代答，无需单独转发。
             "web_search" => {}
+            other if other.starts_with("web_search_preview") => {}
             other => {
                 tracing::warn!(tool_type = %other, "responses: skipping unsupported tool type");
             }
@@ -765,7 +773,7 @@ fn translate_input_item(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let content = stringify_output(item.get("output"));
+            let content = tool_output_content(item.get("output"));
             let block = json!({
                 "type": "tool_result",
                 "tool_use_id": call_id,
@@ -832,8 +840,7 @@ fn content_blocks(content: Option<&Value>) -> Vec<Value> {
                             out.push(json!({"type":"text","text":t}));
                         }
                     }
-                    "input_image" => {
-                        // Responses: image_url 是字符串（可能是 data: URL）
+                    "input_image" | "image" | "image_url" => {
                         if let Some(block) = image_block(part) {
                             out.push(block);
                         }
@@ -856,9 +863,25 @@ fn collect_content_text(content: Option<&Value>) -> Vec<String> {
     }
 }
 
-/// Responses input_image（仅支持 data: URL）转 Anthropic image block
-fn image_block(part: &Value) -> Option<Value> {
-    let url = part.get("image_url").and_then(|v| v.as_str())?;
+fn image_url_to_block(raw_url: &str) -> Option<Value> {
+    let url = raw_url.trim();
+    if url
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+        || url
+            .get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    {
+        return Some(json!({
+            "type": "image",
+            "source": {
+                "type": "url",
+                "media_type": "",
+                "data": "",
+                "url": url,
+            }
+        }));
+    }
     let rest = url.strip_prefix("data:")?;
     let (media_type, data) = rest.split_once(";base64,")?;
     Some(json!({
@@ -871,22 +894,129 @@ fn image_block(part: &Value) -> Option<Value> {
     }))
 }
 
-/// function_call_output.output 归一化为字符串
-fn stringify_output(output: Option<&Value>) -> String {
+/// Responses 图片项（支持 http(s):// 直链、data: base64 URL 以及内嵌 source/data 结构）转 Anthropic image block
+fn image_block(part: &Value) -> Option<Value> {
+    if let Some(iu) = part.get("image_url") {
+        let url = iu
+            .as_str()
+            .or_else(|| iu.get("url").and_then(Value::as_str))?;
+        return image_url_to_block(url);
+    }
+    if let Some(url) = part.get("url").and_then(Value::as_str) {
+        return image_url_to_block(url);
+    }
+    if let Some(source) = part.get("source").and_then(Value::as_object) {
+        match source.get("type").and_then(Value::as_str) {
+            Some("base64") => {
+                let media_type = source.get("media_type").and_then(Value::as_str)?;
+                let data = source.get("data").and_then(Value::as_str)?;
+                return Some(json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": media_type,
+                        "data": data,
+                    }
+                }));
+            }
+            Some("url") => {
+                let url = source.get("url").and_then(Value::as_str)?;
+                return image_url_to_block(url);
+            }
+            _ => {}
+        }
+    }
+    if let Some(data) = part.get("data").and_then(Value::as_str) {
+        let media_type = part
+            .get("media_type")
+            .or_else(|| part.get("mimeType"))
+            .or_else(|| part.get("mime_type"))
+            .and_then(Value::as_str)
+            .unwrap_or("image/png");
+        return Some(json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": media_type,
+                "data": data,
+            }
+        }));
+    }
+    None
+}
+
+/// 将 `function_call_output` / `custom_tool_call_output` 的 `output` 转为 `tool_result.content`：
+/// - 纯文本或纯文本数组仍归一化为字符串；
+/// - 含图片项（`input_image` / `image` / `image_url`）的数组保留结构化 `[text..., image...]` 内容块。
+fn tool_output_content(output: Option<&Value>) -> Value {
     match output {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(_)) => collect_text_strings(output).join("\n"),
-        Some(other) => other.to_string(),
-        None => String::new(),
+        Some(Value::String(s)) => Value::String(s.clone()),
+        Some(Value::Array(parts)) => {
+            let mut blocks = Vec::new();
+            let mut has_image = false;
+            for part in parts {
+                if let Some(s) = part.as_str() {
+                    if !s.is_empty() {
+                        blocks.push(json!({"type": "text", "text": s}));
+                    }
+                    continue;
+                }
+                let ty = part.get("type").and_then(Value::as_str).unwrap_or("");
+                if matches!(ty, "input_image" | "image" | "image_url")
+                    || (ty.is_empty() && part.get("image_url").is_some())
+                {
+                    if let Some(img) = image_block(part) {
+                        has_image = true;
+                        blocks.push(img);
+                    }
+                    continue;
+                }
+                if let Some(t) = part.get("text").and_then(Value::as_str)
+                    && !t.is_empty()
+                {
+                    blocks.push(json!({"type": "text", "text": t}));
+                }
+            }
+            if has_image {
+                Value::Array(blocks)
+            } else {
+                Value::String(collect_text_strings(output).join("\n"))
+            }
+        }
+        Some(other) => Value::String(other.to_string()),
+        None => Value::String(String::new()),
     }
 }
 
+fn resolve_tool_choice_flat_name(
+    namespace: Option<&str>,
+    name: &str,
+    kinds: &ToolKindMap,
+) -> String {
+    if let Some(ns) = namespace.filter(|ns| !ns.is_empty()) {
+        return flat_tool_name(Some(ns), name);
+    }
+    if let Some((declared, _)) = resolve_declared_tool(kinds, name) {
+        return flat_tool_name(declared.namespace.as_deref(), &declared.name);
+    }
+    name.to_string()
+}
+
+#[cfg(test)]
 fn convert_tool_choice(tc: &Value) -> Result<Value, String> {
+    convert_tool_choice_with_kinds(tc, &ToolKindMap::new())
+}
+
+fn convert_tool_choice_with_kinds(tc: &Value, kinds: &ToolKindMap) -> Result<Value, String> {
     match tc {
         Value::String(s) => match s.as_str() {
             "auto" => Ok(json!({"type":"auto"})),
             "required" => Ok(json!({"type":"any"})),
             "none" => Ok(json!({"type":"none"})),
+            "web_search" => Ok(json!({"type":"tool","name":"web_search"})),
+            other if other.starts_with("web_search_preview") => {
+                Ok(json!({"type":"tool","name":"web_search"}))
+            }
             other => Err(format!("unsupported tool_choice value: {other}")),
         },
         Value::Object(object) => {
@@ -900,9 +1030,30 @@ fn convert_tool_choice(tc: &Value) -> Result<Value, String> {
                         .get("name")
                         .or_else(|| object.get("function").and_then(|f| f.get("name")))
                         .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
                         .ok_or_else(|| "tool_choice function is missing name".to_string())?;
                     let namespace = object.get("namespace").and_then(Value::as_str);
-                    Ok(json!({"type":"tool","name":flat_tool_name(namespace, name)}))
+                    Ok(json!({
+                        "type": "tool",
+                        "name": resolve_tool_choice_flat_name(namespace, name, kinds),
+                    }))
+                }
+                "custom" => {
+                    let name = object
+                        .get("name")
+                        .or_else(|| object.get("custom").and_then(|c| c.get("name")))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| "tool_choice custom is missing name".to_string())?;
+                    let namespace = object.get("namespace").and_then(Value::as_str);
+                    Ok(json!({
+                        "type": "tool",
+                        "name": resolve_tool_choice_flat_name(namespace, name, kinds),
+                    }))
+                }
+                "web_search" => Ok(json!({"type":"tool","name":"web_search"})),
+                other if other.starts_with("web_search_preview") => {
+                    Ok(json!({"type":"tool","name":"web_search"}))
                 }
                 "auto" => Ok(json!({"type":"auto"})),
                 "required" => Ok(json!({"type":"any"})),
@@ -982,7 +1133,16 @@ fn incomplete_reason_for_stop(stop_reason: Option<&str>) -> Option<&'static str>
     }
 }
 
+#[cfg(test)]
 fn build_view(p: &ParsedResponse, kinds: &ToolKindMap) -> ResponsesView {
+    build_view_with_options(p, kinds, false)
+}
+
+fn build_view_with_options(
+    p: &ParsedResponse,
+    kinds: &ToolKindMap,
+    hide_credit_fields: bool,
+) -> ResponsesView {
     let status = if incomplete_reason(&p.finish_reason).is_some() {
         "incomplete".to_string()
     } else {
@@ -1096,15 +1256,17 @@ fn build_view(p: &ParsedResponse, kinds: &ToolKindMap) -> ResponsesView {
         "output_tokens_details": { "reasoning_tokens": 0 },
         "total_tokens": p.prompt_tokens + p.completion_tokens,
     });
-    // 透传上游 meteringEvent 写入的 credit_* 字段（仅在拿到 meteringEvent 时）。
-    if let Some(credit_usage) = p.credit_usage {
-        usage["credit_usage"] = json!(credit_usage);
-    }
-    if let Some(credit_unit) = &p.credit_unit {
-        usage["credit_unit"] = json!(credit_unit);
-    }
-    if let Some(credit_unit_plural) = &p.credit_unit_plural {
-        usage["credit_unit_plural"] = json!(credit_unit_plural);
+    // 透传上游 meteringEvent 写入的 credit_* 字段（仅在拿到 meteringEvent 且未启用隐藏时）。
+    if !hide_credit_fields {
+        if let Some(credit_usage) = p.credit_usage {
+            usage["credit_usage"] = json!(credit_usage);
+        }
+        if let Some(credit_unit) = &p.credit_unit {
+            usage["credit_unit"] = json!(credit_unit);
+        }
+        if let Some(credit_unit_plural) = &p.credit_unit_plural {
+            usage["credit_unit_plural"] = json!(credit_unit_plural);
+        }
     }
 
     ResponsesView {
@@ -1143,7 +1305,7 @@ fn build_responses_object_with_config(
     kinds: &ToolKindMap,
     config: &ResponsesResponseConfig,
 ) -> Value {
-    let view = build_view(p, kinds);
+    let view = build_view_with_options(p, kinds, config.hide_credit_fields);
     let id = new_resp_id();
     build_response_object_from(p, &view, &id, config)
 }
@@ -1809,14 +1971,16 @@ impl ResponsesStreamContext {
             "output_tokens_details": { "reasoning_tokens": self.reasoning_tokens },
             "total_tokens": total_input_tokens.saturating_add(self.output_tokens),
         });
-        if let Some(value) = self.credit_usage {
-            usage["credit_usage"] = json!(value);
-        }
-        if let Some(value) = &self.credit_unit {
-            usage["credit_unit"] = json!(value);
-        }
-        if let Some(value) = &self.credit_unit_plural {
-            usage["credit_unit_plural"] = json!(value);
+        if !self.response_config.hide_credit_fields {
+            if let Some(value) = self.credit_usage {
+                usage["credit_usage"] = json!(value);
+            }
+            if let Some(value) = &self.credit_unit {
+                usage["credit_unit"] = json!(value);
+            }
+            if let Some(value) = &self.credit_unit_plural {
+                usage["credit_unit_plural"] = json!(value);
+            }
         }
         usage
     }
@@ -2649,6 +2813,7 @@ mod tests {
             parallel_tool_calls: false,
             tool_choice: json!("required"),
             tools: vec![json!({ "type": "function", "name": "shell" })],
+            hide_credit_fields: false,
         };
         let mut p = parsed_with_tool_calls(vec![]);
         p.text = "done".to_string();
@@ -3596,5 +3761,173 @@ mod tests {
         assert!(sse.contains("\"credit_usage\":0.99"));
         assert!(sse.contains("\"credit_unit\":\"credit\""));
         assert!(sse.contains("\"credit_unit_plural\":\"credits\""));
+    }
+
+    #[test]
+    fn reasoning_effort_none_keeps_thinking_disabled() {
+        for effort in ["none", "NONE", " None "] {
+            let req: ResponsesRequest = serde_json::from_value(json!({
+                "model": "claude-sonnet-4-6",
+                "input": simple_input(),
+                "reasoning": { "effort": effort },
+            }))
+            .unwrap();
+            let (anth, _) = responses_to_anthropic(req, None).unwrap();
+            assert!(
+                anth.thinking.is_none(),
+                "effort={effort:?} must leave thinking as None"
+            );
+            assert_eq!(anth.output_config.unwrap().effort, effort);
+        }
+    }
+
+    #[test]
+    fn input_image_supports_http_and_https_urls() {
+        let req = req_with(
+            json!([]),
+            json!([{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    { "type": "input_text", "text": "describe" },
+                    { "type": "input_image", "image_url": "https://example.com/a.png" },
+                    { "type": "input_image", "image_url": "http://example.com/b.jpg" }
+                ]
+            }]),
+        );
+        let (anth, _) = responses_to_anthropic(req, None).unwrap();
+        let blocks = anth.messages[0].content.as_array().unwrap();
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["source"]["type"], "url");
+        assert_eq!(blocks[1]["source"]["url"], "https://example.com/a.png");
+        assert_eq!(blocks[2]["type"], "image");
+        assert_eq!(blocks[2]["source"]["type"], "url");
+        assert_eq!(blocks[2]["source"]["url"], "http://example.com/b.jpg");
+    }
+
+    #[test]
+    fn function_call_output_preserves_embedded_images() {
+        let req = req_with(
+            json!([{ "type": "function", "name": "view_image", "parameters": {} }]),
+            json!([
+                { "type": "message", "role": "user", "content": "show screenshot" },
+                {
+                    "type": "function_call",
+                    "call_id": "call_img",
+                    "name": "view_image",
+                    "arguments": "{\"path\":\"shot.png\"}"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_img",
+                    "output": [
+                        { "type": "input_text", "text": "Captured viewport" },
+                        { "type": "input_image", "image_url": "https://example.com/shot.png" },
+                        { "type": "image_url", "image_url": { "url": "data:image/png;base64,QUJD" } }
+                    ]
+                }
+            ]),
+        );
+        let (anth, _) = responses_to_anthropic(req, None).unwrap();
+        let tr = &anth.messages[2].content.as_array().unwrap()[0];
+        assert_eq!(tr["type"], "tool_result");
+        assert_eq!(tr["tool_use_id"], "call_img");
+        let inner = tr["content"].as_array().expect("structured tool_result blocks");
+        assert_eq!(inner.len(), 3);
+        assert_eq!(inner[0], json!({"type": "text", "text": "Captured viewport"}));
+        assert_eq!(inner[1]["type"], "image");
+        assert_eq!(inner[1]["source"]["type"], "url");
+        assert_eq!(inner[1]["source"]["url"], "https://example.com/shot.png");
+        assert_eq!(inner[2]["type"], "image");
+        assert_eq!(inner[2]["source"]["type"], "base64");
+        assert_eq!(inner[2]["source"]["media_type"], "image/png");
+        assert_eq!(inner[2]["source"]["data"], "QUJD");
+    }
+
+    #[test]
+    fn tool_choice_supports_custom_and_web_search_variants() {
+        assert_eq!(
+            convert_tool_choice(&json!({"type": "custom", "name": "apply_patch"})).unwrap(),
+            json!({"type": "tool", "name": "apply_patch"})
+        );
+        assert_eq!(
+            convert_tool_choice(&json!({
+                "type": "custom",
+                "name": "apply_patch",
+                "namespace": "collaboration"
+            }))
+            .unwrap(),
+            json!({"type": "tool", "name": "collaboration__apply_patch"})
+        );
+        assert_eq!(
+            convert_tool_choice(&json!({"type": "web_search"})).unwrap(),
+            json!({"type": "tool", "name": "web_search"})
+        );
+        assert_eq!(
+            convert_tool_choice(&json!({"type": "web_search_preview"})).unwrap(),
+            json!({"type": "tool", "name": "web_search"})
+        );
+
+        // Namespaced custom tool chosen by bare name resolves via declared tools
+        let req: ResponsesRequest = serde_json::from_value(json!({
+            "model": "gpt-5.6-sol",
+            "input": simple_input(),
+            "tools": [{
+                "type": "namespace",
+                "name": "collaboration",
+                "tools": [{ "type": "custom", "name": "apply_patch" }]
+            }],
+            "tool_choice": { "type": "custom", "name": "apply_patch" }
+        }))
+        .unwrap();
+        let (anth, _) = responses_to_anthropic(req, None).unwrap();
+        assert_eq!(
+            anth.tool_choice,
+            Some(json!({"type": "tool", "name": "collaboration__apply_patch"}))
+        );
+    }
+
+    #[test]
+    fn hide_credit_fields_omits_credits_from_responses_json_and_sse() {
+        let kinds = ToolKindMap::new();
+        let mut p = parsed_with_tool_calls(vec![]);
+        p.text = "ok".to_string();
+        p.credit_usage = Some(0.77);
+        p.credit_unit = Some("credit".to_string());
+        p.credit_unit_plural = Some("credits".to_string());
+
+        let config = ResponsesResponseConfig {
+            hide_credit_fields: true,
+            ..ResponsesResponseConfig::default()
+        };
+        let obj = build_responses_object_with_config(&p, &kinds, &config);
+        assert!(obj["usage"].get("credit_usage").is_none());
+        assert!(obj["usage"].get("credit_unit").is_none());
+        assert!(obj["usage"].get("credit_unit_plural").is_none());
+        assert_eq!(obj["usage"]["input_tokens"], json!(10));
+
+        let mut stream_ctx = ResponsesStreamContext::new("gpt-5.6-sol".into(), kinds, config);
+        stream_ctx.initial_events();
+        feed_event(
+            &mut stream_ctx,
+            "message_delta",
+            json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": "end_turn" },
+                "usage": {
+                    "input_tokens": 8,
+                    "output_tokens": 4,
+                    "credit_usage": 0.77,
+                    "credit_unit": "credit",
+                    "credit_unit_plural": "credits"
+                }
+            }),
+        );
+        let sse = feed_event(&mut stream_ctx, "message_stop", json!({ "type": "message_stop" }));
+        assert!(!sse.contains("credit_usage"), "{sse}");
+        assert!(!sse.contains("credit_unit"), "{sse}");
+        assert!(sse.contains("\"input_tokens\":8"), "{sse}");
+        assert!(sse.contains("\"output_tokens\":4"), "{sse}");
     }
 }

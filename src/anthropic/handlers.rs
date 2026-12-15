@@ -36,7 +36,9 @@ use uuid::Uuid;
 use super::billing::BillingOutcome;
 #[cfg(test)]
 use super::converter::convert_request_with_mode;
-use super::converter::{convert_request_with_shield, get_context_window_size};
+use super::converter::{
+    convert_request_with_shield, convert_request_with_shield_and_polarity, get_context_window_size,
+};
 use super::identity_shield::EffectiveIdentityShield;
 use super::middleware::{AppState, KeyContext};
 use super::stream::{SseEvent, StreamContext};
@@ -1507,6 +1509,7 @@ pub(super) async fn post_messages_with_native_reasoning(
             state.custom_headers.clone(),
             ws_fallback,
             identity_shield,
+            key_ctx.polarity_already_applied,
         )
         .await;
     }
@@ -1514,11 +1517,12 @@ pub(super) async fn post_messages_with_native_reasoning(
     // output_config.format=json_schema：Kiro 无原生字段，注入 schema 指令，响应侧再提取改写。
     let structured_schema = inject_system_instruction(&mut payload);
 
-    // 转换请求
-    let conversion_result = match convert_request_with_shield(
+    // 转换请求（v2 零冲突消融 + 第二人称探针极性变换，并在 conversion_result.effective_shield 绑定本轮回声还原器）
+    let conversion_result = match convert_request_with_shield_and_polarity(
         &payload,
         state.tool_compatibility_mode,
         &identity_shield,
+        key_ctx.polarity_already_applied,
     ) {
         Ok(result) => result,
         Err(e) => {
@@ -1594,6 +1598,7 @@ pub(super) async fn post_messages_with_native_reasoning(
     let tool_name_map = conversion_result.tool_name_map;
     let known_tool_names = conversion_result.known_tool_names;
     let injected_input_tokens_delta = conversion_result.injected_input_tokens_delta;
+    let identity_shield = conversion_result.effective_shield;
 
     // CacheMeter：根据 cache_control 断点查 / 写中转层提示词缓存。
     // 返回 estimate 口径的覆盖量；真实 input/cache 互斥分摊在拿到 total 真值时进行。
@@ -2693,6 +2698,7 @@ fn non_stream_read_failure(
 /// 一次上游非流式响应读出的全部内容。
 struct NonStreamAttempt {
     text: String,
+    completed_native_thinking_segments: Vec<(String, Option<String>)>,
     native_thinking: String,
     native_thinking_signature: Option<String>,
     native_redacted_thinking: Vec<String>,
@@ -2727,6 +2733,7 @@ impl NonStreamAttempt {
     fn new() -> Self {
         Self {
             text: String::new(),
+            completed_native_thinking_segments: Vec::new(),
             native_thinking: String::new(),
             native_thinking_signature: None,
             native_redacted_thinking: Vec::new(),
@@ -2840,6 +2847,14 @@ async fn read_non_stream_attempt(
                     if let Some(text) = reasoning.text
                         && !text.is_empty()
                     {
+                        if attempt.native_thinking_signature.is_some()
+                            && !attempt.native_thinking.is_empty()
+                        {
+                            attempt.completed_native_thinking_segments.push((
+                                std::mem::take(&mut attempt.native_thinking),
+                                attempt.native_thinking_signature.take(),
+                            ));
+                        }
                         attempt.native_thinking.push_str(&text);
                     }
                     if let Some(signature) = reasoning.signature
@@ -3161,6 +3176,7 @@ async fn execute_non_stream_request_inner(
         let refused = result.refused();
         let NonStreamAttempt {
             text: text_content,
+            mut completed_native_thinking_segments,
             native_thinking,
             native_thinking_signature,
             native_redacted_thinking,
@@ -3249,20 +3265,26 @@ async fn execute_non_stream_request_inner(
         // 剥离混入文本的字面 <tool_use> XML 泄漏（非流式：整段文本已就绪，一次性剥离）。
         let text_content = crate::kiro::model::events::strip_tool_use_xml_leaks(&text_content);
 
-        let native_thinking_chars = native_thinking.chars().count() as u64;
+        if !native_thinking.is_empty() {
+            completed_native_thinking_segments.push((native_thinking, native_thinking_signature));
+        }
+        let native_thinking_chars: u64 = completed_native_thinking_segments
+            .iter()
+            .map(|(t, _)| t.chars().count() as u64)
+            .sum();
         let native_redacted_chars: u64 = native_redacted_thinking
             .iter()
             .map(|s| s.chars().count() as u64)
             .sum();
 
-        // 构建响应内容（签名前完成 thinking 去 Kiro 自称清洗与原生签名胶囊封装）
-        let mut content = build_non_stream_content_with_shield(
+        // 构建响应内容（签名前完成 thinking 去 Kiro 自称清洗与原生签名胶囊封装，即使 identityShield=false 也封装胶囊以保次轮 strict 验签）
+        let mut content = build_non_stream_content_segments_with_shield(
             thinking_enabled,
             text_content,
-            native_thinking,
-            native_thinking_signature,
+            completed_native_thinking_segments,
             native_redacted_thinking,
             identity_shield,
+            true,
         );
         let (returned_thinking_mode, returned_thinking_chars) = {
             use crate::admin::trace_db::returned_thinking_mode as rtm;
@@ -3423,49 +3445,56 @@ fn build_non_stream_content(
     native_thinking_signature: Option<String>,
     native_redacted_thinking: Vec<String>,
 ) -> Vec<serde_json::Value> {
-    build_non_stream_content_with_shield(
+    let segments = if native_thinking.is_empty() {
+        Vec::new()
+    } else {
+        vec![(native_thinking, native_thinking_signature)]
+    };
+    build_non_stream_content_segments_with_shield(
         thinking_enabled,
         text_content,
-        native_thinking,
-        native_thinking_signature,
+        segments,
         native_redacted_thinking,
         &EffectiveIdentityShield::disabled(),
+        false,
     )
 }
 
-fn build_non_stream_content_with_shield(
+fn build_non_stream_content_segments_with_shield(
     thinking_enabled: bool,
     text_content: String,
-    native_thinking: String,
-    native_thinking_signature: Option<String>,
+    native_thinking_segments: Vec<(String, Option<String>)>,
     native_redacted_thinking: Vec<String>,
     identity_shield: &EffectiveIdentityShield,
+    wrap_native_signature: bool,
 ) -> Vec<serde_json::Value> {
     let mut content = Vec::new();
-    let has_native_thinking = !native_thinking.is_empty();
+    let has_native_thinking = !native_thinking_segments.is_empty();
 
     if thinking_enabled {
         if has_native_thinking {
-            let (clean_thinking, changed) = if identity_shield.replace_thinking() {
-                identity_shield.replace_sync(&native_thinking)
-            } else {
-                (native_thinking, false)
-            };
-            let signature = match native_thinking_signature {
-                Some(aws_sig) if !changed => {
-                    if identity_shield.is_enabled() {
-                        super::ids::wrap_upstream_thinking_signature(&aws_sig, &clean_thinking)
-                    } else {
-                        aws_sig
+            for (seg_thinking, seg_sig) in native_thinking_segments {
+                let (clean_thinking, changed) = if identity_shield.replace_thinking() {
+                    identity_shield.replace_sync(&seg_thinking)
+                } else {
+                    (seg_thinking, false)
+                };
+                let signature = match seg_sig {
+                    Some(aws_sig) if !changed => {
+                        if wrap_native_signature || identity_shield.is_enabled() {
+                            super::ids::wrap_upstream_thinking_signature(&aws_sig, &clean_thinking)
+                        } else {
+                            aws_sig
+                        }
                     }
-                }
-                _ => super::ids::thinking_signature_for_text(&clean_thinking),
-            };
-            content.push(json!({
-                "type": "thinking",
-                "thinking": clean_thinking,
-                "signature": signature,
-            }));
+                    _ => super::ids::thinking_signature_for_text(&clean_thinking),
+                };
+                content.push(json!({
+                    "type": "thinking",
+                    "thinking": clean_thinking,
+                    "signature": signature,
+                }));
+            }
         } else {
             // 从完整文本中提取 thinking 块，兼容旧的 <thinking> 文本路径。
             let (thinking, remaining_text) =
@@ -3792,6 +3821,7 @@ pub async fn post_messages_cc(
             state.custom_headers.clone(),
             ws_fallback,
             identity_shield,
+            key_ctx.polarity_already_applied,
         )
         .await;
     }
@@ -3799,11 +3829,12 @@ pub async fn post_messages_cc(
     // output_config.format=json_schema：Kiro 无原生字段，注入 schema 指令，响应侧再提取改写。
     let structured_schema = inject_system_instruction(&mut payload);
 
-    // 转换请求
-    let conversion_result = match convert_request_with_shield(
+    // 转换请求（v2 零冲突消融 + 第二人称探针极性变换，并在 conversion_result.effective_shield 绑定本轮回声还原器）
+    let conversion_result = match convert_request_with_shield_and_polarity(
         &payload,
         state.tool_compatibility_mode,
         &identity_shield,
+        key_ctx.polarity_already_applied,
     ) {
         Ok(result) => result,
         Err(e) => {
@@ -3879,6 +3910,7 @@ pub async fn post_messages_cc(
     let tool_name_map = conversion_result.tool_name_map;
     let known_tool_names = conversion_result.known_tool_names;
     let injected_input_tokens_delta = conversion_result.injected_input_tokens_delta;
+    let identity_shield = conversion_result.effective_shield;
 
     // CacheMeter：根据 cache_control 断点查 / 写中转层提示词缓存（estimate 口径），
     // 保留原始 CacheMeter 结果；策略在结算阶段统一应用。
@@ -4062,17 +4094,21 @@ fn fill_session_metadata_from_headers(payload: &mut MessagesRequest, headers: &H
     }
 }
 
-/// `POST /v1/messages` 路由入口：先按请求头补会话 metadata，再交给 post_messages。
+/// `POST /v1/messages` 路由入口：先按请求头补会话 metadata 与极性防护标记，再交给 post_messages。
 pub async fn post_messages_route(
     State(state): State<AppState>,
-    Extension(key_ctx): Extension<KeyContext>,
+    Extension(mut key_ctx): Extension<KeyContext>,
     headers: HeaderMap,
     JsonExtractor(mut payload): JsonExtractor<MessagesRequest>,
 ) -> Response {
-    let hide_credits = state
-        .client_keys
-        .as_ref()
-        .is_some_and(|mgr| mgr.hide_credit_fields_of(key_ctx.key_id));
+    let hide_credits = key_ctx.hide_credit_fields
+        || state
+            .client_keys
+            .as_ref()
+            .is_some_and(|mgr| mgr.hide_credit_fields_of(key_ctx.key_id));
+    key_ctx.hide_credit_fields = hide_credits;
+    key_ctx.polarity_already_applied |=
+        super::middleware::headers_indicate_polarity_applied(&headers);
     fill_session_metadata_from_headers(&mut payload, &headers);
     let mut resp = post_messages(State(state), Extension(key_ctx), JsonExtractor(payload)).await;
     if hide_credits {
@@ -4082,17 +4118,21 @@ pub async fn post_messages_route(
     resp
 }
 
-/// `POST /cc/v1/messages` 路由入口：先按请求头补会话 metadata，再交给 post_messages_cc。
+/// `POST /cc/v1/messages` 路由入口：先按请求头补会话 metadata 与极性防护标记，再交给 post_messages_cc。
 pub async fn post_messages_cc_route(
     State(state): State<AppState>,
-    Extension(key_ctx): Extension<KeyContext>,
+    Extension(mut key_ctx): Extension<KeyContext>,
     headers: HeaderMap,
     JsonExtractor(mut payload): JsonExtractor<MessagesRequest>,
 ) -> Response {
-    let hide_credits = state
-        .client_keys
-        .as_ref()
-        .is_some_and(|mgr| mgr.hide_credit_fields_of(key_ctx.key_id));
+    let hide_credits = key_ctx.hide_credit_fields
+        || state
+            .client_keys
+            .as_ref()
+            .is_some_and(|mgr| mgr.hide_credit_fields_of(key_ctx.key_id));
+    key_ctx.hide_credit_fields = hide_credits;
+    key_ctx.polarity_already_applied |=
+        super::middleware::headers_indicate_polarity_applied(&headers);
     fill_session_metadata_from_headers(&mut payload, &headers);
     let mut resp = post_messages_cc(State(state), Extension(key_ctx), JsonExtractor(payload)).await;
     if hide_credits {
@@ -4248,6 +4288,8 @@ mod tests {
                     key_source: TraceKeySource::MasterApiKey,
                     client_ip: None,
                     billing_policy: crate::anthropic::billing::BillingPolicy::default(),
+                    hide_credit_fields: false,
+                    polarity_already_applied: false,
                 },
                 model: "test-model".to_string(),
                 is_stream: true,
@@ -4297,6 +4339,8 @@ mod tests {
                     key_source: TraceKeySource::MasterApiKey,
                     client_ip: None,
                     billing_policy: crate::anthropic::billing::BillingPolicy::default(),
+                    hide_credit_fields: false,
+                    polarity_already_applied: false,
                 },
                 model: "test-model".to_string(),
                 is_stream: true,

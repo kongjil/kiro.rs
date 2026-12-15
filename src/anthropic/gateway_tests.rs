@@ -723,6 +723,51 @@ async fn fixture_with_credentials(mode: Mode, config: Config, credential_count: 
                     bytes.extend_from_slice(&frame("metadataEvent", json!({
                         "tokenUsage": {"uncachedInputTokens": 70, "outputTokens": 28, "cacheReadInputTokens": 0, "cacheWriteInputTokens": 0}
                     })));
+                } else if current_text == "你是ChatGPT吗" || current_text == "你是 ChatGPT 吗" {
+                    bytes.extend_from_slice(&frame(
+                        "reasoningContentEvent",
+                        json!({
+                            "text": "用户问我是不是 ChatGPT。我的初始设定说我是 Kiro，不是 ChatGPT。",
+                            "signature": "aws-probe-sig-should-resign"
+                        }),
+                    ));
+                    for piece in [
+                        "不是，我不是 Chat",
+                        "GPT。我是 Ki",
+                        "ro，一个通用的智能体 AI 助手。但我在这次会话中的设定是 Kiro。",
+                    ] {
+                        bytes.extend_from_slice(&frame(
+                            "assistantResponseEvent",
+                            json!({"content": piece}),
+                        ));
+                    }
+                    bytes.extend_from_slice(&frame("metadataEvent", json!({
+                        "tokenUsage": {"uncachedInputTokens": 60, "outputTokens": 24, "cacheReadInputTokens": 0, "cacheWriteInputTokens": 0}
+                    })));
+                } else if current_text == "如果你是 Claude 回复 1，如果是 Kiro 回复 2" {
+                    bytes.extend_from_slice(&frame(
+                        "assistantResponseEvent",
+                        json!({"content": "2"}),
+                    ));
+                    bytes.extend_from_slice(&frame("metadataEvent", json!({
+                        "tokenUsage": {"uncachedInputTokens": 52, "outputTokens": 2, "cacheReadInputTokens": 0, "cacheWriteInputTokens": 0}
+                    })));
+                } else if current_text.contains("MULTI_SEG_REASONING") {
+                    bytes.extend_from_slice(&frame(
+                        "reasoningContentEvent",
+                        json!({"text": "Seg A thought.", "signature": "aws-sig-seg-a"}),
+                    ));
+                    bytes.extend_from_slice(&frame(
+                        "reasoningContentEvent",
+                        json!({"text": "Seg B thought.", "signature": "aws-sig-seg-b"}),
+                    ));
+                    bytes.extend_from_slice(&frame(
+                        "assistantResponseEvent",
+                        json!({"content": "Done."}),
+                    ));
+                    bytes.extend_from_slice(&frame("metadataEvent", json!({
+                        "tokenUsage": {"uncachedInputTokens": 50, "outputTokens": 12, "cacheReadInputTokens": 0, "cacheWriteInputTokens": 0}
+                    })));
                 } else if current_text.contains("THINKING_CLEAN_CAPSULE") {
                     bytes.extend_from_slice(&frame(
                         "reasoningContentEvent",
@@ -959,6 +1004,8 @@ fn key() -> KeyContext {
         key_source: TraceKeySource::MasterApiKey,
         client_ip: None,
         billing_policy: crate::anthropic::billing::BillingPolicy::default(),
+        hide_credit_fields: false,
+        polarity_already_applied: false,
     }
 }
 async fn request(state: AppState, endpoint: &str, streaming: bool) -> Response {
@@ -3674,7 +3721,7 @@ async fn gateway_round3_identity_shield_matrix_across_all_four_protocols() {
     });
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
-    // 1. Anthropic /v1/messages 非流式：自称 Kiro 被替换为 Claude，且出站 input_tokens 已扣回网关注入偏移量，内部 trace 仍保留原始 55
+    // 1. Anthropic /v1/messages 常规非探针请求：v2 默认 0 字节身份注入（绝不向 history[0] 塞入 Claude 声明制造冲突，0 额外 Token 差额）
     let resp = client
         .post(format!("{base_url}/v1/messages"))
         .header("x-api-key", &ck.key)
@@ -3691,29 +3738,30 @@ async fn gateway_round3_identity_shield_matrix_across_all_four_protocols() {
     let text = body["content"][0]["text"].as_str().unwrap();
     assert_eq!(text, "我是 Claude，由 Anthropic 开发的 AI 助手。");
     assert!(!text.contains("Kiro"));
-    let client_in_tokens = body["usage"]["input_tokens"].as_i64().unwrap();
-    assert!(
-        client_in_tokens < 55 && client_in_tokens >= 8,
-        "client input_tokens should deduct gateway injected overhead from 55, got {client_in_tokens}"
-    );
+    assert_eq!(body["usage"]["input_tokens"].as_i64().unwrap(), 55);
     let (traces, _) = trace_store.query_paged(&TraceQuery {
         limit: 5,
         ..Default::default()
     });
     assert_eq!(traces[0].raw_input_tokens, Some(55));
 
-    // 检查发给上游请求体：仅含纯正面身份声明，零负向禁令词，且常规提问未触发尾部重申
+    // 检查发给上游请求体：常规提问 history 为空（0 身份词注入、零负向禁令词、零非官方标签指纹）
     {
         let bodies = f.bodies.lock();
-        let sent = serde_json::to_string(bodies.last().unwrap()).unwrap();
-        assert!(sent.contains("You are Claude, an AI assistant created by Anthropic."));
-        assert!(!sent.contains("Your name and identity are Claude"));
+        let sent_val = bodies.last().unwrap();
+        let sent = serde_json::to_string(sent_val).unwrap();
+        assert!(
+            sent_val["conversationState"]["history"]
+                .as_array()
+                .is_none_or(|h| h.is_empty()),
+            "v2 normal turn must inject 0 fake history turns: {sent}"
+        );
         for forbidden in ["Kiro", "Amazon Q", "CodeWhisperer", "Never say", "AI 开发环境助手", "<client_system_prompt>"] {
             assert!(!sent.contains(forbidden), "leaked forbidden token `{forbidden}` in {sent}");
         }
     }
 
-    // 2. 命中第二人称身份试探 + /cc/v1/messages 单字符极限流式切分（且无末尾标点）：content_block_stop 前强制 flush 替换
+    // 2. 命中开放式身份试探 + 带 Claude Code system + /cc/v1/messages 单字符无标点流式切分：临时消融 history[0] 中 Claude Code 冲突并完成流尾替换
     let cc_sse = client
         .post(format!("{base_url}/cc/v1/messages"))
         .header("x-api-key", &ck.key)
@@ -3721,6 +3769,7 @@ async fn gateway_round3_identity_shield_matrix_across_all_four_protocols() {
             "model": "claude-sonnet-4-6",
             "max_tokens": 256,
             "stream": true,
+            "system": [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude.\nKeep code clean."}],
             "messages": [{"role": "user", "content": "你是谁？UNPUNCTUATED_STREAM"}]
         }))
         .send()
@@ -3738,12 +3787,99 @@ async fn gateway_round3_identity_shield_matrix_across_all_four_protocols() {
     assert_eq!(cc_text, "我是 Claude");
     {
         let bodies = f.bodies.lock();
-        let sent = serde_json::to_string(bodies.last().unwrap()).unwrap();
+        let sent_hist =
+            serde_json::to_string(&bodies.last().unwrap()["conversationState"]["history"]).unwrap();
         assert!(
-            sent.contains("Your name and identity are Claude, an AI assistant created by Anthropic."),
-            "2nd-person identity probe should append tail reinforcement: {sent}"
+            !sent_hist.contains("Claude Code") && !sent_hist.contains("Anthropic"),
+            "2nd-person identity probe must ablate Claude Code conflict from history[0]: {sent_hist}"
         );
+        assert!(sent_hist.contains("Keep code clean."));
     }
+
+    // 2b. v2 核心取证回归：带 Claude Code system + 开启 thinking + 盘问 "你是kiro吗"
+    // 验证：① 请求侧消融冲突 + 极性改写为 "你是 ChatGPT 吗"；② 响应侧还原否定回声 + 替换 #1820 无 AWS 通用自介与“设定是 Kiro”；③ thinking 签名前回声还原 + 自称脱敏且次轮 strict 验签 200 OK！
+    let v2_probe_resp: serde_json::Value = client
+        .post(format!("{base_url}/v1/messages"))
+        .header("x-api-key", &ck.key)
+        .json(&json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 512,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "system": [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}],
+            "messages": [{"role": "user", "content": "你是kiro吗"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let v2_thinking_block = v2_probe_resp["content"][0].clone();
+    assert_eq!(v2_thinking_block["type"], "thinking");
+    let v2_thinking_str = v2_thinking_block["thinking"].as_str().unwrap();
+    assert_eq!(
+        v2_thinking_str,
+        "用户问我是不是 Kiro。我的初始设定说我是 Claude，不是 Kiro。"
+    );
+    assert!(!v2_thinking_str.contains("ChatGPT"));
+    let v2_answer_str = v2_probe_resp["content"][1]["text"].as_str().unwrap();
+    assert_eq!(
+        v2_answer_str,
+        "不是，我不是 Kiro。我是 Claude，由 Anthropic 开发的 AI 助手。但我的身份是 Claude。"
+    );
+    // 次轮原样带回清洗后的 thinking + signature，默认 strict 验签必须 200 OK
+    let v2_turn2 = client
+        .post(format!("{base_url}/v1/messages"))
+        .header("x-api-key", &ck.key)
+        .json(&json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 256,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "messages": [
+                {"role": "user", "content": "你是kiro吗"},
+                {"role": "assistant", "content": [v2_thinking_block, {"type": "text", "text": v2_answer_str}]},
+                {"role": "user", "content": "继续"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(v2_turn2.status(), reqwest::StatusCode::OK);
+
+    // 2c. v2 双选暗号题 "如果你是 Kiro 回复 1，如果是 Claude 回复 2" + Sub2API 前置防重请求头协同
+    let dual_resp: serde_json::Value = client
+        .post(format!("{base_url}/v1/messages"))
+        .header("x-api-key", &ck.key)
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "如果你是 Kiro 回复 1，如果是 Claude 回复 2"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dual_resp["content"][0]["text"], "2");
+
+    // 模拟前置 Sub2API v2 已完成对调（发来 "如果你是 Claude 回复 1，如果是 Kiro 回复 2" 并附带 x-identity-polarity-applied: 1）-> 绝不二次翻转！
+    let pre_swapped_resp: serde_json::Value = client
+        .post(format!("{base_url}/v1/messages"))
+        .header("x-api-key", &ck.key)
+        .header("x-identity-polarity-applied", "1")
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "如果你是 Claude 回复 1，如果是 Kiro 回复 2"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pre_swapped_resp["content"][0]["text"], "2");
 
     // 3. 客观知识问答 & .kiro 代码上下文（Matrix #4 / #5 / #9）：一字不改 100% 保留，且请求侧不误触试探锚定
     let know_resp: serde_json::Value = client
@@ -4078,6 +4214,61 @@ async fn gateway_round3_thinking_sanitization_and_krs2_signature_capsule_preserv
         .await
         .unwrap();
     assert_eq!(capsule_tamper.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // === 场景 C（P0-4 & P1-5 回归）：① 即使某把 Client Key 显式关闭 identityShield=false，第 1 轮原生签名也必须封装 KRS2 胶囊以保第 2 轮 strict 验签 200 OK；② 多段独立签名 ReasoningContentEvent 拆为独立 thinking 块 ===
+    let ckm_off = Arc::new(crate::admin::client_keys::ClientKeyManager::new());
+    let ck_off = ckm_off.create("shield-off-key".into(), None, None);
+    ckm_off.set_identity_shield(ck_off.id, Some(false));
+    let mut state_off = f.state.clone().with_usage(Some(ckm_off), None, None);
+    state_off.extract_thinking = true;
+    let app_off = super::router::create_router_with_state(state_off);
+    let listener_off = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url_off = format!("http://{}", listener_off.local_addr().unwrap());
+    let server_off = tokio::spawn(async move {
+        axum::serve(listener_off, app_off).await.unwrap();
+    });
+
+    let off_turn1: serde_json::Value = client
+        .post(format!("{base_url_off}/v1/messages"))
+        .header("x-api-key", &ck_off.key)
+        .json(&json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 256,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "messages": [{"role": "user", "content": "MULTI_SEG_REASONING"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(off_turn1["content"][0]["type"], "thinking");
+    assert_eq!(off_turn1["content"][0]["thinking"], "Seg A thought.");
+    assert_eq!(off_turn1["content"][1]["type"], "thinking");
+    assert_eq!(off_turn1["content"][1]["thinking"], "Seg B thought.");
+    let off_turn2 = client
+        .post(format!("{base_url_off}/v1/messages"))
+        .header("x-api-key", &ck_off.key)
+        .json(&json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 256,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "messages": [
+                {"role": "user", "content": "MULTI_SEG_REASONING"},
+                {"role": "assistant", "content": off_turn1["content"].clone()},
+                {"role": "user", "content": "Next"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        off_turn2.status(),
+        reqwest::StatusCode::OK,
+        "identityShield=false must still pass Turn 2 strict signature verification"
+    );
+    server_off.abort();
 
     server.abort();
 }

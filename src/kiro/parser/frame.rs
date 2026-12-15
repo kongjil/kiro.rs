@@ -83,6 +83,15 @@ pub fn parse_frame(buffer: &[u8]) -> ParseResult<Option<(Frame, usize)>> {
     let header_length = u32::from_be_bytes([buffer[4], buffer[5], buffer[6], buffer[7]]);
     let prelude_crc = u32::from_be_bytes([buffer[8], buffer[9], buffer[10], buffer[11]]);
 
+    // 一旦满 12 字节立即校验 Prelude CRC 与长度上下界，防止损坏帧伪造超大 total_length 导致一直返回 Ok(None)
+    let actual_prelude_crc = crc32(&buffer[..8]);
+    if actual_prelude_crc != prelude_crc {
+        return Err(ParseError::PreludeCrcMismatch {
+            expected: prelude_crc,
+            actual: actual_prelude_crc,
+        });
+    }
+
     // 验证消息长度范围
     if total_length < MIN_MESSAGE_SIZE as u32 {
         return Err(ParseError::MessageTooSmall {
@@ -104,15 +113,6 @@ pub fn parse_frame(buffer: &[u8]) -> ParseResult<Option<(Frame, usize)>> {
     // 检查是否有完整的消息
     if buffer.len() < total_length {
         return Ok(None);
-    }
-
-    // 验证 Prelude CRC
-    let actual_prelude_crc = crc32(&buffer[..8]);
-    if actual_prelude_crc != prelude_crc {
-        return Err(ParseError::PreludeCrcMismatch {
-            expected: prelude_crc,
-            actual: actual_prelude_crc,
-        });
     }
 
     // 读取 Message CRC
@@ -174,5 +174,21 @@ mod tests {
 
         let result = parse_frame(&buffer);
         assert!(matches!(result, Err(ParseError::MessageTooSmall { .. })));
+    }
+
+    #[test]
+    fn test_frame_corrupt_prelude_crc_fails_before_waiting_for_total_length() {
+        // 仅提供 12 字节 prelude，其中 total_length = 1_000_000 > buffer.len()，但 prelude_crc 错误：
+        // 必须立刻返回 PreludeCrcMismatch，而不能返回 Ok(None) 死等后续字节。
+        let mut buffer = vec![0u8; PRELUDE_SIZE];
+        buffer[0..4].copy_from_slice(&1_000_000u32.to_be_bytes());
+        buffer[4..8].copy_from_slice(&0u32.to_be_bytes());
+        buffer[8..12].copy_from_slice(&0xDEAD_BEEFu32.to_be_bytes());
+
+        let result = parse_frame(&buffer);
+        assert!(matches!(
+            result,
+            Err(ParseError::PreludeCrcMismatch { .. })
+        ));
     }
 }

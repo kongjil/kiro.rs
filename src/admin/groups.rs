@@ -48,6 +48,24 @@ struct Inner {
     entries: std::collections::HashMap<String, Group>,
 }
 
+/// 校验并规范化分组名：去除首尾空白，拒绝空串、超长（> 64 字符）、包含 `|` 或保留字 `__none__`（不区分大小写）。
+pub fn validate_group_name(name: &str) -> Result<String, &'static str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("分组名不能为空");
+    }
+    if trimmed.chars().count() > 64 {
+        return Err("分组名过长（最多 64 字符）");
+    }
+    if trimmed.contains('|') {
+        return Err("分组名不能包含 '|'");
+    }
+    if trimmed.eq_ignore_ascii_case("__none__") {
+        return Err("分组名不能使用保留字 __none__");
+    }
+    Ok(trimmed.to_string())
+}
+
 impl GroupManager {
     pub fn new() -> Self {
         Self {
@@ -92,7 +110,7 @@ impl GroupManager {
         list.sort_by(|a, b| a.name.cmp(&b.name));
         match serde_json::to_string_pretty(&list) {
             Ok(json) => {
-                if let Err(e) = std::fs::write(path, json) {
+                if let Err(e) = crate::model::config::atomic_write_file(path, json.as_bytes()) {
                     tracing::warn!("写入分组文件失败: {}", e);
                 }
             }
@@ -161,13 +179,7 @@ impl GroupManager {
         invert_priority: Option<bool>,
         identity_shield: Option<bool>,
     ) -> anyhow::Result<Group> {
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
-            anyhow::bail!("分组名不能为空");
-        }
-        if trimmed.chars().count() > 64 {
-            anyhow::bail!("分组名过长（最多 64 字符）");
-        }
+        let trimmed = validate_group_name(&name).map_err(anyhow::Error::msg)?;
         let valid_mode = match load_balancing_mode
             .as_deref()
             .map(str::trim)
@@ -179,11 +191,11 @@ impl GroupManager {
             None => None,
         };
         let mut inner = self.inner.write();
-        if inner.entries.contains_key(trimmed) {
+        if inner.entries.contains_key(&trimmed) {
             anyhow::bail!("分组已存在: {}", trimmed);
         }
         let group = Group {
-            name: trimmed.to_string(),
+            name: trimmed,
             description: description.map(|d| d.trim().to_string()).filter(|d| !d.is_empty()),
             created_at: Utc::now().to_rfc3339(),
             load_balancing_mode: valid_mode,
@@ -274,14 +286,35 @@ impl GroupManager {
         Ok(cloned)
     }
 
-    /// 查询指定分组的调度模式与优先级反转配置（None 表示继承全局）。
-    pub fn resolve_load_balancing(&self, group: &str) -> (Option<String>, Option<bool>) {
+    /// 查询指定分组 scope（如 `"default|teamA"`）的调度模式与优先级反转配置（None 表示继承全局）。
+    /// 优先按顺序取非 `default` 分组的显式配置，未设置项再回退到 `default` 分组的显式配置。
+    pub fn resolve_load_balancing(&self, group: Option<&str>) -> (Option<String>, Option<bool>) {
         let inner = self.inner.read();
-        inner
-            .entries
-            .get(group)
-            .map(|g| (g.load_balancing_mode.clone(), g.invert_priority))
-            .unwrap_or((None, None))
+        let names = crate::admin::client_keys::split_group_scope(group);
+        let mut mode: Option<String> = None;
+        let mut invert: Option<bool> = None;
+        for name in names.iter().filter(|n| n.as_str() != "default") {
+            if let Some(g) = inner.entries.get(name) {
+                if mode.is_none() {
+                    mode = g.load_balancing_mode.clone();
+                }
+                if invert.is_none() {
+                    invert = g.invert_priority;
+                }
+                if mode.is_some() && invert.is_some() {
+                    return (mode, invert);
+                }
+            }
+        }
+        if let Some(def) = inner.entries.get("default") {
+            if mode.is_none() {
+                mode = def.load_balancing_mode.clone();
+            }
+            if invert.is_none() {
+                invert = def.invert_priority;
+            }
+        }
+        (mode, invert)
     }
 
     /// 更新备注（不改名字）
@@ -303,13 +336,14 @@ impl GroupManager {
 
     /// 改名。返回 `Ok(new_name)`；调用方负责级联更新凭据 / Key 中的引用。
     /// `new_name` 必须未被占用；若与 `old_name` 完全一致则视为 no-op 直接返回成功。
+    /// 内置分组 `"default"` 不允许改名，也不允许将其他分组改名为 `"default"`。
     pub fn rename(&self, old_name: &str, new_name: &str) -> anyhow::Result<Group> {
-        let trimmed = new_name.trim();
-        if trimmed.is_empty() {
-            anyhow::bail!("新分组名不能为空");
+        if old_name.trim() == "default" {
+            anyhow::bail!("内置分组 default 不允许改名");
         }
-        if trimmed.chars().count() > 64 {
-            anyhow::bail!("分组名过长（最多 64 字符）");
+        let trimmed = validate_group_name(new_name).map_err(anyhow::Error::msg)?;
+        if trimmed == "default" {
+            anyhow::bail!("不能将分组改名为内置分组 default");
         }
 
         let mut inner = self.inner.write();
@@ -319,25 +353,69 @@ impl GroupManager {
         if trimmed == old_name {
             return Ok(inner.entries.get(old_name).cloned().unwrap());
         }
-        if inner.entries.contains_key(trimmed) {
+        if inner.entries.contains_key(&trimmed) {
             anyhow::bail!("目标分组名已存在: {}", trimmed);
         }
         let mut group = inner.entries.remove(old_name).unwrap();
-        group.name = trimmed.to_string();
+        group.name = trimmed;
         inner.entries.insert(group.name.clone(), group.clone());
         self.save_locked(&inner);
         Ok(group)
     }
 
     /// 删除分组。调用方应先确认无引用（或显式接受级联清理）。
-    /// 返回 `true` 表示真的删了；返回 `false` 表示原本就不存在。
+    /// 内置分组 `"default"` 禁止删除（始终返回 `false`）。
+    /// 返回 `true` 表示真的删了；返回 `false` 表示不存在或禁止删除。
     pub fn delete(&self, name: &str) -> bool {
+        if name.trim() == "default" {
+            return false;
+        }
         let mut inner = self.inner.write();
         let removed = inner.entries.remove(name).is_some();
         if removed {
             self.save_locked(&inner);
         }
         removed
+    }
+
+    /// 确保给定非 `default` 的合法分组名已在注册表中创建；已存在的分组保持原配置不变。
+    /// 返回本次新注册的分组数量。
+    pub fn ensure_registered<I, S>(&self, names: I) -> usize
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let candidates: Vec<String> = names
+            .into_iter()
+            .filter_map(|raw| validate_group_name(raw.as_ref()).ok())
+            .filter(|name| name != "default")
+            .collect();
+        if candidates.is_empty() {
+            return 0;
+        }
+        let mut inner = self.inner.write();
+        let now = Utc::now().to_rfc3339();
+        let mut added = 0usize;
+        for name in candidates {
+            if !inner.entries.contains_key(&name) {
+                inner.entries.insert(
+                    name.clone(),
+                    Group {
+                        name,
+                        description: None,
+                        created_at: now.clone(),
+                        load_balancing_mode: None,
+                        invert_priority: None,
+                        identity_shield: None,
+                    },
+                );
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.save_locked(&inner);
+        }
+        added
     }
 
     /// 启动迁移：从已有名字集合（凭据 groups + Key.group 聚合）反向写入注册表。
@@ -347,15 +425,14 @@ impl GroupManager {
         let now = Utc::now().to_rfc3339();
         let mut added = 0usize;
         for raw in names {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
+            let Ok(trimmed) = validate_group_name(&raw) else {
                 continue;
-            }
-            if !inner.entries.contains_key(trimmed) {
+            };
+            if !inner.entries.contains_key(&trimmed) {
                 inner.entries.insert(
-                    trimmed.to_string(),
+                    trimmed.clone(),
                     Group {
-                        name: trimmed.to_string(),
+                        name: trimmed,
                         description: None,
                         created_at: now.clone(),
                         load_balancing_mode: None,
@@ -533,7 +610,7 @@ mod tests {
         assert_eq!(g1.load_balancing_mode.as_deref(), Some("balanced"));
         assert_eq!(g1.invert_priority, Some(true));
 
-        let (mode, invert) = mgr.resolve_load_balancing("g1");
+        let (mode, invert) = mgr.resolve_load_balancing(Some("g1"));
         assert_eq!(mode.as_deref(), Some("balanced"));
         assert_eq!(invert, Some(true));
 
@@ -551,7 +628,7 @@ mod tests {
         assert_eq!(reset.load_balancing_mode, None);
         assert_eq!(reset.invert_priority, None);
 
-        let (mode_reset, invert_reset) = mgr.resolve_load_balancing("g1");
+        let (mode_reset, invert_reset) = mgr.resolve_load_balancing(Some("g1"));
         assert_eq!(mode_reset, None);
         assert_eq!(invert_reset, None);
 
@@ -562,5 +639,93 @@ mod tests {
         assert!(mgr
             .create_with_dispatch("g2".into(), None, Some("invalid_mode".into()), None)
             .is_err());
+    }
+
+    #[test]
+    fn test_resolve_load_balancing_pipe_joined_scope_and_default_fallback() {
+        let mgr = GroupManager::new();
+        mgr.create_with_dispatch(
+            "default".into(),
+            None,
+            Some("priority".into()),
+            Some(false),
+        )
+        .unwrap();
+        mgr.create_with_dispatch("teamA".into(), None, Some("balanced".into()), None)
+            .unwrap();
+        mgr.create_with_dispatch("teamB".into(), None, None, Some(true))
+            .unwrap();
+
+        // 非 default 分组优先于 default，未显式设置的字段回退到 default
+        let (mode, invert) = mgr.resolve_load_balancing(Some("default|teamA"));
+        assert_eq!(mode.as_deref(), Some("balanced"));
+        assert_eq!(invert, Some(false));
+
+        // 多个非 default 分组按确定性顺序分别取首个显式值
+        let (mode_ab, invert_ab) = mgr.resolve_load_balancing(Some("default|teamA|teamB"));
+        assert_eq!(mode_ab.as_deref(), Some("balanced"));
+        assert_eq!(invert_ab, Some(true));
+
+        // 仅 default 时使用 default 显式配置
+        let (mode_def, invert_def) = mgr.resolve_load_balancing(Some("default"));
+        assert_eq!(mode_def.as_deref(), Some("priority"));
+        assert_eq!(invert_def, Some(false));
+
+        // 未注册任何显式配置时返回 (None, None)
+        let empty_mgr = GroupManager::new();
+        assert_eq!(
+            empty_mgr.resolve_load_balancing(Some("default|teamA")),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn test_validate_group_name_rejects_pipe_and_reserved_none() {
+        assert!(validate_group_name("a|b").is_err());
+        assert!(validate_group_name("__none__").is_err());
+        assert!(validate_group_name("  __NONE__  ").is_err());
+        assert_eq!(validate_group_name("  teamA  ").unwrap(), "teamA");
+
+        let mgr = GroupManager::new();
+        assert!(mgr.create("a|b".into(), None).is_err());
+        assert!(mgr.create("__none__".into(), None).is_err());
+        assert!(mgr.create("__NoNe__".into(), None).is_err());
+
+        mgr.create("valid".into(), None).unwrap();
+        assert!(mgr.rename("valid", "a|b").is_err());
+        assert!(mgr.rename("valid", "__none__").is_err());
+        assert!(mgr.rename("valid", "__NONE__").is_err());
+        assert!(mgr.exists("valid"));
+    }
+
+    #[test]
+    fn test_default_group_protected_against_rename_and_delete() {
+        let mgr = GroupManager::new();
+        mgr.create("default".into(), Some("built-in".into()))
+            .unwrap();
+        mgr.create("teamA".into(), None).unwrap();
+
+        assert!(mgr.rename("default", "renamed").is_err());
+        assert!(mgr.rename("teamA", "default").is_err());
+        assert!(!mgr.delete("default"));
+        assert!(!mgr.delete("  default  "));
+        assert!(mgr.exists("default"));
+    }
+
+    #[test]
+    fn test_ensure_registered_adds_valid_non_default_groups() {
+        let mgr = GroupManager::new();
+        mgr.create("existing".into(), Some("keep-note".into()))
+            .unwrap();
+        let added = mgr.ensure_registered(["default", "existing", "teamA", "  teamB  ", "bad|name", "__none__"]);
+        assert_eq!(added, 2);
+        assert!(!mgr.exists("default"));
+        assert!(mgr.exists("teamA"));
+        assert!(mgr.exists("teamB"));
+        assert!(!mgr.exists("bad|name"));
+        assert_eq!(
+            mgr.get("existing").unwrap().description.as_deref(),
+            Some("keep-note")
+        );
     }
 }
