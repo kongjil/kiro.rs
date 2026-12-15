@@ -39,11 +39,14 @@ use crate::token;
 
 use super::billing::{BillingOutcome, BillingPolicy};
 use super::cache_metering::{CacheCreationTtl, CacheUsage, SharedCacheMeter};
-use super::converter::{convert_request_with_mode, get_context_window_size};
+#[cfg(test)]
+use super::converter::convert_request_with_mode;
+use super::converter::{convert_request_with_shield, get_context_window_size};
 use super::handlers::{
     RequestTracer, TraceUsage, UsageRecordHook, UsageSource, last_attempt_outcome,
     map_provider_error,
 };
+use super::identity_shield::EffectiveIdentityShield;
 use super::stream::{CompletedToolUse, REFUSAL_STOP_REASON, SseEvent};
 use super::types::{ErrorResponse, Message, MessagesRequest};
 use super::websearch::{self, WebSearchResults};
@@ -113,6 +116,8 @@ struct RoundOutcome {
     /// `ConversionResult::tool_name_map`. Used to restore the original tool name when a
     /// leaked `<invoke>` carries a shortened (>63 char) tool name.
     tool_name_map: std::collections::HashMap<String, String>,
+    /// 本轮请求因网关注入身份上下文额外引入的估算输入 Token 偏移量
+    injected_input_tokens_delta: i32,
 }
 
 impl RoundOutcome {
@@ -614,6 +619,7 @@ async fn decode_round(
         invoke_tool_schemas: super::stream::InvokeToolSchemas::new(),
         // Populated by the caller (run_round), which holds ConversionResult::tool_name_map.
         tool_name_map: std::collections::HashMap::new(),
+        injected_input_tokens_delta: 0,
     }
 }
 
@@ -640,8 +646,10 @@ async fn run_round(
     tracer: &RequestTracer,
     group: Option<&str>,
     tool_compatibility_mode: ToolCompatibilityMode,
+    identity_shield: &EffectiveIdentityShield,
 ) -> Result<(RoundOutcome, u64), RoundFailure> {
-    let conversion = match convert_request_with_mode(payload, tool_compatibility_mode) {
+    let conversion =
+        match convert_request_with_shield(payload, tool_compatibility_mode, identity_shield) {
         Ok(c) => c,
         Err(e) => {
             let (et, msg) = ("invalid_request_error", e.client_message());
@@ -733,6 +741,7 @@ async fn run_round(
     outcome.invoke_tool_schemas = invoke_tool_schemas;
     // Carry the short->original tool name map so reclaimed <invoke> names get restored.
     outcome.tool_name_map = conversion.tool_name_map;
+    outcome.injected_input_tokens_delta = conversion.injected_input_tokens_delta;
     if let Some(error_message) = outcome.stream_error.take() {
         // The stream is partial and cannot re-enter the search loop, but any final metadata
         // snapshot/credits observed before the cut still belong to this real provider call.
@@ -1769,6 +1778,7 @@ pub(super) async fn run_web_search_loop(
     billing_policy: BillingPolicy,
     custom_headers: Option<crate::model::custom_headers::CustomHeadersManager>,
     refusal_fallback: Option<WebSearchRefusalFallback>,
+    identity_shield: EffectiveIdentityShield,
 ) -> Response {
     if !stream_client {
         let mut resp = run_web_search_loop_inner(
@@ -1783,6 +1793,7 @@ pub(super) async fn run_web_search_loop(
             billing_policy,
             None,
             refusal_fallback,
+            identity_shield,
         )
         .await;
         super::handlers::attach_custom_headers(
@@ -1830,6 +1841,7 @@ pub(super) async fn run_web_search_loop(
                 billing_policy,
                 Some(&mut emitter),
                 refusal_fallback,
+                identity_shield,
             ))
             .catch_unwind(),
         )
@@ -1881,6 +1893,7 @@ async fn run_web_search_loop_inner(
     billing_policy: BillingPolicy,
     mut emitter: Option<&mut WebSearchSseEmitter>,
     mut refusal_fallback: Option<WebSearchRefusalFallback>,
+    identity_shield: EffectiveIdentityShield,
 ) -> Response {
     let mut presentation: Vec<Value> = Vec::new();
     let mut settlement = WebSearchUsageSettlement::new(
@@ -1893,6 +1906,8 @@ async fn run_web_search_loop_inner(
     let max_rounds = tracker.max_rounds;
     let mut latest_metering: Option<MeteringEvent> = None;
     let mut all_thinking = String::new();
+    let mut total_injected_delta: i32 = 0;
+    let mut total_min_client_tokens: i32 = 0;
 
     for round_idx in 0..=max_rounds {
         let mut empty_retries = 0usize;
@@ -1917,6 +1932,7 @@ async fn run_web_search_loop_inner(
                 tracer.as_ref(),
                 group.as_deref(),
                 tool_compatibility_mode,
+                &identity_shield,
             )
             .await
             {
@@ -2049,6 +2065,10 @@ async fn run_web_search_loop_inner(
                 }
                 all_thinking.push_str(&round.thinking);
             }
+            total_injected_delta =
+                total_injected_delta.saturating_add(round.injected_input_tokens_delta);
+            total_min_client_tokens =
+                total_min_client_tokens.saturating_add(round_fallback_input_tokens);
 
             break round;
         };
@@ -2119,7 +2139,7 @@ async fn run_web_search_loop_inner(
                 outcomes.push(ServerToolOutcome::Client);
             }
         }
-        let content = build_flush_content(
+        let mut content = build_flush_content(
             presentation.clone(),
             &round.text,
             &round.tool_uses,
@@ -2127,6 +2147,23 @@ async fn run_web_search_loop_inner(
             &round.invoke_tool_schemas,
             &round.tool_name_map,
         );
+        // 仅替换可见 text 内容块（此时 <invoke> 已捞回为 tool_use，工具参数与搜索结果绝不触碰）
+        if identity_shield.is_enabled() {
+            for block in content.iter_mut() {
+                if block.get("type").and_then(Value::as_str) != Some("text") {
+                    continue;
+                }
+                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                    let (replaced, changed) = identity_shield.replace_sync(text);
+                    if changed {
+                        block["text"] = json!(replaced);
+                    }
+                }
+            }
+        }
+        if identity_shield.replace_thinking() && !all_thinking.is_empty() {
+            all_thinking = identity_shield.replace_sync(&all_thinking).0;
+        }
         // stop_reason must be computed from the FINAL flushed content, not just
         // round.tool_uses: the <invoke> fault tolerance can reclaim a structured tool_use
         // out of the assistant text (the common leak case where the model emits the call as
@@ -2137,9 +2174,25 @@ async fn run_web_search_loop_inner(
             &content,
         );
 
-        let final_usage = settlement.usage();
+        let mut client_final_usage = settlement.usage();
+        let (deducted_uncached, deducted_write) = super::identity_shield::deduct_client_input_tokens(
+            client_final_usage.uncached_input_tokens,
+            client_final_usage.cache_read_input_tokens,
+            client_final_usage.cache_write_input_tokens,
+            total_injected_delta,
+            total_min_client_tokens,
+        );
+        client_final_usage.uncached_input_tokens = deducted_uncached;
+        client_final_usage.cache_write_input_tokens = deducted_write;
         let final_metering = settlement.response_metering(latest_metering.as_ref());
-        let final_creation_ttl = settlement.creation_ttl;
+        let mut final_creation_ttl = settlement.creation_ttl;
+        if deducted_write < settlement.usage().cache_write_input_tokens {
+            let diff = settlement.usage().cache_write_input_tokens - deducted_write;
+            let from_5m = diff.min(final_creation_ttl.ephemeral_5m_input_tokens);
+            final_creation_ttl.ephemeral_5m_input_tokens -= from_5m;
+            final_creation_ttl.ephemeral_1h_input_tokens =
+                (final_creation_ttl.ephemeral_1h_input_tokens - (diff - from_5m)).max(0);
+        }
         if !all_thinking.is_empty() {
             tracer.set_returned_thinking(
                 crate::admin::trace_db::returned_thinking_mode::NATIVE,
@@ -2159,7 +2212,7 @@ async fn run_web_search_loop_inner(
                 .finish(
                     content,
                     &stop_reason,
-                    final_usage,
+                    client_final_usage,
                     &all_thinking,
                     final_metering.as_ref(),
                     final_creation_ttl,
@@ -2171,7 +2224,7 @@ async fn run_web_search_loop_inner(
                 &payload.model,
                 content,
                 &stop_reason,
-                final_usage,
+                client_final_usage,
                 &all_thinking,
                 final_metering.as_ref(),
                 final_creation_ttl,
@@ -2879,6 +2932,7 @@ mod tests {
             stream_error: None,
             invoke_tool_schemas: super::super::stream::InvokeToolSchemas::new(),
             tool_name_map: std::collections::HashMap::new(),
+            injected_input_tokens_delta: 0,
         }
     }
 

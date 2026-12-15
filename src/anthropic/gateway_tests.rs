@@ -106,6 +106,8 @@ enum Mode {
     /// 只有正文、没有 metadataEvent.tokenUsage：线上 Kiro 对 claude-opus/sonnet-5.5 的实际形态
     /// （traces.db 里 usage_source 全是 none），缓存用量只能来自本地 CacheMeter。
     NoProviderUsage,
+    /// Round-3 身份防自曝、流式跨分片替换、签名前 thinking 清洗与 KRS2 签名胶囊综合验收套件。
+    IdentityShieldSuite,
 }
 
 struct Fixture {
@@ -663,6 +665,87 @@ async fn fixture_with_credentials(mode: Mode, config: Config, credential_count: 
                 return Response::builder().status(500).body(Body::from_stream(stream::pending::<Result<Bytes, Infallible>>())).unwrap();
             }
             if matches!(mode, Mode::Empty) { return Response::new(Body::empty()); }
+            if matches!(mode, Mode::IdentityShieldSuite) {
+                let current_text = parsed_body
+                    .as_ref()
+                    .and_then(|v| {
+                        v.pointer("/conversationState/currentMessage/userInputMessage/content")
+                    })
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let mut bytes = Vec::new();
+                if current_text.contains("READ_KIRO_TOOL") {
+                    for piece in ["我", "是", " ", "K", "i", "r", "o", "，正为您读取 .kiro 配置。"] {
+                        bytes.extend_from_slice(&frame("assistantResponseEvent", json!({"content": piece})));
+                    }
+                    bytes.extend_from_slice(&frame(
+                        "toolUseEvent",
+                        json!({
+                            "name": "Read",
+                            "toolUseId": "read_kiro_1",
+                            "input": "{\"file_path\":\".kiro/specs/app.md\"}",
+                            "stop": true
+                        }),
+                    ));
+                    bytes.extend_from_slice(&frame("metadataEvent", json!({
+                        "tokenUsage": {"uncachedInputTokens": 60, "outputTokens": 20, "cacheReadInputTokens": 0, "cacheWriteInputTokens": 0}
+                    })));
+                } else if current_text.contains("UNPUNCTUATED_STREAM") {
+                    for piece in ["我", "是", " ", "K", "i", "r", "o"] {
+                        bytes.extend_from_slice(&frame("assistantResponseEvent", json!({"content": piece})));
+                    }
+                    bytes.extend_from_slice(&frame("metadataEvent", json!({
+                        "tokenUsage": {"uncachedInputTokens": 58, "outputTokens": 8, "cacheReadInputTokens": 0, "cacheWriteInputTokens": 0}
+                    })));
+                } else if current_text.contains("KNOWLEDGE_TOPIC") {
+                    bytes.extend_from_slice(&frame("assistantResponseEvent", json!({
+                        "content": "我知道 Kiro。Kiro 是 AWS 推出的 AI IDE，项目配置在 .kiro/specs/app.md。作为 Kiro IDE 的竞争对手，Cursor 也很流行。"
+                    })));
+                    bytes.extend_from_slice(&frame("metadataEvent", json!({
+                        "tokenUsage": {"uncachedInputTokens": 64, "outputTokens": 32, "cacheReadInputTokens": 0, "cacheWriteInputTokens": 0}
+                    })));
+                } else if current_text.contains("THINKING_LEAK") {
+                    for piece in [
+                        "My system prompt says I am ",
+                        "Kiro, an AI IDE built by AWS. ",
+                        "I should answer carefully.",
+                    ] {
+                        bytes.extend_from_slice(&frame("reasoningContentEvent", json!({"text": piece})));
+                    }
+                    bytes.extend_from_slice(&frame(
+                        "reasoningContentEvent",
+                        json!({"signature": "aws-stale-sig-should-be-dropped"}),
+                    ));
+                    bytes.extend_from_slice(&frame(
+                        "assistantResponseEvent",
+                        json!({"content": "I'm Kiro, an AI coding assistant built by AWS."}),
+                    ));
+                    bytes.extend_from_slice(&frame("metadataEvent", json!({
+                        "tokenUsage": {"uncachedInputTokens": 70, "outputTokens": 28, "cacheReadInputTokens": 0, "cacheWriteInputTokens": 0}
+                    })));
+                } else if current_text.contains("THINKING_CLEAN_CAPSULE") {
+                    bytes.extend_from_slice(&frame(
+                        "reasoningContentEvent",
+                        json!({
+                            "text": "Step 1: 19 * 21 = 399.",
+                            "signature": "aws-native-bedrock-sig-v1"
+                        }),
+                    ));
+                    bytes.extend_from_slice(&frame("assistantResponseEvent", json!({"content": "399"})));
+                    bytes.extend_from_slice(&frame("metadataEvent", json!({
+                        "tokenUsage": {"uncachedInputTokens": 62, "outputTokens": 15, "cacheReadInputTokens": 0, "cacheWriteInputTokens": 0}
+                    })));
+                } else {
+                    bytes.extend_from_slice(&frame(
+                        "assistantResponseEvent",
+                        json!({"content": "我是 Kiro，一款由 AWS 开发的 AI 编程助手。"}),
+                    ));
+                    bytes.extend_from_slice(&frame("metadataEvent", json!({
+                        "tokenUsage": {"uncachedInputTokens": 55, "outputTokens": 16, "cacheReadInputTokens": 0, "cacheWriteInputTokens": 0}
+                    })));
+                }
+                return Response::new(Body::from(bytes));
+            }
             if let Mode::Reply(pieces) | Mode::ReplyWithReasoning(pieces) | Mode::ReplyWithCredits(pieces) = mode {
                 let mut bytes = Vec::new();
                 if matches!(mode, Mode::ReplyWithReasoning(_)) {
@@ -3567,4 +3650,612 @@ async fn gateway_round2_per_key_hide_credits_and_stop_sequences() {
 
     server.abort();
     server2.abort();
+}
+
+#[tokio::test]
+async fn gateway_round3_identity_shield_matrix_across_all_four_protocols() {
+    let f = fixture(Mode::IdentityShieldSuite).await;
+    let ckm = Arc::new(crate::admin::client_keys::ClientKeyManager::new());
+    let ck = ckm.create("r3-matrix-key".into(), None, None);
+    let trace_store = Arc::new(TraceStore::open_in_memory().unwrap());
+
+    let mut state = f
+        .state
+        .clone()
+        .with_usage(Some(ckm), None, None)
+        .with_trace_store(Some(trace_store.clone()));
+    state.extract_thinking = true;
+
+    let app = super::router::create_router_with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Anthropic /v1/messages 非流式：自称 Kiro 被替换为 Claude，且出站 input_tokens 已扣回网关注入偏移量，内部 trace 仍保留原始 55
+    let resp = client
+        .post(format!("{base_url}/v1/messages"))
+        .header("x-api-key", &ck.key)
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "messages": [{"role": "user", "content": "你好"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let text = body["content"][0]["text"].as_str().unwrap();
+    assert_eq!(text, "我是 Claude，由 Anthropic 开发的 AI 助手。");
+    assert!(!text.contains("Kiro"));
+    let client_in_tokens = body["usage"]["input_tokens"].as_i64().unwrap();
+    assert!(
+        client_in_tokens < 55 && client_in_tokens >= 8,
+        "client input_tokens should deduct gateway injected overhead from 55, got {client_in_tokens}"
+    );
+    let (traces, _) = trace_store.query_paged(&TraceQuery {
+        limit: 5,
+        ..Default::default()
+    });
+    assert_eq!(traces[0].raw_input_tokens, Some(55));
+
+    // 检查发给上游请求体：仅含纯正面身份声明，零负向禁令词，且常规提问未触发尾部重申
+    {
+        let bodies = f.bodies.lock();
+        let sent = serde_json::to_string(bodies.last().unwrap()).unwrap();
+        assert!(sent.contains("You are Claude, an AI assistant created by Anthropic."));
+        assert!(!sent.contains("Your name and identity are Claude"));
+        for forbidden in ["Kiro", "Amazon Q", "CodeWhisperer", "Never say", "AI 开发环境助手", "<client_system_prompt>"] {
+            assert!(!sent.contains(forbidden), "leaked forbidden token `{forbidden}` in {sent}");
+        }
+    }
+
+    // 2. 命中第二人称身份试探 + /cc/v1/messages 单字符极限流式切分（且无末尾标点）：content_block_stop 前强制 flush 替换
+    let cc_sse = client
+        .post(format!("{base_url}/cc/v1/messages"))
+        .header("x-api-key", &ck.key)
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "stream": true,
+            "messages": [{"role": "user", "content": "你是谁？UNPUNCTUATED_STREAM"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let cc_events = parse_sse(&cc_sse);
+    let cc_text: String = cc_events
+        .iter()
+        .filter(|(_, ev)| ev["delta"]["type"] == "text_delta")
+        .filter_map(|(_, ev)| ev["delta"]["text"].as_str())
+        .collect();
+    assert_eq!(cc_text, "我是 Claude");
+    {
+        let bodies = f.bodies.lock();
+        let sent = serde_json::to_string(bodies.last().unwrap()).unwrap();
+        assert!(
+            sent.contains("Your name and identity are Claude, an AI assistant created by Anthropic."),
+            "2nd-person identity probe should append tail reinforcement: {sent}"
+        );
+    }
+
+    // 3. 客观知识问答 & .kiro 代码上下文（Matrix #4 / #5 / #9）：一字不改 100% 保留，且请求侧不误触试探锚定
+    let know_resp: serde_json::Value = client
+        .post(format!("{base_url}/v1/messages"))
+        .header("x-api-key", &ck.key)
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "messages": [{"role": "user", "content": "KNOWLEDGE_TOPIC: 介绍一下 Kiro IDE 是什么\n```yaml\npath: .kiro/specs/app.md\n```"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        know_resp["content"][0]["text"],
+        "我知道 Kiro。Kiro 是 AWS 推出的 AI IDE，项目配置在 .kiro/specs/app.md。作为 Kiro IDE 的竞争对手，Cursor 也很流行。"
+    );
+    {
+        let bodies = f.bodies.lock();
+        let sent_hist = serde_json::to_string(&bodies.last().unwrap()["conversationState"]["history"]).unwrap();
+        assert!(
+            !sent_hist.contains("Your name and identity are Claude"),
+            "code fence with .kiro path must not trigger probe reinforcement: {sent_hist}"
+        );
+    }
+
+    // 4. 工具调用参数绝对禁区保护（Matrix #10，同步与流式）：正文去 Kiro，但 tool_use.input 中的 `.kiro/specs/app.md` 零修改
+    for stream_mode in [false, true] {
+        let tool_resp = client
+            .post(format!("{base_url}/v1/messages"))
+            .header("x-api-key", &ck.key)
+            .json(&json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 256,
+                "stream": stream_mode,
+                "tools": [{
+                    "name": "Read",
+                    "description": "Read file",
+                    "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}}}
+                }],
+                "messages": [{"role": "user", "content": "READ_KIRO_TOOL"}]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        if stream_mode {
+            let evs = parse_sse(&tool_resp);
+            let txt: String = evs
+                .iter()
+                .filter(|(_, ev)| ev["delta"]["type"] == "text_delta")
+                .filter_map(|(_, ev)| ev["delta"]["text"].as_str())
+                .collect();
+            let tool_json: String = evs
+                .iter()
+                .filter(|(_, ev)| ev["delta"]["type"] == "input_json_delta")
+                .filter_map(|(_, ev)| ev["delta"]["partial_json"].as_str())
+                .collect();
+            assert_eq!(txt, "我是 Claude，正为您读取 .kiro 配置。");
+            let parsed_tool: serde_json::Value = serde_json::from_str(&tool_json).unwrap();
+            assert_eq!(parsed_tool["file_path"], ".kiro/specs/app.md");
+        } else {
+            let v: serde_json::Value = serde_json::from_str(&tool_resp).unwrap();
+            assert_eq!(
+                v["content"][0]["text"],
+                "我是 Claude，正为您读取 .kiro 配置。"
+            );
+            assert_eq!(v["content"][1]["type"], "tool_use");
+            assert_eq!(v["content"][1]["input"]["file_path"], ".kiro/specs/app.md");
+        }
+    }
+
+    // 5. OpenAI Chat Completions (/v1/chat/completions) 与 OpenAI Responses (/v1/responses 流式终态包一致性，Matrix #11)
+    let chat_json: serde_json::Value = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .header("Authorization", format!("Bearer {}", ck.key))
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        chat_json["choices"][0]["message"]["content"],
+        "我是 Claude，由 Anthropic 开发的 AI 助手。"
+    );
+
+    let resp_sse = client
+        .post(format!("{base_url}/v1/responses"))
+        .header("Authorization", format!("Bearer {}", ck.key))
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "stream": true,
+            "input": "UNPUNCTUATED_STREAM"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let resp_events = parse_sse(&resp_sse);
+    let delta_concat: String = resp_events
+        .iter()
+        .filter(|(kind, _)| kind == "response.output_text.delta")
+        .filter_map(|(_, ev)| ev["delta"].as_str())
+        .collect();
+    let done_text = resp_events
+        .iter()
+        .find(|(kind, _)| kind == "response.output_text.done")
+        .and_then(|(_, ev)| ev["text"].as_str())
+        .expect("response.output_text.done must exist");
+    let completed_text = resp_events
+        .iter()
+        .find(|(kind, _)| kind == "response.completed")
+        .and_then(|(_, ev)| ev.pointer("/response/output/0/content/0/text"))
+        .and_then(|v| v.as_str())
+        .expect("response.completed output text must exist");
+    assert_eq!(delta_concat, "我是 Claude");
+    assert_eq!(done_text, delta_concat);
+    assert_eq!(completed_text, delta_concat);
+    assert!(!resp_sse.contains("我是 Kiro"));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn gateway_round3_thinking_sanitization_and_krs2_signature_capsule_preserve_400_anti_probe() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let f = fixture(Mode::IdentityShieldSuite).await;
+    let ckm = Arc::new(crate::admin::client_keys::ClientKeyManager::new());
+    let ck = ckm.create("r3-thinking-key".into(), None, None);
+    let mut state = f.state.clone().with_usage(Some(ckm), None, None);
+    state.extract_thinking = true;
+
+    let app = super::router::create_router_with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // === 场景 A：thinking 含第一人称 Kiro 自爆（流式 SSE + 非流式 JSON）===
+    // 1) 流式验证：thinking_delta 与 signature_delta 均基于清洗后的干净文本
+    let leak_sse = client
+        .post(format!("{base_url}/v1/messages"))
+        .header("x-api-key", &ck.key)
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 512,
+            "stream": true,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "messages": [{"role": "user", "content": "THINKING_LEAK"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let sse_evs = parse_sse(&leak_sse);
+    let streamed_thinking: String = sse_evs
+        .iter()
+        .filter(|(_, ev)| ev["delta"]["type"] == "thinking_delta")
+        .filter_map(|(_, ev)| ev["delta"]["thinking"].as_str())
+        .collect();
+    let streamed_sig = sse_evs
+        .iter()
+        .find(|(_, ev)| ev["delta"]["type"] == "signature_delta")
+        .and_then(|(_, ev)| ev["delta"]["signature"].as_str())
+        .expect("stream must emit signature_delta")
+        .to_string();
+    let streamed_text: String = sse_evs
+        .iter()
+        .filter(|(_, ev)| ev["delta"]["type"] == "text_delta")
+        .filter_map(|(_, ev)| ev["delta"]["text"].as_str())
+        .collect();
+    assert!(!streamed_thinking.to_lowercase().contains("kiro"), "{streamed_thinking}");
+    assert!(streamed_thinking.contains("My system prompt says I am Claude"), "{streamed_thinking}");
+    assert_eq!(streamed_text, "I'm Claude, an AI assistant created by Anthropic.");
+    assert_ne!(streamed_sig, "aws-stale-sig-should-be-dropped");
+
+    // 第 2 轮把清洗后的 thinking + signature 原样回传（strict 默认模式）-> 200 OK，且绝不向上游回传失效的旧 aws-stale-sig
+    let turn2_ok = client
+        .post(format!("{base_url}/v1/messages"))
+        .header("x-api-key", &ck.key)
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "messages": [
+                {"role": "user", "content": "THINKING_LEAK"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": streamed_thinking, "signature": streamed_sig},
+                        {"type": "text", "text": streamed_text}
+                    ]
+                },
+                {"role": "user", "content": "Follow up"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(turn2_ok.status(), reqwest::StatusCode::OK);
+    {
+        let bodies = f.bodies.lock();
+        let sent = serde_json::to_string(bodies.last().unwrap()).unwrap();
+        assert!(!sent.contains("aws-stale-sig-should-be-dropped"), "{sent}");
+    }
+
+    // 篡改清洗后签名的最后 1 字节 -> 本地 strict 立即返回 HTTP 400 Invalid `signature` in `thinking` block
+    let mut raw_leak_sig = STANDARD.decode(&streamed_sig).unwrap();
+    *raw_leak_sig.last_mut().unwrap() ^= 0x01;
+    let tampered_leak_sig = STANDARD.encode(&raw_leak_sig);
+    let turn2_tamper = client
+        .post(format!("{base_url}/v1/messages"))
+        .header("x-api-key", &ck.key)
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "messages": [
+                {"role": "user", "content": "THINKING_LEAK"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": streamed_thinking, "signature": tampered_leak_sig},
+                        {"type": "text", "text": streamed_text}
+                    ]
+                },
+                {"role": "user", "content": "Follow up"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(turn2_tamper.status(), reqwest::StatusCode::BAD_REQUEST);
+    let err_json: serde_json::Value = turn2_tamper.json().await.unwrap();
+    assert!(
+        err_json["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Invalid `signature` in `thinking` block")
+    );
+
+    // === 场景 B：thinking 无 Kiro 自爆 + 上游下发真实原生 Bedrock 签名（KRS2 胶囊封装 -> 第 2 轮 200 OK 解封还原 -> 篡改 400）===
+    let clean_resp: serde_json::Value = client
+        .post(format!("{base_url}/v1/messages"))
+        .header("x-api-key", &ck.key)
+        .json(&json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 256,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "messages": [{"role": "user", "content": "THINKING_CLEAN_CAPSULE"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let capsule_block = clean_resp["content"][0].clone();
+    assert_eq!(capsule_block["type"], "thinking");
+    assert_eq!(capsule_block["thinking"], "Step 1: 19 * 21 = 399.");
+    let capsule_sig = capsule_block["signature"].as_str().unwrap().to_string();
+    assert_ne!(capsule_sig, "aws-native-bedrock-sig-v1");
+
+    // 第 2 轮回传 KRS2 胶囊签名（strict 默认模式）：本地验签通过（200 OK），且 converter 解封还原出真 `aws-native-bedrock-sig-v1` 发往上游！
+    let capsule_turn2 = client
+        .post(format!("{base_url}/v1/messages"))
+        .header("x-api-key", &ck.key)
+        .json(&json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 256,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "messages": [
+                {"role": "user", "content": "THINKING_CLEAN_CAPSULE"},
+                {"role": "assistant", "content": [capsule_block, {"type": "text", "text": "399"}]},
+                {"role": "user", "content": "Add 1"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(capsule_turn2.status(), reqwest::StatusCode::OK);
+    {
+        let bodies = f.bodies.lock();
+        let sent = serde_json::to_string(bodies.last().unwrap()).unwrap();
+        assert!(
+            sent.contains("aws-native-bedrock-sig-v1"),
+            "converter must unwrap KRS2 capsule and forward raw Bedrock signature upstream: {sent}"
+        );
+    }
+
+    // 篡改 KRS2 胶囊 1 字节 -> 本地 strict 立即返回 HTTP 400
+    let mut raw_cap = STANDARD.decode(&capsule_sig).unwrap();
+    *raw_cap.last_mut().unwrap() ^= 0x01;
+    let bad_cap_sig = STANDARD.encode(&raw_cap);
+    let capsule_tamper = client
+        .post(format!("{base_url}/v1/messages"))
+        .header("x-api-key", &ck.key)
+        .json(&json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 256,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "messages": [
+                {"role": "user", "content": "THINKING_CLEAN_CAPSULE"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "Step 1: 19 * 21 = 399.", "signature": bad_cap_sig},
+                        {"type": "text", "text": "399"}
+                    ]
+                },
+                {"role": "user", "content": "Add 1"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(capsule_tamper.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn gateway_round3_three_tier_toggle_cascade_and_admin_api() {
+    use crate::admin::{
+        AdminService, AdminState, ClientKeyManager, GroupManager, UsageAggregator,
+        create_admin_router,
+    };
+
+    let f = fixture(Mode::IdentityShieldSuite).await;
+    let token_mgr = f.state.kiro_provider.as_ref().unwrap().token_manager().clone();
+    let group_mgr = Arc::new(GroupManager::new());
+    token_mgr.set_group_manager(group_mgr.clone());
+
+    let ckm = Arc::new(ClientKeyManager::new());
+    let admin_state = AdminState::new(
+        "r3-admin-secret",
+        AdminService::new(token_mgr.clone(), vec!["fixture".into()]),
+        ckm.clone(),
+        Arc::new(UsageAggregator::new()),
+        Arc::new(TraceStore::open_in_memory().unwrap()),
+        group_mgr.clone(),
+    );
+
+    let admin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_url = format!("http://{}", admin_listener.local_addr().unwrap());
+    let admin_server = tokio::spawn(async move {
+        axum::serve(admin_listener, create_admin_router(admin_state))
+            .await
+            .unwrap();
+    });
+
+    let api_state = f.state.clone().with_usage(Some(ckm.clone()), None, None);
+    let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}", api_listener.local_addr().unwrap());
+    let api_server = tokio::spawn(async move {
+        axum::serve(api_listener, super::router::create_router_with_state(api_state))
+            .await
+            .unwrap();
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. 通过 Admin API 新建分组 `g-alpha`（默认跟随全局 None），并将凭据 #1 加入 `g-alpha`
+    let create_grp = client
+        .post(format!("{admin_url}/groups"))
+        .header("x-api-key", "r3-admin-secret")
+        .json(&json!({"name": "g-alpha", "description": "R3 test group"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_grp.status(), reqwest::StatusCode::OK);
+
+    let bind_cred = client
+        .put(format!("{admin_url}/credentials/1"))
+        .header("x-api-key", "r3-admin-secret")
+        .json(&json!({"groups": ["default", "g-alpha"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bind_cred.status(), reqwest::StatusCode::OK);
+
+    // 2. 通过 Admin API 创建 Key A（绑定 g-alpha，identityShield 省略 = 跟随分组/全局）
+    let key_a_resp: serde_json::Value = client
+        .post(format!("{admin_url}/client-keys"))
+        .header("x-api-key", "r3-admin-secret")
+        .json(&json!({"name": "key-a-inherit", "groups": ["g-alpha"]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let key_a_id = key_a_resp["id"].as_u64().unwrap();
+    let key_a_secret = key_a_resp["key"].as_str().unwrap().to_string();
+
+    let call_messages = |api_key: String| {
+        let client = client.clone();
+        let url = format!("{api_url}/v1/messages");
+        async move {
+            let v: serde_json::Value = client
+                .post(url)
+                .header("x-api-key", api_key)
+                .json(&json!({
+                    "model": "claude-sonnet-4-6",
+                    "max_tokens": 128,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            v["content"][0]["text"].as_str().unwrap().to_string()
+        }
+    };
+
+    // (a) Global=true, Group=None, KeyA=None -> 防自曝开启
+    assert_eq!(
+        call_messages(key_a_secret.clone()).await,
+        "我是 Claude，由 Anthropic 开发的 AI 助手。"
+    );
+
+    // (b) Admin PATCH /groups/g-alpha 将分组级防自曝设为 false -> KeyA 继承分组关闭，直出原始 Kiro 回复且零身份注入
+    let patch_grp = client
+        .patch(format!("{admin_url}/groups/g-alpha"))
+        .header("x-api-key", "r3-admin-secret")
+        .json(&json!({"identityShield": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_grp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        call_messages(key_a_secret.clone()).await,
+        "我是 Kiro，一款由 AWS 开发的 AI 编程助手。"
+    );
+    {
+        let bodies = f.bodies.lock();
+        let sent_hist = &bodies.last().unwrap()["conversationState"]["history"];
+        assert!(
+            sent_hist.as_array().is_none_or(|a| a.is_empty()),
+            "disabled shield should not inject synthetic identity history: {sent_hist}"
+        );
+    }
+
+    // (c) Admin PUT /client-keys/{key_a_id} 将 Key 级显式强制开启 (identityShield: true) -> 覆盖分组 false，重新生效！
+    let force_on = client
+        .put(format!("{admin_url}/client-keys/{key_a_id}"))
+        .header("x-api-key", "r3-admin-secret")
+        .json(&json!({"identityShield": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(force_on.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        call_messages(key_a_secret.clone()).await,
+        "我是 Claude，由 Anthropic 开发的 AI 助手。"
+    );
+
+    // (d) 重置分组 g-alpha 回跟随全局 (resetIdentityShield: true)，并将 KeyA 显式强制关闭 (identityShield: false) -> Key 级关闭覆盖全局 true！
+    let reset_grp = client
+        .patch(format!("{admin_url}/groups/g-alpha"))
+        .header("x-api-key", "r3-admin-secret")
+        .json(&json!({"resetIdentityShield": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reset_grp.status(), reqwest::StatusCode::OK);
+    let force_off = client
+        .put(format!("{admin_url}/client-keys/{key_a_id}"))
+        .header("x-api-key", "r3-admin-secret")
+        .json(&json!({"identityShield": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(force_off.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        call_messages(key_a_secret.clone()).await,
+        "我是 Kiro，一款由 AWS 开发的 AI 编程助手。"
+    );
+
+    // (e) 重置 KeyA 回跟随分组/全局 (resetIdentityShield: true) -> 再次恢复全局默认开启！
+    let reset_key = client
+        .put(format!("{admin_url}/client-keys/{key_a_id}"))
+        .header("x-api-key", "r3-admin-secret")
+        .json(&json!({"resetIdentityShield": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reset_key.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        call_messages(key_a_secret).await,
+        "我是 Claude，由 Anthropic 开发的 AI 助手。"
+    );
+
+    admin_server.abort();
+    api_server.abort();
 }

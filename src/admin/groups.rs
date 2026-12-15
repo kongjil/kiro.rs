@@ -32,6 +32,9 @@ pub struct Group {
     /// 优先级反转（None 表示继承全局配置；true 表示数字大优先，false 表示数字小优先）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invert_priority: Option<bool>,
+    /// 分组级身份防自曝开关（None 表示继承全局配置；true 强制开启，false 强制关闭）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_shield: Option<bool>,
 }
 
 /// 分组管理器（线程安全 + 自动持久化）
@@ -140,6 +143,24 @@ impl GroupManager {
         load_balancing_mode: Option<String>,
         invert_priority: Option<bool>,
     ) -> anyhow::Result<Group> {
+        self.create_with_options(
+            name,
+            description,
+            load_balancing_mode,
+            invert_priority,
+            None,
+        )
+    }
+
+    /// 创建分组，同时可指定调度策略与身份防自曝三态覆盖。
+    pub fn create_with_options(
+        &self,
+        name: String,
+        description: Option<String>,
+        load_balancing_mode: Option<String>,
+        invert_priority: Option<bool>,
+        identity_shield: Option<bool>,
+    ) -> anyhow::Result<Group> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             anyhow::bail!("分组名不能为空");
@@ -167,10 +188,49 @@ impl GroupManager {
             created_at: Utc::now().to_rfc3339(),
             load_balancing_mode: valid_mode,
             invert_priority,
+            identity_shield,
         };
         inner.entries.insert(group.name.clone(), group.clone());
         self.save_locked(&inner);
         Ok(group)
+    }
+
+    /// 更新分组的身份防自曝三态覆盖（`reset_identity_shield = true` 时恢复为继承全局）。
+    pub fn update_identity_shield(
+        &self,
+        name: &str,
+        identity_shield: Option<bool>,
+        reset_identity_shield: bool,
+    ) -> anyhow::Result<Group> {
+        let mut inner = self.inner.write();
+        let entry = inner
+            .entries
+            .get_mut(name)
+            .ok_or_else(|| anyhow::anyhow!("分组不存在: {}", name))?;
+        if reset_identity_shield {
+            entry.identity_shield = None;
+        } else if identity_shield.is_some() {
+            entry.identity_shield = identity_shield;
+        }
+        let cloned = entry.clone();
+        self.save_locked(&inner);
+        Ok(cloned)
+    }
+
+    /// 解析请求分组 scope（如 `"default|teamA"`）的身份防自曝覆盖：
+    /// 优先取非 `default` 分组的显式配置，其次取 `default` 分组的显式配置；全为 `None` 时返回 `None`。
+    pub fn resolve_identity_shield_scope(&self, group_scope: Option<&str>) -> Option<bool> {
+        let inner = self.inner.read();
+        let names = super::client_keys::split_group_scope(group_scope);
+        for name in names.iter().filter(|n| n.as_str() != "default") {
+            if let Some(val) = inner.entries.get(name).and_then(|g| g.identity_shield) {
+                return Some(val);
+            }
+        }
+        inner
+            .entries
+            .get("default")
+            .and_then(|g| g.identity_shield)
     }
 
     /// 更新分组的调度模式（负载均衡模式与优先级反转）。
@@ -300,6 +360,7 @@ impl GroupManager {
                         created_at: now.clone(),
                         load_balancing_mode: None,
                         invert_priority: None,
+                        identity_shield: None,
                     },
                 );
                 added += 1;

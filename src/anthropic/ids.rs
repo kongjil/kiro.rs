@@ -78,6 +78,9 @@ const MIN_SYNTHETIC_SIG_PAYLOAD_LEN: usize =
 
 const WS_ENC_VERSION: u8 = 0x01;
 const WS_ENC_NONCE_LEN: usize = 16;
+const WRAPPED_UPSTREAM_SIG_MAGIC: &[u8; 4] = b"KRS2";
+const MIN_SYNTHETIC_MID_LEN: usize =
+    MIN_SYNTHETIC_SIG_PAYLOAD_LEN - (SIG_NONCE_HEAD_LEN + SIG_ANCHOR_LEN + SIG_ANCHOR_LEN + SIG_MAC_LEN);
 const WS_ENC_MAC_LEN: usize = 16;
 const WS_ENC_MIN_FRAME_LEN: usize = 52;
 
@@ -215,32 +218,29 @@ pub enum ThinkingSignatureStatus {
     Malformed,
 }
 
-/// 生成与 `thinking_text` 密码学绑定的同外形 `thinking.signature`。
-///
-/// 采用 `0x12 <varint len> <payload>` 官方 protobuf 字节包裹，内部布置首尾双来源锚点
-/// （`anchor_a` / `anchor_b`）以及覆盖全部字节与 `SHA-256(thinking_text)` 的完整性 MAC：
-/// - 外部形态与官方随机密文不可区分；
-/// - 篡改签名头部、中部、尾部任意字节，或保持签名不变但篡改 `thinking` 原文，均能被精确识别为篡改。
-pub fn thinking_signature_for_text(thinking_text: &str) -> String {
+fn build_dual_anchor_thinking_signature(thinking_text: &str, mut mid_payload: Vec<u8>) -> String {
     let issuer_key = derive_subkey(b"kiro-rs:thinking-sig:issuer:v2");
     let mac_key = derive_subkey(b"kiro-rs:thinking-sig:mac:v2");
+    let enc_key = derive_subkey(b"kiro-rs:thinking-sig:enc:v2");
 
-    let payload_len = fastrand::usize(220..=380);
-    let mid_len = payload_len - (SIG_NONCE_HEAD_LEN + SIG_ANCHOR_LEN + SIG_ANCHOR_LEN + SIG_MAC_LEN);
-    let mut payload = Vec::with_capacity(payload_len);
-
-    // 1. 头部随机 nonce (16B) + 锚点 A (12B)
     let mut head_nonce = [0u8; SIG_NONCE_HEAD_LEN];
     for b in &mut head_nonce {
         *b = fastrand::u8(..);
     }
+    xor_websearch_keystream(&enc_key, &head_nonce, &mut mid_payload);
+
+    let total_len =
+        SIG_NONCE_HEAD_LEN + SIG_ANCHOR_LEN + mid_payload.len() + SIG_ANCHOR_LEN + SIG_MAC_LEN;
+    let mut payload = Vec::with_capacity(total_len);
+
+    // 1. 头部随机 nonce (16B) + 锚点 A (12B)
     let anchor_a = hmac_sha256(&issuer_key, &[b"A", &head_nonce]);
     payload.extend_from_slice(&head_nonce);
     payload.extend_from_slice(&anchor_a[..SIG_ANCHOR_LEN]);
 
-    // 2. 中部随机载荷 (>=164B) + 锚点 B (12B，绑定前 32B 中部随机字节)
+    // 2. 中部密文载荷 (>=164B) + 锚点 B (12B，绑定前 32B 中部字节)
     let mid_start = payload.len();
-    payload.extend((0..mid_len).map(|_| fastrand::u8(..)));
+    payload.extend_from_slice(&mid_payload);
     let anchor_b = hmac_sha256(
         &issuer_key,
         &[b"B", &payload[mid_start..mid_start + SIG_MID_NONCE_LEN]],
@@ -253,6 +253,75 @@ pub fn thinking_signature_for_text(thinking_text: &str) -> String {
     payload.extend_from_slice(&mac[..SIG_MAC_LEN]);
 
     STANDARD.encode(encode_protobuf_bytes_field2(&payload))
+}
+
+/// 生成与 `thinking_text` 密码学绑定的同外形合成 `thinking.signature`。
+///
+/// 采用 `0x12 <varint len> <payload>` 官方 protobuf 字节包裹，内部布置首尾双来源锚点
+/// （`anchor_a` / `anchor_b`）以及覆盖全部字节与 `SHA-256(thinking_text)` 的完整性 MAC：
+/// - 外部形态与官方随机密文不可区分；
+/// - 篡改签名头部、中部、尾部任意字节，或保持签名不变但篡改 `thinking` 原文，均能被精确识别为篡改。
+pub fn thinking_signature_for_text(thinking_text: &str) -> String {
+    let payload_len = fastrand::usize(220..=380);
+    let mid_len =
+        payload_len - (SIG_NONCE_HEAD_LEN + SIG_ANCHOR_LEN + SIG_ANCHOR_LEN + SIG_MAC_LEN);
+    let mut plain_mid: Vec<u8> = (0..mid_len).map(|_| fastrand::u8(..)).collect();
+    // 确保不会撞上封装原生签名的 4 字节魔数头 `KRS2`
+    if plain_mid.starts_with(WRAPPED_UPSTREAM_SIG_MAGIC) {
+        plain_mid[0] ^= 0xff;
+    }
+    build_dual_anchor_thinking_signature(thinking_text, plain_mid)
+}
+
+/// 将 Kiro 上游原生下发的 Bedrock `reasoning.signature` 加密封装进本机双锚点签名胶囊。
+///
+/// 适用于本轮 `thinking` 文本未被身份防自曝改写的场景：
+/// - 出站签名带本机双锚点与 `thinking_text` HMAC，下一轮在 `strict` 模式下本地可毫秒级验真（篡改必回 `400`，正常回放不误判为外部签名）；
+/// - 下一轮通过本地校验后，由 [`unwrap_upstream_thinking_signature`] 解封还原出原始 `upstream_signature` 回传给 Kiro 上游。
+pub fn wrap_upstream_thinking_signature(upstream_signature: &str, thinking_text: &str) -> String {
+    let raw = upstream_signature.trim();
+    if raw.is_empty() {
+        return thinking_signature_for_text(thinking_text);
+    }
+    let raw_bytes = raw.as_bytes();
+    let header_and_body_len = 4 + 4 + raw_bytes.len();
+    let target_mid_len = header_and_body_len.max(MIN_SYNTHETIC_MID_LEN + fastrand::usize(8..=32));
+    let mut plain_mid = Vec::with_capacity(target_mid_len);
+    plain_mid.extend_from_slice(WRAPPED_UPSTREAM_SIG_MAGIC);
+    plain_mid.extend_from_slice(&(raw_bytes.len() as u32).to_be_bytes());
+    plain_mid.extend_from_slice(raw_bytes);
+    while plain_mid.len() < target_mid_len {
+        plain_mid.push(fastrand::u8(..));
+    }
+    build_dual_anchor_thinking_signature(thinking_text, plain_mid)
+}
+
+/// 若 `signature` 是本机封装的上游原生签名胶囊（`KRS2`）且与 `thinking_text` 完整性校验通过，
+/// 解封还原出原始上游 `reasoning.signature`；若为纯本机合成签名或校验不通过则返回 `None`。
+pub fn unwrap_upstream_thinking_signature(signature: &str, thinking_text: &str) -> Option<String> {
+    if verify_thinking_signature(signature, thinking_text) != ThinkingSignatureStatus::ValidSynthetic
+    {
+        return None;
+    }
+    let bytes = STANDARD.decode(signature.trim()).ok()?;
+    let payload = decode_protobuf_bytes_field2(&bytes)?;
+    if payload.len() < MIN_SYNTHETIC_SIG_PAYLOAD_LEN {
+        return None;
+    }
+    let enc_key = derive_subkey(b"kiro-rs:thinking-sig:enc:v2");
+    let head_nonce = &payload[..SIG_NONCE_HEAD_LEN];
+    let mid_start = SIG_NONCE_HEAD_LEN + SIG_ANCHOR_LEN;
+    let mid_end = payload.len() - SIG_MAC_LEN - SIG_ANCHOR_LEN;
+    let mut plain_mid = payload[mid_start..mid_end].to_vec();
+    xor_websearch_keystream(&enc_key, head_nonce, &mut plain_mid);
+    if !plain_mid.starts_with(WRAPPED_UPSTREAM_SIG_MAGIC) || plain_mid.len() < 8 {
+        return None;
+    }
+    let raw_len = u32::from_be_bytes(plain_mid[4..8].try_into().ok()?) as usize;
+    if raw_len == 0 || 8 + raw_len > plain_mid.len() {
+        return None;
+    }
+    String::from_utf8(plain_mid[8..8 + raw_len].to_vec()).ok()
 }
 
 /// 生成不绑定特定正文的合成签名（供无正文兜底与旧单测调用）。
@@ -525,6 +594,47 @@ mod tests {
         assert_eq!(
             verify_thinking_signature(&foreign_sig, text),
             ThinkingSignatureStatus::ForeignProtobuf
+        );
+    }
+
+    #[test]
+    fn upstream_thinking_signature_capsule_roundtrips_and_detects_tampering() {
+        let thinking = "Let me carefully analyze the algorithm complexity.";
+        let raw_aws_sig = "EqQBCgIYAhIM BedrockNativeSignaturePayload_0123456789+/==";
+        let wrapped = wrap_upstream_thinking_signature(raw_aws_sig, thinking);
+
+        // 1. 外观为标准 protobuf field 2 + Base64，且通过本机双锚点 + HMAC 验真
+        let decoded = STANDARD.decode(&wrapped).expect("valid base64");
+        assert_eq!(decoded[0], 0x12);
+        assert_eq!(
+            verify_thinking_signature(&wrapped, thinking),
+            ThinkingSignatureStatus::ValidSynthetic
+        );
+        assert!(is_synthetic_thinking_signature(&wrapped));
+
+        // 2. converter 解封可 100% 还原上游原始 Bedrock 签名；纯本机合成签名解封返回 None
+        assert_eq!(
+            unwrap_upstream_thinking_signature(&wrapped, thinking).as_deref(),
+            Some(raw_aws_sig)
+        );
+        let pure_synth = thinking_signature_for_text(thinking);
+        assert_eq!(unwrap_upstream_thinking_signature(&pure_synth, thinking), None);
+
+        // 3. 篡改任意 1 字节签名或思考正文：验签立即判定 TamperedSynthetic（HTTP 400），且拒绝解封
+        let mut tampered_bytes = decoded.clone();
+        *tampered_bytes.last_mut().unwrap() ^= 0x01;
+        let tampered_sig = STANDARD.encode(&tampered_bytes);
+        assert_eq!(
+            verify_thinking_signature(&tampered_sig, thinking),
+            ThinkingSignatureStatus::TamperedSynthetic
+        );
+        assert_eq!(
+            unwrap_upstream_thinking_signature(&tampered_sig, thinking),
+            None
+        );
+        assert_eq!(
+            verify_thinking_signature(&wrapped, "Tampered thinking text"),
+            ThinkingSignatureStatus::TamperedSynthetic
         );
     }
 

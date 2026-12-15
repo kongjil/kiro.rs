@@ -1473,6 +1473,9 @@ pub struct ClientKeyItem {
     pub sell_multiplier: f64,
     #[serde(default)]
     pub hide_credit_fields: bool,
+    /// 客户端 Key 级身份防自曝覆盖（None 表示跟随分组/全局）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_shield: Option<bool>,
     /// 是否系统密钥（由 config.json apiKey 同步，不可删除、可轮换）
     #[serde(default)]
     pub is_system: bool,
@@ -1573,6 +1576,8 @@ pub struct CreateClientKeyRequest {
     #[serde(default)]
     pub hide_credit_fields: Option<bool>,
     #[serde(default)]
+    pub identity_shield: Option<bool>,
+    #[serde(default)]
     pub billing_mode: super::client_keys::BillingMode,
     #[serde(default)]
     pub max_calls: Option<u64>,
@@ -1605,6 +1610,10 @@ pub struct UpdateClientKeyRequest {
     pub sell_multiplier: Option<Option<f64>>,
     #[serde(default)]
     pub hide_credit_fields: Option<bool>,
+    #[serde(default)]
+    pub identity_shield: Option<bool>,
+    #[serde(default)]
+    pub reset_identity_shield: Option<bool>,
     pub billing_mode: Option<super::client_keys::BillingMode>,
     pub max_calls: Option<u64>,
 }
@@ -1876,6 +1885,9 @@ pub struct GroupItem {
     /// 优先级反转（None 表示继承全局配置）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub invert_priority: Option<bool>,
+    /// 分组级身份防自曝开关（None 表示继承全局配置）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_shield: Option<bool>,
 }
 
 /// 分组列表响应
@@ -1916,6 +1928,9 @@ pub struct CreateGroupRequest {
     /// 优先级反转（None 表示继承全局）
     #[serde(default)]
     pub invert_priority: Option<bool>,
+    /// 分组级身份防自曝开关（None 表示继承全局）
+    #[serde(default)]
+    pub identity_shield: Option<bool>,
 }
 
 /// 更新分组请求（改名 / 改备注；两者都可选）
@@ -1940,6 +1955,12 @@ pub struct UpdateGroupRequest {
     /// 是否重置优先级反转为继承全局
     #[serde(default)]
     pub reset_invert_priority: Option<bool>,
+    /// 分组级身份防自曝开关（true: 强制开启, false: 强制关闭）
+    #[serde(default)]
+    pub identity_shield: Option<bool>,
+    /// 是否重置分组级身份防自曝为继承全局
+    #[serde(default)]
+    pub reset_identity_shield: Option<bool>,
 }
 
 /// 删除分组的可选查询参数

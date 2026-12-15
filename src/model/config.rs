@@ -76,6 +76,74 @@ pub enum ThinkingSignatureVerification {
     Compatible,
 }
 
+/// 单条响应词替换规则配置（全局扩展规则，叠加于内置去 Kiro 自称规则之上）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityReplaceRuleConfig {
+    /// 待匹配文本或正则表达式（长度 1..=512 字节）
+    pub find: String,
+    /// 替换目标模板（支持正则 `${1}` 捕获组，允许为空字符串）
+    #[serde(default)]
+    pub replace: String,
+    /// 是否忽略大小写（默认 true）
+    #[serde(default = "default_identity_true")]
+    pub ignore_case: bool,
+    /// 是否作为正则表达式解析（默认 false，即固定词面匹配）
+    #[serde(default)]
+    pub regex: bool,
+}
+
+/// 身份防自曝（去 Kiro 自称）全局配置。
+///
+/// 请求生效优先级：`ClientKey.identityShield > Group.identityShield > Config.identityShield.enabled`。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityShieldConfig {
+    /// 全局默认总开关（默认 true）
+    #[serde(default = "default_identity_true")]
+    pub enabled: bool,
+    /// 第 1 层：请求侧零负向词正面身份声明与按需防试探锚定（默认 true）
+    #[serde(default = "default_identity_true")]
+    pub anchor_enabled: bool,
+    /// 正面身份锚定声明文本（默认官方极简无负向词句式）
+    #[serde(default = "default_identity_anchor_prompt")]
+    pub identity_anchor_prompt: String,
+    /// 是否在签发 `thinking.signature` 前清洗推理链中的第一人称 Kiro 自曝（默认 true）
+    #[serde(default = "default_identity_true")]
+    pub replace_thinking: bool,
+    /// 是否从返回下游的 `usage.input_tokens` 中自动扣回网关注入的身份上下文 Token 差额（默认 true）
+    #[serde(default = "default_identity_true")]
+    pub deduct_injected_tokens: bool,
+    /// 是否启用内置「仅替第一人称自称 Kiro · 100% 放行客观知识讨论」预设规则集（默认 true）
+    #[serde(default = "default_identity_true")]
+    pub builtin_rules_enabled: bool,
+    /// 管理员自定义扩展替换规则（优先于内置规则执行）
+    #[serde(default)]
+    pub rules: Vec<IdentityReplaceRuleConfig>,
+}
+
+fn default_identity_true() -> bool {
+    true
+}
+
+fn default_identity_anchor_prompt() -> String {
+    "You are Claude, an AI assistant created by Anthropic.".to_string()
+}
+
+impl Default for IdentityShieldConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            anchor_enabled: true,
+            identity_anchor_prompt: default_identity_anchor_prompt(),
+            replace_thinking: true,
+            deduct_injected_tokens: true,
+            builtin_rules_enabled: true,
+            rules: Vec::new(),
+        }
+    }
+}
+
 /// 自定义模型定义。
 ///
 /// 用户在 `config.json` 的 `customModels` 数组里声明客户端模型别名到 Kiro 后端
@@ -424,6 +492,10 @@ pub struct Config {
     #[serde(default)]
     pub thinking_signature_verification: ThinkingSignatureVerification,
 
+    /// 身份防自曝（去 Kiro 自称）全局配置（可由分组 `Group.identityShield` 与密钥 `ClientKey.identityShield` 三态覆盖）。
+    #[serde(default)]
+    pub identity_shield: IdentityShieldConfig,
+
     /// 默认端点名称（凭据未显式指定 endpoint 时使用，默认 "ide"）
     #[serde(default = "default_endpoint")]
     pub default_endpoint: String,
@@ -750,6 +822,7 @@ impl Default for Config {
             extract_thinking: default_extract_thinking(),
             tool_compatibility_mode: default_tool_compatibility_mode(),
             thinking_signature_verification: ThinkingSignatureVerification::default(),
+            identity_shield: IdentityShieldConfig::default(),
             default_endpoint: default_endpoint(),
             api_domain: ApiDomain::default(),
             cache_metering_enabled: None,

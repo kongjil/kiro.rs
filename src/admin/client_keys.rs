@@ -88,6 +88,8 @@ struct ClientKeyWire {
     #[serde(default)]
     pub hide_credit_fields: bool,
     #[serde(default)]
+    pub identity_shield: Option<bool>,
+    #[serde(default)]
     pub is_system: bool,
 }
 
@@ -140,6 +142,7 @@ impl TryFrom<ClientKeyWire> for ClientKey {
             output_scale: wire.output_scale,
             sell_multiplier: wire.sell_multiplier,
             hide_credit_fields: wire.hide_credit_fields,
+            identity_shield: wire.identity_shield,
             is_system: wire.is_system,
         })
     }
@@ -223,6 +226,9 @@ pub struct ClientKey {
     /// 默认 false（保留供下游网关计费）；直连客户或防探针 Key 开启后剥离。
     #[serde(default, skip_serializing_if = "is_false")]
     pub hide_credit_fields: bool,
+    /// 客户端 Key 级身份防自曝开关覆盖（None 表示跟随分组/全局；true 强制开启，false 强制关闭）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_shield: Option<bool>,
     /// 系统 Key（由 config.json apiKey 同步，不可删除、可轮换）。
     /// 老数据无此字段，默认 false。
     #[serde(default, skip_serializing_if = "is_false")]
@@ -454,6 +460,7 @@ impl ClientKeyManager {
             output_scale: None,
             sell_multiplier: 1.0,
             hide_credit_fields: false,
+            identity_shield: None,
             is_system: false,
         };
         inner.by_key.insert(plaintext, id);
@@ -512,6 +519,7 @@ impl ClientKeyManager {
                     output_scale: None,
                     sell_multiplier: 1.0,
                     hide_credit_fields: false,
+                    identity_shield: None,
                     is_system: true,
                 },
             );
@@ -656,6 +664,29 @@ impl ClientKeyManager {
         let updated = match inner.entries.get_mut(&id) {
             Some(entry) => {
                 entry.hide_credit_fields = hide;
+                true
+            }
+            None => false,
+        };
+        if updated {
+            self.save_locked(&inner);
+        }
+        updated
+    }
+
+    pub fn identity_shield_of(&self, id: u64) -> Option<bool> {
+        self.inner
+            .read()
+            .entries
+            .get(&id)
+            .and_then(|entry| entry.identity_shield)
+    }
+
+    pub fn set_identity_shield(&self, id: u64, identity_shield: Option<bool>) -> bool {
+        let mut inner = self.inner.write();
+        let updated = match inner.entries.get_mut(&id) {
+            Some(entry) => {
+                entry.identity_shield = identity_shield;
                 true
             }
             None => false,

@@ -13,7 +13,8 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::converter::{convert_request_with_mode, restore_tool_use_for_client};
+use super::converter::{convert_request_with_shield, restore_tool_use_for_client};
+use super::identity_shield::EffectiveIdentityShield;
 use super::types::{Message, MessagesRequest};
 use crate::admin::trace_db::TraceSink;
 use crate::kiro::model::requests::kiro::KiroRequest;
@@ -155,6 +156,7 @@ pub(crate) struct TruncationRetry {
     payload: MessagesRequest,
     mode: ToolCompatibilityMode,
     group: Option<String>,
+    identity_shield: EffectiveIdentityShield,
     remaining: u8,
 }
 
@@ -164,12 +166,14 @@ impl TruncationRetry {
         payload: MessagesRequest,
         mode: ToolCompatibilityMode,
         group: Option<String>,
+        identity_shield: EffectiveIdentityShield,
     ) -> Self {
         Self {
             provider,
             payload,
             mode,
             group,
+            identity_shield,
             remaining: MAX_TRUNCATION_RETRIES,
         }
     }
@@ -206,7 +210,8 @@ impl TruncationRetry {
         self.payload.thinking = None;
         self.payload.output_config = None;
 
-        let conversion = match convert_request_with_mode(&self.payload, self.mode) {
+        let conversion =
+            match convert_request_with_shield(&self.payload, self.mode, &self.identity_shield) {
             Ok(conversion) => conversion,
             Err(e) => {
                 tracing::warn!("truncation retry: request conversion failed: {}", e);

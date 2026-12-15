@@ -1208,6 +1208,7 @@ fn key_to_item(k: &super::client_keys::ClientKey) -> ClientKeyItem {
         billing: super::types::BillingPolicyDto::from_policy(&k.billing_policy()),
         sell_multiplier: super::client_keys::normalize_sell_multiplier(k.sell_multiplier),
         hide_credit_fields: k.hide_credit_fields,
+        identity_shield: k.identity_shield,
         is_system: k.is_system,
     }
 }
@@ -1413,6 +1414,11 @@ pub async fn create_client_key(
             .client_keys
             .set_hide_credit_fields(entry.id, hide_credit_fields);
     }
+    if let Some(identity_shield) = payload.identity_shield {
+        state
+            .client_keys
+            .set_identity_shield(entry.id, Some(identity_shield));
+    }
     Json(CreateClientKeyResponse {
         id: entry.id,
         key: entry.key,
@@ -1548,6 +1554,13 @@ pub async fn update_client_key(
             state
                 .client_keys
                 .set_hide_credit_fields(id, hide_credit_fields);
+        }
+        if payload.reset_identity_shield.unwrap_or(false) {
+            state.client_keys.set_identity_shield(id, None);
+        } else if let Some(identity_shield) = payload.identity_shield {
+            state
+                .client_keys
+                .set_identity_shield(id, Some(identity_shield));
         }
         Json(SuccessResponse::new(format!("Key #{} 已更新", id))).into_response()
     } else {
@@ -2156,6 +2169,7 @@ fn group_to_item(g: &super::groups::Group, state: &AdminState) -> super::types::
         client_key_count: state.client_keys.count_with_group(&g.name),
         load_balancing_mode: g.load_balancing_mode.clone(),
         invert_priority: g.invert_priority,
+        identity_shield: g.identity_shield,
     }
 }
 
@@ -2215,11 +2229,12 @@ pub async fn create_group(
     State(state): State<AdminState>,
     Json(payload): Json<super::types::CreateGroupRequest>,
 ) -> impl IntoResponse {
-    match state.groups.create_with_dispatch(
+    match state.groups.create_with_options(
         payload.name,
         payload.description,
         payload.load_balancing_mode,
         payload.invert_priority,
+        payload.identity_shield,
     ) {
         Ok(g) => Json(group_to_item(&g, &state)).into_response(),
         Err(e) => {
@@ -2335,6 +2350,24 @@ pub async fn update_group(
             reset_lbm,
             payload.invert_priority,
             reset_inv,
+        )
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(super::types::AdminErrorResponse::invalid_request(
+                e.to_string(),
+            )),
+        )
+            .into_response();
+    }
+
+    // 4. 改分组级身份防自曝覆盖
+    let reset_shield = payload.reset_identity_shield.unwrap_or(false);
+    if (payload.identity_shield.is_some() || reset_shield)
+        && let Err(e) = state.groups.update_identity_shield(
+            &current_name,
+            payload.identity_shield,
+            reset_shield,
         )
     {
         return (

@@ -35,19 +35,24 @@ import { PageHeader } from '@/components/console/page-header'
  */
 type DispatchMode = 'inherit' | 'priority' | 'balanced'
 type InvertMode = 'inherit' | 'on' | 'off'
+type ShieldMode = 'inherit' | 'on' | 'off'
 
-/** 分组级调度策略：负载均衡模式与优先级方向，三态（跟随全局 / 覆盖） */
+/** 分组级调度与身份防自曝策略：三态（跟随全局 / 覆盖） */
 function DispatchModeFields({
   dispatchMode,
   onDispatchModeChange,
   invertMode,
   onInvertModeChange,
+  shieldMode,
+  onShieldModeChange,
   disabled,
 }: {
   dispatchMode: DispatchMode
   onDispatchModeChange: (mode: DispatchMode) => void
   invertMode: InvertMode
   onInvertModeChange: (mode: InvertMode) => void
+  shieldMode: ShieldMode
+  onShieldModeChange: (mode: ShieldMode) => void
   disabled?: boolean
 }) {
   const dispatchOptions: { value: DispatchMode; label: string }[] = [
@@ -60,8 +65,13 @@ function DispatchModeFields({
     { value: 'off', label: '数字小优先' },
     { value: 'on', label: '数字大优先' },
   ]
+  const shieldOptions: { value: ShieldMode; label: string }[] = [
+    { value: 'inherit', label: '跟随全局' },
+    { value: 'on', label: '开启防自曝' },
+    { value: 'off', label: '关闭防自曝' },
+  ]
   return (
-    <div className="space-y-2 border-t pt-2">
+    <div className="space-y-2.5 border-t pt-2">
       <div className="space-y-1">
         <label className="text-sm font-medium">调度策略</label>
         <div className="grid grid-cols-3 gap-2">
@@ -105,6 +115,29 @@ function DispatchModeFields({
           </div>
         </div>
       )}
+      <div className="space-y-1 border-t pt-2">
+        <label className="text-sm font-medium">身份防自曝（去 Kiro 自称）</label>
+        <div className="grid grid-cols-3 gap-2">
+          {shieldOptions.map((opt) => (
+            <Button
+              key={opt.value}
+              type="button"
+              size="sm"
+              variant={shieldMode === opt.value ? 'default' : 'outline'}
+              className="text-xs"
+              disabled={disabled}
+              onClick={() => onShieldModeChange(opt.value)}
+            >
+              {opt.label}
+            </Button>
+          ))}
+        </div>
+        <p className="text-[11px] text-muted-foreground">
+          {shieldMode === 'inherit' && '沿用全局 identityShield 设置（默认开启，可被单把客户端 Key 覆盖）。'}
+          {shieldMode === 'on' && '对该分组开启请求按需身份锚定、签名前思考链脱敏与第一人称自称替换（不误伤客观讨论 Kiro）。'}
+          {shieldMode === 'off' && '对该分组关闭身份防自曝处理（单把客户端 Key 显式强制开启时仍以 Key 为准）。'}
+        </p>
+      </div>
     </div>
   )
 }
@@ -138,6 +171,7 @@ export function GroupsPage() {
   // 分组级调度策略：'inherit' 跟随全局，其余为分组独立覆盖
   const [createDispatchMode, setCreateDispatchMode] = useState<'inherit' | 'priority' | 'balanced'>('inherit')
   const [createInvertMode, setCreateInvertMode] = useState<'inherit' | 'on' | 'off'>('inherit')
+  const [createShieldMode, setCreateShieldMode] = useState<ShieldMode>('inherit')
 
   const [editOpen, setEditOpen] = useState(false)
   const [editTarget, setEditTarget] = useState<GroupItem | null>(null)
@@ -145,6 +179,7 @@ export function GroupsPage() {
   const [editDesc, setEditDesc] = useState('')
   const [editDispatchMode, setEditDispatchMode] = useState<'inherit' | 'priority' | 'balanced'>('inherit')
   const [editInvertMode, setEditInvertMode] = useState<'inherit' | 'on' | 'off'>('inherit')
+  const [editShieldMode, setEditShieldMode] = useState<ShieldMode>('inherit')
   const [batchDeleting, setBatchDeleting] = useState(false)
   const [deleteProgress, setDeleteProgress] = useState<{ current: number; total: number } | null>(null)
 
@@ -185,6 +220,7 @@ export function GroupsPage() {
     setCreateDesc('')
     setCreateDispatchMode('inherit')
     setCreateInvertMode('inherit')
+    setCreateShieldMode('inherit')
     setCreateOpen(true)
   }
 
@@ -202,6 +238,8 @@ export function GroupsPage() {
           createDispatchMode === 'inherit' ? undefined : createDispatchMode,
         invertPriority:
           createInvertMode === 'inherit' ? undefined : createInvertMode === 'on',
+        identityShield:
+          createShieldMode === 'inherit' ? undefined : createShieldMode === 'on',
       })
       toast.success(`已创建分组：${name}`)
       setCreateOpen(false)
@@ -217,6 +255,9 @@ export function GroupsPage() {
     setEditDispatchMode(g.loadBalancingMode ?? 'inherit')
     setEditInvertMode(
       g.invertPriority == null ? 'inherit' : g.invertPriority ? 'on' : 'off',
+    )
+    setEditShieldMode(
+      g.identityShield == null ? 'inherit' : g.identityShield ? 'on' : 'off',
     )
     setEditOpen(true)
   }
@@ -240,6 +281,9 @@ export function GroupsPage() {
           invertPriority:
             editInvertMode === 'inherit' ? undefined : editInvertMode === 'on',
           resetInvertPriority: editInvertMode === 'inherit' ? true : undefined,
+          identityShield:
+            editShieldMode === 'inherit' ? undefined : editShieldMode === 'on',
+          resetIdentityShield: editShieldMode === 'inherit' ? true : undefined,
         },
       })
       const renamed = newName !== editTarget.name
@@ -430,6 +474,24 @@ export function GroupsPage() {
                 </span>
               )}
             </div>
+          )
+        },
+      },
+      {
+        id: 'identityShield',
+        header: '身份防自曝',
+        cell: (g) => {
+          if (g.identityShield == null) {
+            return <span className="text-xs text-muted-foreground">跟随全局</span>
+          }
+          return g.identityShield ? (
+            <Badge variant="outline" className="border-emerald-500/40 bg-emerald-500/10 font-normal text-emerald-600">
+              已开启
+            </Badge>
+          ) : (
+            <Badge variant="outline" className="border-amber-500/40 bg-amber-500/10 font-normal text-amber-600">
+              已关闭
+            </Badge>
           )
         },
       },
@@ -657,6 +719,8 @@ export function GroupsPage() {
                 onDispatchModeChange={setCreateDispatchMode}
                 invertMode={createInvertMode}
                 onInvertModeChange={setCreateInvertMode}
+                shieldMode={createShieldMode}
+                onShieldModeChange={setCreateShieldMode}
                 disabled={createGroup.isPending}
               />
             </div>
@@ -705,6 +769,8 @@ export function GroupsPage() {
                 onDispatchModeChange={setEditDispatchMode}
                 invertMode={editInvertMode}
                 onInvertModeChange={setEditInvertMode}
+                shieldMode={editShieldMode}
+                onShieldModeChange={setEditShieldMode}
                 disabled={updateGroup.isPending}
               />
               {editTarget && (editTarget.credentialCount > 0 || editTarget.clientKeyCount > 0) && (

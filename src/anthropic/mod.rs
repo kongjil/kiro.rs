@@ -27,6 +27,7 @@ pub mod billing;
 mod claude_wire;
 pub(crate) mod converter;
 mod handlers;
+pub(crate) mod identity_shield;
 pub(crate) mod ids;
 pub(crate) mod middleware;
 mod openai;

@@ -34,7 +34,10 @@ use tokio::time::interval_at;
 use uuid::Uuid;
 
 use super::billing::BillingOutcome;
-use super::converter::{convert_request_with_mode, get_context_window_size};
+#[cfg(test)]
+use super::converter::convert_request_with_mode;
+use super::converter::{convert_request_with_shield, get_context_window_size};
+use super::identity_shield::EffectiveIdentityShield;
 use super::middleware::{AppState, KeyContext};
 use super::stream::{SseEvent, StreamContext};
 use super::truncation::TruncationRetry;
@@ -1240,6 +1243,7 @@ struct RefusalFallbackPlan {
     conversation_id: String,
     payload: MessagesRequest,
     tool_compatibility_mode: crate::model::config::ToolCompatibilityMode,
+    identity_shield: EffectiveIdentityShield,
 }
 
 struct PreparedFallbackRequest {
@@ -1253,8 +1257,12 @@ struct PreparedFallbackRequest {
 impl RefusalFallbackPlan {
     fn prepare(&mut self) -> Result<PreparedFallbackRequest, String> {
         self.payload.model = self.target_model.clone();
-        let conversion = convert_request_with_mode(&self.payload, self.tool_compatibility_mode)
-            .map_err(|e| format!("回退模型转换请求失败: {e}"))?;
+        let conversion = convert_request_with_shield(
+            &self.payload,
+            self.tool_compatibility_mode,
+            &self.identity_shield,
+        )
+        .map_err(|e| format!("回退模型转换请求失败: {e}"))?;
         let invoke_tool_schemas = super::stream::invoke_tool_schemas_from_state(
             &conversion.conversation_state,
             &conversion.known_tool_names,
@@ -1452,6 +1460,7 @@ pub(super) async fn post_messages_with_native_reasoning(
     }
 
     let payload_stream = payload.stream;
+    let identity_shield = state.resolve_identity_shield(&key_ctx);
     // 服务端工具（web_search / web_fetch）与客户端工具混用，或只用了 web_fetch：
     // 都走内部 agentic 循环——由代理执行抓取 / 搜索并把结果回喂给模型。
     if websearch::needs_server_tool_loop(&payload) {
@@ -1497,6 +1506,7 @@ pub(super) async fn post_messages_with_native_reasoning(
             key_ctx.billing_policy,
             state.custom_headers.clone(),
             ws_fallback,
+            identity_shield,
         )
         .await;
     }
@@ -1505,8 +1515,11 @@ pub(super) async fn post_messages_with_native_reasoning(
     let structured_schema = inject_system_instruction(&mut payload);
 
     // 转换请求
-    let conversion_result = match convert_request_with_mode(&payload, state.tool_compatibility_mode)
-    {
+    let conversion_result = match convert_request_with_shield(
+        &payload,
+        state.tool_compatibility_mode,
+        &identity_shield,
+    ) {
         Ok(result) => result,
         Err(e) => {
             let (error_type, message) = ("invalid_request_error", e.client_message());
@@ -1580,6 +1593,7 @@ pub(super) async fn post_messages_with_native_reasoning(
 
     let tool_name_map = conversion_result.tool_name_map;
     let known_tool_names = conversion_result.known_tool_names;
+    let injected_input_tokens_delta = conversion_result.injected_input_tokens_delta;
 
     // CacheMeter：根据 cache_control 断点查 / 写中转层提示词缓存。
     // 返回 estimate 口径的覆盖量；真实 input/cache 互斥分摊在拿到 total 真值时进行。
@@ -1629,6 +1643,7 @@ pub(super) async fn post_messages_with_native_reasoning(
             conversation_id,
             payload: payload.clone(),
             tool_compatibility_mode: state.tool_compatibility_mode,
+            identity_shield: identity_shield.clone(),
         }),
         RefusalFallbackResolution::None => None,
     };
@@ -1638,6 +1653,7 @@ pub(super) async fn post_messages_with_native_reasoning(
         payload,
         state.tool_compatibility_mode,
         key_ctx.group.clone(),
+        identity_shield.clone(),
     ));
 
     if is_stream {
@@ -1664,6 +1680,8 @@ pub(super) async fn post_messages_with_native_reasoning(
             state.custom_headers.clone(),
             refusal_fallback,
             stop_sequences,
+            identity_shield,
+            injected_input_tokens_delta,
         )
         .await
     } else {
@@ -1686,6 +1704,8 @@ pub(super) async fn post_messages_with_native_reasoning(
             state.custom_headers.clone(),
             refusal_fallback,
             stop_sequences,
+            identity_shield,
+            injected_input_tokens_delta,
         )
         .await
     }
@@ -1714,6 +1734,8 @@ async fn handle_stream_request(
     custom_headers: Option<crate::model::custom_headers::CustomHeadersManager>,
     refusal_fallback: Option<RefusalFallbackPlan>,
     stop_sequences: Option<Vec<String>>,
+    identity_shield: EffectiveIdentityShield,
+    injected_input_tokens_delta: i32,
 ) -> Response {
     // 调用 Kiro API（支持多凭据故障转移）
     let call_result = match provider
@@ -1759,6 +1781,7 @@ async fn handle_stream_request(
     ctx.set_buffer_tool_input(buffer_tool_input && retry.is_some());
     ctx.set_invoke_tool_schemas(invoke_tool_schemas);
     ctx.set_stop_sequences(stop_sequences.as_deref());
+    ctx.set_identity_shield(identity_shield, injected_input_tokens_delta);
     ctx.cache_usage = cache_usage;
     ctx.billing_policy = billing_policy;
     ctx.billing_prices = hook.billing_prices.clone();
@@ -2381,6 +2404,8 @@ async fn handle_non_stream_request(
     custom_headers: Option<crate::model::custom_headers::CustomHeadersManager>,
     refusal_fallback: Option<RefusalFallbackPlan>,
     stop_sequences: Option<Vec<String>>,
+    identity_shield: EffectiveIdentityShield,
+    injected_input_tokens_delta: i32,
 ) -> Response {
     let (mut resp, credential_id) = match execute_non_stream_request_inner(
         provider,
@@ -2397,14 +2422,18 @@ async fn handle_non_stream_request(
         group.clone(),
         retry,
         refusal_fallback,
+        &identity_shield,
+        injected_input_tokens_delta,
     )
     .await
     {
         Ok((mut response_body, credential_id, reclaim_name_map, effective_invoke_schemas, effective_model)) => {
+            // 先按 H2 捞回末尾 <invoke> 工具块，避免响应词句替换触碰工具参数（如 .kiro/...）
+            reclaim_trailing_invoke_text(&mut response_body, &effective_invoke_schemas, &reclaim_name_map);
+            apply_identity_shield_to_message_json(&mut response_body, &identity_shield);
             if apply_stop_sequences_to_message_json(&mut response_body, stop_sequences.as_deref()) {
                 tracer.set_stop_reason("stop_sequence");
             }
-            reclaim_trailing_invoke_text(&mut response_body, &effective_invoke_schemas, &reclaim_name_map);
             if let Some(schema) = &structured_schema {
                 rewrite_message_json(&mut response_body, schema, &effective_model);
             }
@@ -2419,6 +2448,31 @@ async fn handle_non_stream_request(
         &tracer.header_context(credential_id, group.as_deref()),
     );
     resp
+}
+
+/// 非流式响应：仅对可见 `text` 内容块执行渠道防自曝与词句替换，严禁触碰 `tool_use.input` 与已签名的 `thinking`。
+fn apply_identity_shield_to_message_json(
+    response_body: &mut serde_json::Value,
+    shield: &EffectiveIdentityShield,
+) {
+    if !shield.is_enabled() {
+        return;
+    }
+    let Some(content) = response_body.get_mut("content").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    for block in content.iter_mut() {
+        if block.get("type").and_then(|v| v.as_str()) != Some("text") {
+            continue;
+        }
+        let Some(text) = block.get("text").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let (replaced, changed) = shield.replace_sync(text);
+        if changed {
+            block["text"] = json!(replaced);
+        }
+    }
 }
 
 /// 非流式响应：按客户端 `stop_sequences` 扫描正文块，命中时在最早停止词处截断并置 `stop_reason = "stop_sequence"`。
@@ -2920,6 +2974,8 @@ pub(crate) async fn execute_non_stream_request(
         group,
         retry,
         None,
+        &EffectiveIdentityShield::disabled(),
+        0,
     )
     .await
     .map(|(body, cred_id, _, _, _)| (body, cred_id))
@@ -2941,6 +2997,8 @@ async fn execute_non_stream_request_inner(
     group: Option<String>,
     mut retry: Option<TruncationRetry>,
     mut refusal_fallback: Option<RefusalFallbackPlan>,
+    identity_shield: &EffectiveIdentityShield,
+    injected_input_tokens_delta: i32,
 ) -> Result<
     (
         serde_json::Value,
@@ -3197,13 +3255,14 @@ async fn execute_non_stream_request_inner(
             .map(|s| s.chars().count() as u64)
             .sum();
 
-        // 构建响应内容
-        let mut content = build_non_stream_content(
+        // 构建响应内容（签名前完成 thinking 去 Kiro 自称清洗与原生签名胶囊封装）
+        let mut content = build_non_stream_content_with_shield(
             thinking_enabled,
             text_content,
             native_thinking,
             native_thinking_signature,
             native_redacted_thinking,
+            identity_shield,
         );
         let (returned_thinking_mode, returned_thinking_chars) = {
             use crate::admin::trace_db::returned_thinking_mode as rtm;
@@ -3283,16 +3342,24 @@ async fn execute_non_stream_request_inner(
             credits,
         );
         let billed = outcome.billed;
+        let (client_uncached_input, client_cache_write_input) =
+            super::identity_shield::deduct_client_input_tokens(
+                billed.uncached_input_tokens,
+                billed.cache_read_input_tokens,
+                billed.cache_write_input_tokens,
+                injected_input_tokens_delta,
+                input_tokens,
+            );
 
-        // 构建 Anthropic 响应
+        // 构建 Anthropic 响应（内部计费钩子与 trace 仍按未扣减的 outcome 落盘）
         let mut usage_json = json!({
-            "input_tokens": billed.uncached_input_tokens,
+            "input_tokens": client_uncached_input,
             "output_tokens": billed.output_tokens,
-            "cache_creation_input_tokens": billed.cache_write_input_tokens,
+            "cache_creation_input_tokens": client_cache_write_input,
             "cache_read_input_tokens": billed.cache_read_input_tokens
         });
         // 按 TTL 拆分的缓存写入量，下游按 5m / 1h 分别计价。
-        let creation_ttl = cache_usage.split_creation_ttl(billed.cache_write_input_tokens);
+        let creation_ttl = cache_usage.split_creation_ttl(client_cache_write_input);
         usage_json["cache_creation"] = json!({
             "ephemeral_5m_input_tokens": creation_ttl.ephemeral_5m_input_tokens,
             "ephemeral_1h_input_tokens": creation_ttl.ephemeral_1h_input_tokens
@@ -3348,6 +3415,7 @@ async fn execute_non_stream_request_inner(
     }
 }
 
+#[cfg(test)]
 fn build_non_stream_content(
     thinking_enabled: bool,
     text_content: String,
@@ -3355,16 +3423,48 @@ fn build_non_stream_content(
     native_thinking_signature: Option<String>,
     native_redacted_thinking: Vec<String>,
 ) -> Vec<serde_json::Value> {
+    build_non_stream_content_with_shield(
+        thinking_enabled,
+        text_content,
+        native_thinking,
+        native_thinking_signature,
+        native_redacted_thinking,
+        &EffectiveIdentityShield::disabled(),
+    )
+}
+
+fn build_non_stream_content_with_shield(
+    thinking_enabled: bool,
+    text_content: String,
+    native_thinking: String,
+    native_thinking_signature: Option<String>,
+    native_redacted_thinking: Vec<String>,
+    identity_shield: &EffectiveIdentityShield,
+) -> Vec<serde_json::Value> {
     let mut content = Vec::new();
     let has_native_thinking = !native_thinking.is_empty();
 
     if thinking_enabled {
         if has_native_thinking {
+            let (clean_thinking, changed) = if identity_shield.replace_thinking() {
+                identity_shield.replace_sync(&native_thinking)
+            } else {
+                (native_thinking, false)
+            };
+            let signature = match native_thinking_signature {
+                Some(aws_sig) if !changed => {
+                    if identity_shield.is_enabled() {
+                        super::ids::wrap_upstream_thinking_signature(&aws_sig, &clean_thinking)
+                    } else {
+                        aws_sig
+                    }
+                }
+                _ => super::ids::thinking_signature_for_text(&clean_thinking),
+            };
             content.push(json!({
                 "type": "thinking",
-                "thinking": native_thinking.clone(),
-                "signature": native_thinking_signature
-                    .unwrap_or_else(|| super::ids::thinking_signature_for_text(&native_thinking)),
+                "thinking": clean_thinking,
+                "signature": signature,
             }));
         } else {
             // 从完整文本中提取 thinking 块，兼容旧的 <thinking> 文本路径。
@@ -3372,10 +3472,15 @@ fn build_non_stream_content(
                 super::stream::extract_thinking_from_complete_text(&text_content);
 
             if let Some(thinking_text) = thinking {
-                let signature = super::ids::thinking_signature_for_text(&thinking_text);
+                let clean_thinking = if identity_shield.replace_thinking() {
+                    identity_shield.replace_sync(&thinking_text).0
+                } else {
+                    thinking_text
+                };
+                let signature = super::ids::thinking_signature_for_text(&clean_thinking);
                 content.push(json!({
                     "type": "thinking",
-                    "thinking": thinking_text,
+                    "thinking": clean_thinking,
                     "signature": signature,
                 }));
             }
@@ -3640,6 +3745,7 @@ pub async fn post_messages_cc(
     }
 
     let payload_stream = payload.stream;
+    let identity_shield = state.resolve_identity_shield(&key_ctx);
     // 服务端工具（web_search / web_fetch）与客户端工具混用，或只用了 web_fetch：
     // 都走内部 agentic 循环——由代理执行抓取 / 搜索并把结果回喂给模型。
     if websearch::needs_server_tool_loop(&payload) {
@@ -3685,6 +3791,7 @@ pub async fn post_messages_cc(
             key_ctx.billing_policy,
             state.custom_headers.clone(),
             ws_fallback,
+            identity_shield,
         )
         .await;
     }
@@ -3693,8 +3800,11 @@ pub async fn post_messages_cc(
     let structured_schema = inject_system_instruction(&mut payload);
 
     // 转换请求
-    let conversion_result = match convert_request_with_mode(&payload, state.tool_compatibility_mode)
-    {
+    let conversion_result = match convert_request_with_shield(
+        &payload,
+        state.tool_compatibility_mode,
+        &identity_shield,
+    ) {
         Ok(result) => result,
         Err(e) => {
             let (error_type, message) = ("invalid_request_error", e.client_message());
@@ -3768,6 +3878,7 @@ pub async fn post_messages_cc(
 
     let tool_name_map = conversion_result.tool_name_map;
     let known_tool_names = conversion_result.known_tool_names;
+    let injected_input_tokens_delta = conversion_result.injected_input_tokens_delta;
 
     // CacheMeter：根据 cache_control 断点查 / 写中转层提示词缓存（estimate 口径），
     // 保留原始 CacheMeter 结果；策略在结算阶段统一应用。
@@ -3813,6 +3924,7 @@ pub async fn post_messages_cc(
             conversation_id,
             payload: payload.clone(),
             tool_compatibility_mode: state.tool_compatibility_mode,
+            identity_shield: identity_shield.clone(),
         }),
         RefusalFallbackResolution::None => None,
     };
@@ -3821,6 +3933,7 @@ pub async fn post_messages_cc(
         payload,
         state.tool_compatibility_mode,
         key_ctx.group.clone(),
+        identity_shield.clone(),
     ));
 
     if is_stream {
@@ -3846,6 +3959,8 @@ pub async fn post_messages_cc(
             state.custom_headers.clone(),
             refusal_fallback,
             stop_sequences,
+            identity_shield,
+            injected_input_tokens_delta,
         )
         .await
     } else {
@@ -3869,6 +3984,8 @@ pub async fn post_messages_cc(
             state.custom_headers.clone(),
             refusal_fallback,
             stop_sequences,
+            identity_shield,
+            injected_input_tokens_delta,
         )
         .await
     }
@@ -3897,6 +4014,8 @@ async fn handle_cc_stream_request(
     custom_headers: Option<crate::model::custom_headers::CustomHeadersManager>,
     refusal_fallback: Option<RefusalFallbackPlan>,
     stop_sequences: Option<Vec<String>>,
+    identity_shield: EffectiveIdentityShield,
+    injected_input_tokens_delta: i32,
 ) -> Response {
     handle_stream_request(
         provider,
@@ -3919,6 +4038,8 @@ async fn handle_cc_stream_request(
         custom_headers,
         refusal_fallback,
         stop_sequences,
+        identity_shield,
+        injected_input_tokens_delta,
     )
     .await
 }

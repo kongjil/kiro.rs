@@ -1813,6 +1813,14 @@ pub struct StreamContext {
     stop_holdback: String,
     /// 本轮流式正文是否已命中某个自定义停止词
     matched_stop_sequence: bool,
+    /// 本次请求生效的身份防护策略（默认关闭以保持裸单元测试直通，HTTP 入口显式注入）
+    identity_shield: super::identity_shield::EffectiveIdentityShield,
+    /// 可见正文流式跨分片词句替换状态机
+    text_replacer: super::identity_shield::StreamTextReplacer,
+    /// `thinking` 流式跨分片词句替换状态机（签名前脱敏）
+    thinking_replacer: super::identity_shield::StreamTextReplacer,
+    /// 网关注入的身份系统轮次估算 Token 偏移量（仅从下游可见 `usage` 扣回，不影响内部计费统计）
+    injected_input_tokens_delta: i32,
 }
 
 impl StreamContext {
@@ -1970,7 +1978,25 @@ impl StreamContext {
             stop_sequences: Vec::new(),
             stop_holdback: String::new(),
             matched_stop_sequence: false,
+            identity_shield: super::identity_shield::EffectiveIdentityShield::disabled(),
+            text_replacer: super::identity_shield::EffectiveIdentityShield::disabled()
+                .new_stream_replacer(),
+            thinking_replacer: super::identity_shield::EffectiveIdentityShield::disabled()
+                .new_thinking_stream_replacer(),
+            injected_input_tokens_delta: 0,
         }
+    }
+
+    /// 配置本次请求的渠道身份防自曝策略与网关注入输入 Token 偏移量。
+    pub fn set_identity_shield(
+        &mut self,
+        shield: super::identity_shield::EffectiveIdentityShield,
+        injected_input_tokens_delta: i32,
+    ) {
+        self.text_replacer = shield.new_stream_replacer();
+        self.thinking_replacer = shield.new_thinking_stream_replacer();
+        self.identity_shield = shield;
+        self.injected_input_tokens_delta = injected_input_tokens_delta;
     }
 
     /// 配置本次请求的自定义停止词（过滤空串）。
@@ -2085,17 +2111,12 @@ impl StreamContext {
         if self.in_thinking_block {
             if let Some(thinking_index) = self.thinking_block_index {
                 let remaining = std::mem::take(&mut self.thinking_buffer);
-                if !remaining.is_empty() {
-                    events.push(self.create_thinking_delta_event(thinking_index, &remaining));
-                }
-                events.push(self.create_thinking_delta_event(thinking_index, ""));
-                events.push(self.create_signature_delta_event(thinking_index));
-                if let Some(stop_event) = self
-                    .state_manager
-                    .handle_content_block_stop(thinking_index)
+                if !remaining.is_empty()
+                    && let Some(ev) = self.push_thinking_chunk(thinking_index, &remaining)
                 {
-                    events.push(stop_event);
+                    events.push(ev);
                 }
+                events.extend(self.finalize_thinking_block_events(thinking_index));
             }
             self.in_thinking_block = false;
         } else if self.is_thinking_block_open() {
@@ -2129,6 +2150,8 @@ impl StreamContext {
         self.returned_thinking_chars = 0;
         self.stop_holdback.clear();
         self.matched_stop_sequence = false;
+        self.text_replacer = self.identity_shield.new_stream_replacer();
+        self.thinking_replacer = self.identity_shield.new_thinking_stream_replacer();
         self.refusal_info = None;
         self.state_manager.clear_stop_reason_for_fallback();
         events
@@ -2188,6 +2211,14 @@ impl StreamContext {
             ),
             0,
         ));
+        let (client_uncached_input, client_cache_write_input) =
+            super::identity_shield::deduct_client_input_tokens(
+                estimate.uncached_input_tokens,
+                estimate.cache_read_input_tokens,
+                estimate.cache_write_input_tokens,
+                self.injected_input_tokens_delta,
+                self.input_tokens,
+            );
         json!({
             "type": "message_start",
             "message": {
@@ -2199,9 +2230,9 @@ impl StreamContext {
                 "stop_reason": null,
                 "stop_sequence": null,
                 "usage": {
-                    "input_tokens": estimate.uncached_input_tokens,
+                    "input_tokens": client_uncached_input,
                     "output_tokens": 1,
-                    "cache_creation_input_tokens": estimate.cache_write_input_tokens,
+                    "cache_creation_input_tokens": client_cache_write_input,
                     "cache_read_input_tokens": estimate.cache_read_input_tokens
                 }
             }
@@ -2448,10 +2479,11 @@ impl StreamContext {
                             crate::admin::trace_db::returned_thinking_mode::TAG,
                             &thinking_content,
                         );
-                        if let Some(thinking_index) = self.thinking_block_index {
-                            events.push(
-                                self.create_thinking_delta_event(thinking_index, &thinking_content),
-                            );
+                        if let Some(thinking_index) = self.thinking_block_index
+                            && let Some(ev) =
+                                self.push_thinking_chunk(thinking_index, &thinking_content)
+                        {
+                            events.push(ev);
                         }
                     }
 
@@ -2459,18 +2491,9 @@ impl StreamContext {
                     self.in_thinking_block = false;
                     self.thinking_extracted = true;
 
-                    // 发送空的 thinking_delta 事件，然后发送 content_block_stop 事件
+                    // 冲刷 thinking 替换缓冲、签发双版本双锚点签名并发送 content_block_stop
                     if let Some(thinking_index) = self.thinking_block_index {
-                        // 先发送空的 thinking_delta
-                        events.push(self.create_thinking_delta_event(thinking_index, ""));
-                        // signature_delta：满足客户端 thinking 模式下的本地校验
-                        events.push(self.create_signature_delta_event(thinking_index));
-                        // 再发送 content_block_stop
-                        if let Some(stop_event) =
-                            self.state_manager.handle_content_block_stop(thinking_index)
-                        {
-                            events.push(stop_event);
-                        }
+                        events.extend(self.finalize_thinking_block_events(thinking_index));
                     }
 
                     // 剥离 `</thinking>\n\n`（find_real_thinking_end_tag 已确认 \n\n 存在）
@@ -2496,10 +2519,11 @@ impl StreamContext {
                                 crate::admin::trace_db::returned_thinking_mode::TAG,
                                 &safe_content,
                             );
-                            if let Some(thinking_index) = self.thinking_block_index {
-                                events.push(
-                                    self.create_thinking_delta_event(thinking_index, &safe_content),
-                                );
+                            if let Some(thinking_index) = self.thinking_block_index
+                                && let Some(ev) =
+                                    self.push_thinking_chunk(thinking_index, &safe_content)
+                            {
+                                events.push(ev);
                             }
                         }
                         self.thinking_buffer = self.thinking_buffer[safe_len..].to_string();
@@ -2537,6 +2561,8 @@ impl StreamContext {
             match output {
                 SniffOutput::Text(text) => events.extend(self.emit_text_delta_raw(&text)),
                 SniffOutput::ToolCall { name, input } => {
+                    // 切换到工具块前，先把正文替换状态机暂存的句子冲刷进当前文本块
+                    events.extend(self.flush_text_replacer());
                     let id = super::ids::tool_use_id();
                     let completed =
                         CompletedToolUse::from_kiro(id, &name, input, &self.tool_name_map);
@@ -2622,8 +2648,34 @@ impl StreamContext {
             kept
         };
 
+        let kept = self.text_replacer.push(&kept);
+        if kept.is_empty() {
+            return events;
+        }
+        self.apply_stop_sequences_and_emit(&kept, &mut events);
+        events
+    }
+
+    /// 冲刷可见正文替换缓冲器中的尾部暂存文本，并经停止词检测发出。
+    fn flush_text_replacer(&mut self) -> Vec<SseEvent> {
+        let mut events = Vec::new();
+        if self.matched_stop_sequence {
+            let _ = self.text_replacer.flush();
+            return events;
+        }
+        let tail = self.text_replacer.flush();
+        if !tail.is_empty() {
+            self.apply_stop_sequences_and_emit(&tail, &mut events);
+        }
+        events
+    }
+
+    fn apply_stop_sequences_and_emit(&mut self, text: &str, events: &mut Vec<SseEvent>) {
+        if text.is_empty() || self.matched_stop_sequence {
+            return;
+        }
         let kept = if !self.stop_sequences.is_empty() {
-            self.stop_holdback.push_str(&kept);
+            self.stop_holdback.push_str(text);
             if let Some((pos, matched)) =
                 find_earliest_stop_sequence(&self.stop_holdback, &self.stop_sequences)
             {
@@ -2633,7 +2685,7 @@ impl StreamContext {
                 self.matched_stop_sequence = true;
                 self.state_manager.set_stop_sequence(matched_owned);
                 if prefix.is_empty() {
-                    return events;
+                    return;
                 }
                 prefix
             } else {
@@ -2641,18 +2693,17 @@ impl StreamContext {
                     longest_stop_prefix_holdback(&self.stop_holdback, &self.stop_sequences);
                 let emit_len = self.stop_holdback.len() - hold;
                 if emit_len == 0 {
-                    return events;
+                    return;
                 }
                 let prefix = self.stop_holdback[..emit_len].to_string();
                 self.stop_holdback.drain(..emit_len);
                 prefix
             }
         } else {
-            kept
+            text.to_string()
         };
 
-        self.emit_text_chunk_direct(&kept, &mut events);
-        events
+        self.emit_text_chunk_direct(&kept, events);
     }
 
     fn emit_text_chunk_direct(&mut self, text: &str, events: &mut Vec<SseEvent>) {
@@ -2737,18 +2788,17 @@ impl StreamContext {
     }
 
     fn close_open_text_block(&mut self) -> Vec<SseEvent> {
+        let mut events = self.flush_text_replacer();
         let Some(idx) = self.text_block_index else {
-            return Vec::new();
+            return events;
         };
         if !self.state_manager.is_block_open_of_type(idx, "text") {
             self.text_block_index = None;
-            return Vec::new();
+            return events;
         }
         self.text_block_index = None;
-        self.state_manager
-            .handle_content_block_stop(idx)
-            .into_iter()
-            .collect()
+        events.extend(self.state_manager.handle_content_block_stop(idx));
+        events
     }
 
     fn ensure_thinking_block(&mut self) -> Vec<SseEvent> {
@@ -2788,17 +2838,51 @@ impl StreamContext {
         if !self.state_manager.is_block_open_of_type(idx, "thinking") {
             return Vec::new();
         }
+        self.finalize_thinking_block_events(idx)
+    }
+
+    /// 将原始思考分片送入签名前滑动替换状态机；若产出非空文本则写入累计签名缓冲并生成 `thinking_delta`。
+    fn push_thinking_chunk(&mut self, index: i32, raw_thinking: &str) -> Option<SseEvent> {
+        if raw_thinking.is_empty() {
+            return None;
+        }
+        let cleaned = self.thinking_replacer.push(raw_thinking);
+        if cleaned.is_empty() {
+            None
+        } else {
+            Some(self.create_thinking_delta_event(index, &cleaned))
+        }
+    }
+
+    /// 闭合当前打开的 `thinking` 块：
+    /// 1. 冲刷 `thinking_replacer` 尾部暂存；
+    /// 2. 若本段思考未被替换且上游提供了原生 `aws_sig`，封装为 `KRS2` 双锚点胶囊；
+    ///    否则（上游未提供或本段已被去 Kiro 清洗改写）签发纯本机双锚点签名；
+    /// 3. 依次发出空 `thinking_delta`、`signature_delta` 与 `content_block_stop`。
+    fn finalize_thinking_block_events(&mut self, index: i32) -> Vec<SseEvent> {
+        let mut events = Vec::new();
+        let tail = self.thinking_replacer.flush();
+        if !tail.is_empty() {
+            events.push(self.create_thinking_delta_event(index, &tail));
+        }
+        let was_replaced = self.thinking_replacer.has_replaced();
+        self.thinking_replacer = self.identity_shield.new_thinking_stream_replacer();
 
         let accumulated_thinking = std::mem::take(&mut self.current_thinking_signature_text);
-        let signature = self
-            .pending_thinking_signature
-            .take()
-            .unwrap_or_else(|| super::ids::thinking_signature_for_text(&accumulated_thinking));
-        let mut events = vec![
-            self.create_thinking_delta_event(idx, ""),
-            self.create_signature_delta_event_with(idx, &signature),
-        ];
-        if let Some(stop_event) = self.state_manager.handle_content_block_stop(idx) {
+        let pending_aws_sig = self.pending_thinking_signature.take();
+        let signature = match pending_aws_sig {
+            Some(aws_sig) if !was_replaced => {
+                if self.identity_shield.is_enabled() {
+                    super::ids::wrap_upstream_thinking_signature(&aws_sig, &accumulated_thinking)
+                } else {
+                    aws_sig
+                }
+            }
+            _ => super::ids::thinking_signature_for_text(&accumulated_thinking),
+        };
+        events.push(self.create_thinking_delta_event(index, ""));
+        events.push(self.create_signature_delta_event_with(index, &signature));
+        if let Some(stop_event) = self.state_manager.handle_content_block_stop(index) {
             events.push(stop_event);
         }
         events
@@ -2843,8 +2927,10 @@ impl StreamContext {
             self.output_tokens += estimate_tokens(text);
             self.record_returned_thinking(rtm::NATIVE, text);
             events.extend(self.ensure_thinking_block());
-            if let Some(idx) = self.thinking_block_index {
-                events.push(self.create_thinking_delta_event(idx, text));
+            if let Some(idx) = self.thinking_block_index
+                && let Some(ev) = self.push_thinking_chunk(idx, text)
+            {
+                events.push(ev);
             }
         }
 
@@ -2899,17 +2985,6 @@ impl StreamContext {
                 }
             }),
         )
-    }
-
-    /// 创建 signature_delta 事件
-    ///
-    /// Anthropic 协议下 thinking 块流式结束前必须发一个 signature_delta，
-    /// SDK 会把它聚合到 thinking 块的 `signature` 字段。这里基于当前 thinking 块完整正文生成
-    /// 双锚点 HMAC 签名，支持后续轮次对其做篡改验真（400）。
-    fn create_signature_delta_event(&mut self, index: i32) -> SseEvent {
-        let accumulated = std::mem::take(&mut self.current_thinking_signature_text);
-        let sig = super::ids::thinking_signature_for_text(&accumulated);
-        self.create_signature_delta_event_with(index, &sig)
     }
 
     fn create_signature_delta_event_with(&self, index: i32, signature: &str) -> SseEvent {
@@ -3022,10 +3097,11 @@ impl StreamContext {
                         crate::admin::trace_db::returned_thinking_mode::TAG,
                         &thinking_content,
                     );
-                    if let Some(thinking_index) = self.thinking_block_index {
-                        events.push(
-                            self.create_thinking_delta_event(thinking_index, &thinking_content),
-                        );
+                    if let Some(thinking_index) = self.thinking_block_index
+                        && let Some(ev) =
+                            self.push_thinking_chunk(thinking_index, &thinking_content)
+                    {
+                        events.push(ev);
                     }
                 }
 
@@ -3034,16 +3110,7 @@ impl StreamContext {
                 self.thinking_extracted = true;
 
                 if let Some(thinking_index) = self.thinking_block_index {
-                    // 先发送空的 thinking_delta
-                    events.push(self.create_thinking_delta_event(thinking_index, ""));
-                    // signature_delta：满足客户端 thinking 模式下的本地校验
-                    events.push(self.create_signature_delta_event(thinking_index));
-                    // 再发送 content_block_stop
-                    if let Some(stop_event) =
-                        self.state_manager.handle_content_block_stop(thinking_index)
-                    {
-                        events.push(stop_event);
-                    }
+                    events.extend(self.finalize_thinking_block_events(thinking_index));
                 }
 
                 // 把结束标签后的内容当作普通文本（通常为空或空白）
@@ -3067,6 +3134,9 @@ impl StreamContext {
             let buffered = std::mem::take(&mut self.thinking_buffer);
             events.extend(self.create_text_delta_events(&buffered));
         }
+
+        // 进入原生 tool_use 前冲刷可见正文替换缓冲，确保前置话术完整落入当前文本块
+        events.extend(self.flush_text_replacer());
 
         let client_id = super::ids::tool_use_id_from_upstream(&tool_use.tool_use_id);
         let pending = self.tool_json_accumulator.buffers.get(&tool_use.tool_use_id);
@@ -3154,23 +3224,16 @@ impl StreamContext {
                             crate::admin::trace_db::returned_thinking_mode::TAG,
                             &thinking_content,
                         );
-                        if let Some(thinking_index) = self.thinking_block_index {
-                            events.push(
-                                self.create_thinking_delta_event(thinking_index, &thinking_content),
-                            );
+                        if let Some(thinking_index) = self.thinking_block_index
+                            && let Some(ev) =
+                                self.push_thinking_chunk(thinking_index, &thinking_content)
+                        {
+                            events.push(ev);
                         }
                     }
 
-                    // 关闭 thinking 块：先发送空的 thinking_delta，再发送 content_block_stop
                     if let Some(thinking_index) = self.thinking_block_index {
-                        events.push(self.create_thinking_delta_event(thinking_index, ""));
-                        // signature_delta：满足客户端 thinking 模式下的本地校验
-                        events.push(self.create_signature_delta_event(thinking_index));
-                        if let Some(stop_event) =
-                            self.state_manager.handle_content_block_stop(thinking_index)
-                        {
-                            events.push(stop_event);
-                        }
+                        events.extend(self.finalize_thinking_block_events(thinking_index));
                     }
 
                     // 把结束标签后的内容当作普通文本（通常为空或空白）
@@ -3191,23 +3254,14 @@ impl StreamContext {
                             &remaining_thinking,
                         );
                     }
-                    if let Some(thinking_index) = self.thinking_block_index {
-                        events.push(
-                            self.create_thinking_delta_event(thinking_index, &remaining_thinking),
-                        );
+                    if let Some(thinking_index) = self.thinking_block_index
+                        && let Some(ev) =
+                            self.push_thinking_chunk(thinking_index, &remaining_thinking)
+                    {
+                        events.push(ev);
                     }
-                    // 关闭 thinking 块：先发送空的 thinking_delta，再发送 content_block_stop
                     if let Some(thinking_index) = self.thinking_block_index {
-                        // 先发送空的 thinking_delta
-                        events.push(self.create_thinking_delta_event(thinking_index, ""));
-                        // signature_delta：满足客户端 thinking 模式下的本地校验
-                        events.push(self.create_signature_delta_event(thinking_index));
-                        // 再发送 content_block_stop
-                        if let Some(stop_event) =
-                            self.state_manager.handle_content_block_stop(thinking_index)
-                        {
-                            events.push(stop_event);
-                        }
+                        events.extend(self.finalize_thinking_block_events(thinking_index));
                     }
                 }
             } else {
@@ -3222,6 +3276,9 @@ impl StreamContext {
         // 其余作为正文放出。
         let sniffed = self.invoke_sniffer.finish(&self.invoke_tool_schemas);
         events.extend(self.emit_sniffed(sniffed));
+
+        // 冲刷可见正文滑动替换缓冲（确保无标点结尾句子在块关闭前 100% 完成替换并下发）
+        events.extend(self.flush_text_replacer());
 
         // 流结束时，若暂存的停止词前缀未真正拼成完整停止词，按正文完整放出。
         if !self.matched_stop_sequence && !self.stop_holdback.is_empty() {
@@ -3377,16 +3434,24 @@ impl StreamContext {
         // 精确 metadata 真值优先；缺失时才使用 contextUsage/估算回退，再按计费策略换算。
         let outcome = self.billing();
         let billed = outcome.billed;
+        let (client_uncached_input, client_cache_write_input) =
+            super::identity_shield::deduct_client_input_tokens(
+                billed.uncached_input_tokens,
+                billed.cache_read_input_tokens,
+                billed.cache_write_input_tokens,
+                self.injected_input_tokens_delta,
+                self.input_tokens,
+            );
 
         // 生成最终事件（message_delta + message_stop）
         let creation_ttl = self
             .cache_usage
-            .split_creation_ttl(billed.cache_write_input_tokens);
+            .split_creation_ttl(client_cache_write_input);
         let metering = self.billed_metering(&outcome);
         events.extend(self.state_manager.generate_final_events(
-            billed.uncached_input_tokens,
+            client_uncached_input,
             billed.output_tokens,
-            billed.cache_write_input_tokens,
+            client_cache_write_input,
             billed.cache_read_input_tokens,
             metering.as_ref(),
             creation_ttl,

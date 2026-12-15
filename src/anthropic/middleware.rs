@@ -154,6 +154,32 @@ impl AppState {
         self.refusal_fallback = refusal_fallback;
         self
     }
+
+    /// 按 `ClientKey > Group > Global` 三级优先级解析本次请求生效的身份防自曝策略。
+    pub fn resolve_identity_shield(
+        &self,
+        key_ctx: &KeyContext,
+    ) -> super::identity_shield::EffectiveIdentityShield {
+        let default_global = crate::model::config::IdentityShieldConfig::default();
+        let global = self
+            .kiro_provider
+            .as_ref()
+            .map(|p| p.token_manager().identity_shield_config())
+            .unwrap_or(&default_global);
+        let group_override = self.kiro_provider.as_ref().and_then(|p| {
+            p.token_manager()
+                .resolve_group_identity_shield(key_ctx.group.as_deref())
+        });
+        let key_override = self
+            .client_keys
+            .as_ref()
+            .and_then(|ck| ck.identity_shield_of(key_ctx.key_id));
+        super::identity_shield::EffectiveIdentityShield::from_config(
+            global,
+            group_override,
+            key_override,
+        )
+    }
 }
 
 /// 构造鉴权或限流失败响应，并附上与响应体 `request_id` 一致的 `request-id` 头。

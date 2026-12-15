@@ -5646,6 +5646,19 @@ impl MultiTokenManager {
         }
     }
 
+    /// 获取全局身份防自曝配置快照。
+    pub fn identity_shield_config(&self) -> &crate::model::config::IdentityShieldConfig {
+        &self.config.identity_shield
+    }
+
+    /// 解析请求分组 scope 的分组级身份防自曝覆盖（`None` 表示继承全局）。
+    pub fn resolve_group_identity_shield(&self, group_scope: Option<&str>) -> Option<bool> {
+        self.group_manager
+            .read()
+            .as_ref()
+            .and_then(|mgr| mgr.resolve_identity_shield_scope(group_scope))
+    }
+
     /// 获取优先级反转设置（Admin API）
     pub fn get_invert_priority(&self) -> bool {
         self.invert_priority.load(Ordering::Relaxed)

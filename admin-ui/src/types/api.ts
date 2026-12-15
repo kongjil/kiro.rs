@@ -613,6 +613,8 @@ export interface ClientKeyItem {
   sellMultiplier: number
   /** 是否在出站 Claude 响应中隐藏 usage.credit_* 字段 */
   hideCreditFields?: boolean
+  /** 客户端 Key 级身份防自曝覆盖（undefined/null 表示跟随分组/全局） */
+  identityShield?: boolean | null
   /** 是否系统密钥（由 config.json apiKey 同步，不可删除、可轮换） */
   isSystem: boolean
 }
@@ -646,6 +648,7 @@ export interface CreateClientKeyRequest {
   billing?: BillingPolicy
   sellMultiplier?: number
   hideCreditFields?: boolean
+  identityShield?: boolean
   billingMode?: ClientKeyBillingMode
   maxCalls?: number
 }
@@ -667,6 +670,8 @@ export interface UpdateClientKeyRequest {
   billing?: BillingPolicy
   sellMultiplier?: number | null
   hideCreditFields?: boolean
+  identityShield?: boolean
+  resetIdentityShield?: boolean
   billingMode?: ClientKeyBillingMode
   maxCalls?: number | null
 }
@@ -996,6 +1001,8 @@ export interface GroupItem {
   loadBalancingMode?: LoadBalancingMode | null
   /** 分组级优先级反转（null/undefined 表示继承全局） */
   invertPriority?: boolean | null
+  /** 分组级身份防自曝开关（null/undefined 表示继承全局） */
+  identityShield?: boolean | null
 }
 
 /** 负载均衡模式：priority = 按优先级顺序耗尽，balanced = 加权平滑轮询 */
@@ -1022,6 +1029,8 @@ export interface CreateGroupRequest {
   loadBalancingMode?: LoadBalancingMode
   /** 分组级优先级反转（undefined 表示继承全局） */
   invertPriority?: boolean
+  /** 分组级身份防自曝开关（undefined 表示继承全局） */
+  identityShield?: boolean
 }
 
 export interface UpdateGroupRequest {
@@ -1037,6 +1046,10 @@ export interface UpdateGroupRequest {
   invertPriority?: boolean
   /** 重置优先级反转为继承全局 */
   resetInvertPriority?: boolean
+  /** 分组级身份防自曝开关 */
+  identityShield?: boolean
+  /** 重置分组级身份防自曝为继承全局 */
+  resetIdentityShield?: boolean
 }
 
 // ============ 内容过滤拒答自动回退 ============

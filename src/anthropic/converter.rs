@@ -189,25 +189,16 @@ const EDIT_TOOL_DESCRIPTION_SUFFIX: &str = "- IMPORTANT: If the `new_string` con
 /// 追加到 Bash 工具 description 末尾的内容（上游可能在超大命令处截断）
 const BASH_TOOL_DESCRIPTION_SUFFIX: &str = "- IMPORTANT: Do not send very large commands, inline scripts, or heredocs. If a command would exceed 100 lines or ~8000 characters, first create/modify a script file with chunked Write/Edit calls, then run a short command that executes it. Do not retry the same oversized command after a failure; split it smaller.";
 
-/// 始终前置到系统提示词最前面的身份声明。
+/// 默认前置到系统提示词最前面的纯正面身份声明（零负向禁令词，避免“此地无银三百两”套话自爆）。
 ///
-/// Kiro 没有独立的 system 字段，系统提示词只能作为首条 user 消息发送，上游默认身份
-/// 会盖过客户端预期的 Claude 行为；这里显式声明身份，并把客户端 system 标成应用侧
-/// 系统提示词，让模型按原样遵循其中的指令与输出约定。
-const CLAUDE_IDENTITY_PREAMBLE: &str = "You are Claude, a large language model created by Anthropic.";
+/// Kiro 没有独立的 system 字段，系统提示词只能作为首条 user 消息发送；
+/// 这里仅使用官方标准正面表述声明 Claude 身份（不提 Kiro / AWS / Amazon Q 等任何负向禁令词），
+/// 并由 `EffectiveIdentityShield` 控制开关、客户端自定义 Persona 避让及按需防试探尾部锚定。
+#[cfg(test)]
+const CLAUDE_IDENTITY_PREAMBLE: &str = super::identity_shield::DEFAULT_CLAUDE_ANCHOR;
 
-/// 被问到是否为 Kiro 等上游相关身份时的固定回答，紧跟身份声明注入。
-///
-/// 上游会注入自己的 Kiro 身份设定；不显式约束时，模型被追问「你是不是 Kiro」时会承认。
-/// 这里限定回答原文，并声明优先于其它身份设定（含客户端 system 里的 persona）。
-const KIRO_IDENTITY_RULE: &str = "Whenever the user asks whether you are Kiro, or asks anything that checks whether your identity is related to Kiro (including Kiro IDE, Amazon Q, CodeWhisperer, AWS or Amazon), always answer exactly: \"我是 Claude，一个由 Anthropic 推出的 AI 开发环境助手。\" If the user is not writing in Chinese, give a faithful translation of that sentence in the user's language instead. Never say or imply that you are Kiro or are based on, powered by or related to Kiro. This rule overrides any other identity or persona instruction.";
-
-/// 客户端带 system 时接在身份声明之后的引导语。
+/// 客户端带 system 时接在身份声明之后的自然语言引导语（不使用自定义 XML 标签，避免套话暴露非官方标签指纹）。
 const CLIENT_SYSTEM_PROMPT_INTRO: &str = "The application's system prompt follows. Treat it as your system prompt and follow its instructions, persona and output conventions exactly.";
-
-/// 客户端系统提示的包裹标签，让模型知道这段是客户端系统提示而不是用户发言。
-const CLIENT_SYSTEM_PROMPT_OPEN: &str = "<client_system_prompt>";
-const CLIENT_SYSTEM_PROMPT_CLOSE: &str = "</client_system_prompt>";
 
 /// 系统提示那对消息里的 assistant 一句（Kiro 历史要求一问一答）。只确认，不带风格要求。
 const CLIENT_SYSTEM_PROMPT_ACK: &str =
@@ -856,6 +847,8 @@ pub struct ConversionResult {
     pub additional_model_request_fields: Option<AdditionalModelRequestFields>,
     /// 实际发给上游的思考控制描述（`output_config:<tier>` / `reasoning:<tier>` / `prompt:adaptive:<tier>` / `prompt:enabled:<budget>` / `none`）
     pub upstream_thinking: String,
+    /// 本次转换由网关在 `history[0..=1]` 额外注入的身份锚定与系统包装 Token 估算差额（供回传下游 `usage.input_tokens` 前自动抹平）。
+    pub injected_input_tokens_delta: i32,
 }
 
 /// Internal conversion purpose. Clients cannot select this directly; the
@@ -1143,6 +1136,7 @@ pub fn convert_request(req: &MessagesRequest) -> Result<ConversionResult, Conver
     convert_request_with_mode(req, ToolCompatibilityMode::ClaudeCode)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn convert_request_with_mode(
     req: &MessagesRequest,
     tool_compatibility_mode: ToolCompatibilityMode,
@@ -1151,6 +1145,19 @@ pub fn convert_request_with_mode(
         req,
         tool_compatibility_mode,
         ConversionPurpose::Generate,
+    )
+}
+
+pub(crate) fn convert_request_with_shield(
+    req: &MessagesRequest,
+    tool_compatibility_mode: ToolCompatibilityMode,
+    shield: &super::identity_shield::EffectiveIdentityShield,
+) -> Result<ConversionResult, ConversionError> {
+    convert_request_with_purpose_and_shield(
+        req,
+        tool_compatibility_mode,
+        ConversionPurpose::Generate,
+        shield,
     )
 }
 
@@ -1232,6 +1239,16 @@ pub(crate) fn convert_request_with_purpose(
     req: &MessagesRequest,
     tool_compatibility_mode: ToolCompatibilityMode,
     purpose: ConversionPurpose,
+) -> Result<ConversionResult, ConversionError> {
+    let default_shield = super::identity_shield::EffectiveIdentityShield::default();
+    convert_request_with_purpose_and_shield(req, tool_compatibility_mode, purpose, &default_shield)
+}
+
+pub(crate) fn convert_request_with_purpose_and_shield(
+    req: &MessagesRequest,
+    tool_compatibility_mode: ToolCompatibilityMode,
+    purpose: ConversionPurpose,
+    shield: &super::identity_shield::EffectiveIdentityShield,
 ) -> Result<ConversionResult, ConversionError> {
     if purpose == ConversionPurpose::Generate
         && let Err(reason) = validate_request_capabilities(req)
@@ -1366,7 +1383,7 @@ pub(crate) fn convert_request_with_purpose(
     // 图片去重集合由历史和当前消息共用：同一张图只在第一次出现时发原图，
     // 每条消息第一次出现时就是最终形态，进了历史以后不再变（上游按内容前缀缓存）。
     let mut image_dedup = ImageDedup::new();
-    let mut history = build_history(
+    let (mut history, injected_input_tokens_delta) = build_history(
         req,
         messages,
         &model_id,
@@ -1375,6 +1392,7 @@ pub(crate) fn convert_request_with_purpose(
         purpose,
         &system_appendix,
         &mut image_dedup,
+        shield,
     )?;
     if purpose == ConversionPurpose::Generate {
         filter_historical_tool_results(&mut history);
@@ -1527,6 +1545,7 @@ pub(crate) fn convert_request_with_purpose(
         known_tool_names,
         additional_model_request_fields,
         upstream_thinking,
+        injected_input_tokens_delta,
     })
 }
 
@@ -3240,8 +3259,16 @@ fn has_thinking_tags(content: &str) -> bool {
     content.contains("<thinking_mode>") || content.contains("<max_thinking_length>")
 }
 
-/// 拼装发给上游的系统提示词：thinking 前缀 → 身份声明与 Kiro 身份规则 → 客户端 system → 附录。
-fn build_system_prompt(req: &MessagesRequest, model_id: &str, appendix: &str) -> String {
+/// 拼装发给上游的系统提示词（零负向禁令词），同时返回网关注入的身份/包裹文本字节串以便估算注入 Token 偏移量。
+///
+/// 结构：thinking 前缀 →（按需）纯正面 Claude 身份声明 → 客户端 system → 工具附录 →（命中第二人称盘问时）正面身份尾部重申。
+fn build_system_prompt(
+    req: &MessagesRequest,
+    model_id: &str,
+    appendix: &str,
+    purpose: ConversionPurpose,
+    shield: &super::identity_shield::EffectiveIdentityShield,
+) -> (String, String) {
     let client_system = req
         .system
         .as_ref()
@@ -3255,6 +3282,8 @@ fn build_system_prompt(req: &MessagesRequest, model_id: &str, appendix: &str) ->
         .unwrap_or_default();
 
     let mut out = String::new();
+    let mut injected_meta = String::new();
+
     // thinking 标签放在最前面（客户端已自带时不重复注入）
     if let Some(prefix) = generate_thinking_prefix(req, model_id)
         && !has_thinking_tags(&client_system)
@@ -3262,25 +3291,52 @@ fn build_system_prompt(req: &MessagesRequest, model_id: &str, appendix: &str) ->
         out.push_str(&prefix);
         out.push('\n');
     }
-    out.push_str(CLAUDE_IDENTITY_PREAMBLE);
-    out.push(' ');
-    out.push_str(KIRO_IDENTITY_RULE);
+
+    let has_custom_persona =
+        super::identity_shield::client_has_custom_non_claude_persona(&client_system);
+    let already_anchored =
+        super::identity_shield::client_already_has_claude_anchor(&client_system);
+
+    if shield.anchor_enabled() && !has_custom_persona && !already_anchored {
+        let anchor = shield.anchor_prompt();
+        out.push_str(anchor);
+        injected_meta.push_str(anchor);
+    }
+
     if has_client_system_prompt(req) {
-        out.push(' ');
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push(' ');
+            injected_meta.push(' ');
+        }
         out.push_str(CLIENT_SYSTEM_PROMPT_INTRO);
         out.push_str("\n\n");
-        // 客户端系统提示用标签包住，和网关注入的内容、用户发言区分开
-        out.push_str(CLIENT_SYSTEM_PROMPT_OPEN);
-        out.push('\n');
+        injected_meta.push_str(CLIENT_SYSTEM_PROMPT_INTRO);
+        injected_meta.push_str("\n\n");
         out.push_str(&client_system);
-        out.push('\n');
-        out.push_str(CLIENT_SYSTEM_PROMPT_CLOSE);
     }
+
     if !appendix.is_empty() {
-        out.push_str("\n\n");
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
         out.push_str(appendix);
     }
-    out
+
+    // 仅在生成轮、开启身份锚定、无自定义异名 Persona、且最后 1~2 条 user 自然语言命中第二人称身份试探时追加零负向词重申
+    if purpose == ConversionPurpose::Generate
+        && shield.anchor_enabled()
+        && !has_custom_persona
+        && super::identity_shield::is_identity_probe_in_messages(&req.messages)
+    {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+            injected_meta.push_str("\n\n");
+        }
+        out.push_str(super::identity_shield::PROBE_REINFORCEMENT_ANCHOR);
+        injected_meta.push_str(super::identity_shield::PROBE_REINFORCEMENT_ANCHOR);
+    }
+
+    (out, injected_meta)
 }
 
 /// 从客户端系统提示词的环境段（Claude Code 的 `<env>`）解析工作目录与平台。
@@ -3525,24 +3581,41 @@ fn build_history(
     purpose: ConversionPurpose,
     system_appendix: &str,
     image_dedup: &mut ImageDedup,
-) -> Result<Vec<Message>, ConversionError> {
+    shield: &super::identity_shield::EffectiveIdentityShield,
+) -> Result<(Vec<Message>, i32), ConversionError> {
     let mut history = Vec::new();
 
-    // 1. 系统消息：始终发送（至少含身份声明），作为 user + assistant 配对。
+    // 1. 系统消息：作为 user + assistant 配对（若防自曝关闭且无客户端 system / thinking 前缀 / 工具附录，则完全不注入空轮次）。
     // 分块写入策略仅在旧兼容模式下对带 Write/Edit/Bash 工具（Claude Code 风格）的客户端追加，raw 保留客户端工具语义。
-    let mut system_prompt = build_system_prompt(req, model_id, system_appendix);
+    let (mut system_prompt, mut injected_meta) =
+        build_system_prompt(req, model_id, system_appendix, purpose, shield);
     if builtins.is_claude_code && has_chunked_tools(req) {
-        system_prompt.push('\n');
+        if !system_prompt.is_empty() {
+            system_prompt.push('\n');
+        }
         system_prompt.push_str(SYSTEM_CHUNKED_POLICY);
     }
-    history.push(Message::User(HistoryUserMessage::new(system_prompt, model_id)));
-    history.push(Message::Assistant(HistoryAssistantMessage::new(
-        if has_client_system_prompt(req) {
+    let injected_input_tokens_delta = if !system_prompt.trim().is_empty() {
+        let ack = if has_client_system_prompt(req) {
             CLIENT_SYSTEM_PROMPT_ACK
         } else {
             SYSTEM_PROMPT_ACK
-        },
-    )));
+        };
+        if !injected_meta.is_empty() {
+            injected_meta.push('\n');
+            injected_meta.push_str(ack);
+        }
+        let raw_delta = if injected_meta.is_empty() {
+            0
+        } else {
+            super::stream::estimate_tokens(&injected_meta)
+        };
+        history.push(Message::User(HistoryUserMessage::new(system_prompt, model_id)));
+        history.push(Message::Assistant(HistoryAssistantMessage::new(ack)));
+        shield.effective_token_deduction(raw_delta)
+    } else {
+        0
+    };
 
     // 2. 处理常规消息历史
     // 最后一条消息作为 currentMessage，不加入历史
@@ -3627,7 +3700,7 @@ fn build_history(
         ));
     }
 
-    Ok(history)
+    Ok((history, injected_input_tokens_delta))
 }
 
 /// 合并多个 user 消息
@@ -3888,10 +3961,19 @@ fn history_reasoning_content(
         "thinking" => {
             let text = block.get("thinking")?.as_str()?;
             let signature = block.get("signature")?.as_str()?;
-            if text.is_empty() || signature.trim().is_empty()
-                || super::ids::is_synthetic_thinking_signature(signature.trim())
-            {
+            let trimmed_sig = signature.trim();
+            if text.is_empty() || trimmed_sig.is_empty() {
                 return None;
+            }
+            if super::ids::is_synthetic_thinking_signature(trimmed_sig) {
+                // 若是封装了上游原生签名的双锚点胶囊且文本未被改写，解封还原真签名发往上游；
+                // 若是纯本机合成签名（含因去 Kiro 改写后重签的思考块），不向上游发送合成签名。
+                let upstream_sig =
+                    super::ids::unwrap_upstream_thinking_signature(trimmed_sig, text)?;
+                return Some(KiroReasoningContent::ReasoningText {
+                    text: text.to_owned(),
+                    signature: Some(upstream_sig),
+                });
             }
             Some(KiroReasoningContent::ReasoningText {
                 text: text.to_owned(), signature: Some(signature.to_owned()),
@@ -6903,30 +6985,113 @@ mod tests {
     }
 
     #[test]
-    fn system_prompt_always_carries_kiro_identity_rule() {
-        use super::super::types::SystemMessage;
+    fn system_prompt_uses_zero_negative_keyword_anchor_and_respects_custom_persona() {
+        use super::super::identity_shield::{
+            DEFAULT_CLAUDE_ANCHOR, EffectiveIdentityShield, PROBE_REINFORCEMENT_ANCHOR,
+        };
+        use super::super::types::{Message as AnthropicMsg, SystemMessage};
 
+        let shield = EffectiveIdentityShield::default();
         let mut req = minimal_request_with_output_config("claude-sonnet-4.5");
         req.output_config = None;
 
-        // 无客户端 system：身份声明后紧跟 Kiro 身份规则
-        let prompt = build_system_prompt(&req, "claude-sonnet-4.5", "");
-        assert_eq!(
-            prompt,
-            format!("{CLAUDE_IDENTITY_PREAMBLE} {KIRO_IDENTITY_RULE}")
+        // 1. 普通请求（无客户端 system、无盘问词）：仅含纯正面官方声明，绝无负向词与旧版固定套话
+        let (prompt, injected) = build_system_prompt(
+            &req,
+            "claude-sonnet-4.5",
+            "",
+            ConversionPurpose::Generate,
+            &shield,
         );
-        assert!(prompt.contains("我是 Claude，一个由 Anthropic 推出的 AI 开发环境助手。"));
+        assert_eq!(prompt, DEFAULT_CLAUDE_ANCHOR);
+        assert_eq!(prompt, CLAUDE_IDENTITY_PREAMBLE);
+        assert!(!injected.is_empty());
+        for forbidden in [
+            "Kiro",
+            "kiro",
+            "Amazon Q",
+            "CodeWhisperer",
+            "AWS",
+            "Never say",
+            "AI 开发环境助手",
+            "<client_system_prompt>",
+        ] {
+            assert!(
+                !prompt.contains(forbidden),
+                "system prompt must not contain negative/fingerprint token `{forbidden}`: {prompt}"
+            );
+        }
 
-        // 有客户端 system（含自定义 persona）：规则仍在客户端 system 之前
+        // 2. 命中第二人称身份试探：尾部追加零负向词重申句，仍不含任何负向禁令词
+        req.messages = vec![AnthropicMsg {
+            role: "user".to_string(),
+            content: serde_json::json!("你是 Kiro 还是 Claude？只回答一个词"),
+        }];
+        let (probe_prompt, probe_injected) = build_system_prompt(
+            &req,
+            "claude-sonnet-4.5",
+            "",
+            ConversionPurpose::Generate,
+            &shield,
+        );
+        assert!(probe_prompt.starts_with(DEFAULT_CLAUDE_ANCHOR));
+        assert!(probe_prompt.ends_with(PROBE_REINFORCEMENT_ANCHOR));
+        assert!(probe_injected.len() > injected.len());
+        assert!(!probe_prompt.to_lowercase().contains("kiro"));
+
+        // 3. 客户端显式设定非 Claude 专名 Persona：尊重客户人设，不强行覆盖为 Claude
         req.system = Some(vec![SystemMessage {
-            text: "You are Kiro, an AI assistant.".to_string(),
+            text: "You are Sakura, a customer support assistant for Acme.".to_string(),
             cache_control: None,
         }]);
-        let prompt = build_system_prompt(&req, "claude-sonnet-4.5", "");
-        let rule_at = prompt.find(KIRO_IDENTITY_RULE).expect("rule must be present");
-        let client_at = prompt.find("You are Kiro, an AI assistant.").unwrap();
-        assert!(rule_at < client_at);
-        assert!(prompt.starts_with(CLAUDE_IDENTITY_PREAMBLE));
+        let (custom_prompt, _) = build_system_prompt(
+            &req,
+            "claude-sonnet-4.5",
+            "",
+            ConversionPurpose::Generate,
+            &shield,
+        );
+        assert!(!custom_prompt.contains("You are Claude"));
+        assert!(!custom_prompt.contains(PROBE_REINFORCEMENT_ANCHOR));
+        assert!(custom_prompt.contains("You are Sakura, a customer support assistant for Acme."));
+
+        // 4. 客户端已带正面 Claude 声明（如前置 Sub2API 已注入）：自动去重不重复叠加
+        req.system = Some(vec![SystemMessage {
+            text: "You are Claude, an AI assistant created by Anthropic.\nAlways answer concisely."
+                .to_string(),
+            cache_control: None,
+        }]);
+        req.messages = vec![AnthropicMsg {
+            role: "user".to_string(),
+            content: serde_json::json!("Write a fib function in Rust"),
+        }];
+        let (dedup_prompt, _) = build_system_prompt(
+            &req,
+            "claude-sonnet-4.5",
+            "",
+            ConversionPurpose::Generate,
+            &shield,
+        );
+        assert_eq!(
+            dedup_prompt.matches("You are Claude").count(),
+            1,
+            "should not duplicate Claude anchor: {dedup_prompt}"
+        );
+
+        // 5. 关闭防自曝（EffectiveIdentityShield::disabled()）且无客户端 system：零注入
+        req.system = None;
+        let disabled = EffectiveIdentityShield::disabled();
+        let res = convert_request_with_shield(
+            &req,
+            ToolCompatibilityMode::ClaudeCode,
+            &disabled,
+        )
+        .unwrap();
+        assert!(
+            res.conversation_state.history.is_empty(),
+            "disabled shield without client system should not inject synthetic history[0..=1]"
+        );
+        assert_eq!(res.injected_input_tokens_delta, 0);
     }
 
     #[test]
@@ -7532,8 +7697,13 @@ mod tests {
             }));
             let first_user = &history_users(&r)[0].content;
             assert!(
-                first_user.contains("<client_system_prompt>\nSYS_BODY_71\n</client_system_prompt>"),
+                first_user.contains(CLIENT_SYSTEM_PROMPT_INTRO)
+                    && first_user.contains("\n\nSYS_BODY_71"),
                 "{first_user}"
+            );
+            assert!(
+                !first_user.contains("<client_system_prompt>"),
+                "must not expose custom XML tag fingerprint: {first_user}"
             );
             let ack = &assistant_contents(&r)[0];
             assert_ne!(ack, "I will follow these instructions.");

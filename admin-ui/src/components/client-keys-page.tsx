@@ -191,6 +191,7 @@ export function ClientKeysPage() {
   const [createBilling, setCreateBilling] = useState<BillingDraft>(emptyBillingDraft)
   const [createSellMultiplier, setCreateSellMultiplier] = useState('1')
   const [createHideCreditFields, setCreateHideCreditFields] = useState(false)
+  const [createIdentityShield, setCreateIdentityShield] = useState<'inherit' | 'on' | 'off'>('inherit')
   const [createBillingMode, setCreateBillingMode] = useState<ClientKeyBillingMode>('credits')
   const [createMaxCalls, setCreateMaxCalls] = useState('')
   const [createdKey, setCreatedKey] = useState<CreateClientKeyResponse | null>(null)
@@ -205,6 +206,7 @@ export function ClientKeysPage() {
   const [editBilling, setEditBilling] = useState<BillingDraft>(emptyBillingDraft)
   const [editSellMultiplier, setEditSellMultiplier] = useState('1')
   const [editHideCreditFields, setEditHideCreditFields] = useState(false)
+  const [editIdentityShield, setEditIdentityShield] = useState<'inherit' | 'on' | 'off'>('inherit')
   const [editBillingMode, setEditBillingMode] = useState<ClientKeyBillingMode>('credits')
   const [editMaxCalls, setEditMaxCalls] = useState('')
 
@@ -243,6 +245,7 @@ export function ClientKeysPage() {
         billing,
         sellMultiplier: parseSellMultiplier(createSellMultiplier) ?? 1,
         hideCreditFields: createHideCreditFields,
+        identityShield: createIdentityShield === 'inherit' ? undefined : createIdentityShield === 'on',
       })
       setCreatedKey(res)
       setCreateOpen(false)
@@ -255,6 +258,7 @@ export function ClientKeysPage() {
       setCreateBilling(emptyBillingDraft())
       setCreateSellMultiplier('1')
       setCreateHideCreditFields(false)
+      setCreateIdentityShield('inherit')
       setShowCreatedPlain(true)
     } catch (err) {
       toast.error('创建失败：' + extractErrorMessage(err))
@@ -340,6 +344,7 @@ export function ClientKeysPage() {
     setEditBilling(draftFromPolicy(item.billing))
     setEditSellMultiplier(String(item.sellMultiplier ?? 1))
     setEditHideCreditFields(Boolean(item.hideCreditFields))
+    setEditIdentityShield(item.identityShield == null ? 'inherit' : item.identityShield ? 'on' : 'off')
     setEditBillingMode(item.billingMode)
     setEditMaxCalls(item.maxCalls != null ? String(item.maxCalls) : '')
     setEditOpen(true)
@@ -380,6 +385,8 @@ export function ClientKeysPage() {
           billing,
           sellMultiplier: parseSellMultiplier(editSellMultiplier) ?? null,
           hideCreditFields: editHideCreditFields,
+          identityShield: editIdentityShield === 'inherit' ? undefined : editIdentityShield === 'on',
+          resetIdentityShield: editIdentityShield === 'inherit' ? true : undefined,
         },
       })
       // 仅在上限发生变化时才调用额度接口，避免无谓写入
@@ -1053,6 +1060,23 @@ export function ClientKeysPage() {
                   </p>
                 </div>
               </div>
+              <div>
+                <label className="text-[12px] text-muted-foreground">身份防自曝（去 Kiro 自称）</label>
+                <Select
+                  value={createIdentityShield}
+                  onValueChange={(v) => setCreateIdentityShield(v === 'on' || v === 'off' ? v : 'inherit')}
+                  disabled={createKey.isPending}
+                >
+                  <SelectTrigger className="mt-1"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectGroup>
+                      <SelectItem value="inherit">跟随分组 / 全局设置</SelectItem>
+                      <SelectItem value="on">强制开启（按需身份锚定 + 思考/正文去自称）</SelectItem>
+                      <SelectItem value="off">强制关闭（原样透传上游身份表现）</SelectItem>
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+              </div>
               <DialogFooter>
                 <Button type="button" variant="outline" onClick={() => setCreateOpen(false)} disabled={createKey.isPending}>
                   取消
@@ -1185,6 +1209,23 @@ export function ClientKeysPage() {
                     开启后向客户端隐藏 <code>credit_usage</code> 等 Kiro 扩展字段（直连客户/探针建议开启；依赖该字段核算成本的前置网关请关闭）。
                   </p>
                 </div>
+              </div>
+              <div>
+                <label className="text-[12px] text-muted-foreground">身份防自曝（去 Kiro 自称）</label>
+                <Select
+                  value={editIdentityShield}
+                  onValueChange={(v) => setEditIdentityShield(v === 'on' || v === 'off' ? v : 'inherit')}
+                  disabled={updateKey.isPending}
+                >
+                  <SelectTrigger className="mt-1"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectGroup>
+                      <SelectItem value="inherit">跟随分组 / 全局设置</SelectItem>
+                      <SelectItem value="on">强制开启（按需身份锚定 + 思考/正文去自称）</SelectItem>
+                      <SelectItem value="off">强制关闭（原样透传上游身份表现）</SelectItem>
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
               </div>
               <DialogFooter>
                 <Button type="button" variant="outline" onClick={() => setEditOpen(false)} disabled={updateKey.isPending || setMaxCredits.isPending}>取消</Button>
