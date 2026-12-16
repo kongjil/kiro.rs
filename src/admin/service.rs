@@ -53,6 +53,7 @@ use super::types::{
     SetBillingPricesRequest, CacheMeteringConfigResponse, CacheMeteringStatsResponse,
     CheckRateLimitRequest, CredentialMetadataDetail, CredentialMetadataSchemaConfig,
     CredentialStateCounts, CredentialStatusItem, CredentialsExportResponse, CredentialsQuery,
+    IdentityProbeRouterResponse, IdentityShieldConfigResponse, SetIdentityShieldConfigRequest,
     CredentialsStatusResponse, CustomHeadersConfigResponse, CustomModelItem,
     CustomModelsConfigResponse, EnableOverageAllResult, ExportedAccount, ExportedCredentials,
     GitHubRateLimitInfo, ImageUpdateResponse, LoadBalancingModeResponse,
@@ -3607,6 +3608,115 @@ impl AdminService {
             .set_tool_compatibility_mode(req.mode)
             .map_err(|error| AdminServiceError::InternalError(error.to_string()))?;
         Ok(ToolCompatibilityConfig { mode })
+    }
+
+    /// 获取全局身份防自曝与方案 B 外置纯血探针微路由配置（apiKey 脱敏）
+    pub fn get_identity_shield_config(&self) -> IdentityShieldConfigResponse {
+        let cfg = self.token_manager.identity_shield_config();
+        let pr = &cfg.probe_router;
+        IdentityShieldConfigResponse {
+            enabled: cfg.enabled,
+            probe_polarity_enabled: cfg.probe_polarity_enabled,
+            anchor_enabled: cfg.anchor_enabled,
+            identity_anchor_prompt: cfg.identity_anchor_prompt.clone(),
+            replace_thinking: cfg.replace_thinking,
+            deduct_injected_tokens: cfg.deduct_injected_tokens,
+            builtin_rules_enabled: cfg.builtin_rules_enabled,
+            rules: cfg.rules.clone(),
+            probe_router: IdentityProbeRouterResponse {
+                enabled: pr.enabled,
+                base_url: pr.base_url.clone(),
+                effective_target_url: pr.normalized_messages_url(),
+                api_key_set: pr.effective_api_key().is_some(),
+                api_key_preview: pr.masked_api_key_preview(),
+                auth_type: pr.auth_type,
+                timeout_secs: pr.timeout_secs,
+                model_map: pr.model_map.clone(),
+                active: pr.is_active(),
+            },
+        }
+    }
+
+    /// 热更新并持久化全局身份防自曝及方案 B 外置纯血探针微路由配置
+    pub fn set_identity_shield_config(
+        &self,
+        req: SetIdentityShieldConfigRequest,
+    ) -> Result<IdentityShieldConfigResponse, AdminServiceError> {
+        let mut next = self.token_manager.identity_shield_config();
+        if let Some(enabled) = req.enabled {
+            next.enabled = enabled;
+        }
+        if let Some(v) = req.probe_polarity_enabled {
+            next.probe_polarity_enabled = v;
+        }
+        if let Some(v) = req.anchor_enabled {
+            next.anchor_enabled = v;
+        }
+        if let Some(prompt) = req.identity_anchor_prompt {
+            next.identity_anchor_prompt = prompt.trim().to_string();
+        }
+        if let Some(v) = req.replace_thinking {
+            next.replace_thinking = v;
+        }
+        if let Some(v) = req.deduct_injected_tokens {
+            next.deduct_injected_tokens = v;
+        }
+        if let Some(v) = req.builtin_rules_enabled {
+            next.builtin_rules_enabled = v;
+        }
+        if let Some(rules) = req.rules {
+            if rules.len() > 50 {
+                return Err(AdminServiceError::InvalidCredential(
+                    "自定义替换规则数量不能超过 50 条".to_string(),
+                ));
+            }
+            for rule in &rules {
+                crate::anthropic::identity_shield::validate_rule_config(rule)
+                    .map_err(AdminServiceError::InvalidCredential)?;
+            }
+            next.rules = rules;
+        }
+        if let Some(pr_req) = req.probe_router {
+            if let Some(enabled) = pr_req.enabled {
+                next.probe_router.enabled = enabled;
+            }
+            if let Some(base_url) = pr_req.base_url {
+                next.probe_router.base_url = base_url.trim().to_string();
+            }
+            if pr_req.clear_api_key.unwrap_or(false) {
+                next.probe_router.api_key.clear();
+            } else if let Some(api_key) = pr_req.api_key {
+                let trimmed = api_key.trim();
+                if !trimmed.is_empty() {
+                    next.probe_router.api_key = trimmed.to_string();
+                }
+            }
+            if let Some(auth_type) = pr_req.auth_type {
+                next.probe_router.auth_type = auth_type;
+            }
+            if let Some(timeout_secs) = pr_req.timeout_secs {
+                next.probe_router.timeout_secs = timeout_secs;
+            }
+            if let Some(model_map) = pr_req.model_map {
+                next.probe_router.model_map = model_map
+                    .into_iter()
+                    .filter_map(|(k, v)| {
+                        let kt = k.trim().to_string();
+                        let vt = v.trim().to_string();
+                        (!kt.is_empty() && !vt.is_empty()).then_some((kt, vt))
+                    })
+                    .collect();
+            }
+        }
+        next.probe_router
+            .validate()
+            .map_err(AdminServiceError::InvalidCredential)?;
+
+        self.token_manager
+            .set_identity_shield_config(next)
+            .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
+
+        Ok(self.get_identity_shield_config())
     }
 
     /// 获取会话粘性路由配置与运行时统计

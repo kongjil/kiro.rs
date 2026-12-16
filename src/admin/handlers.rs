@@ -34,6 +34,7 @@ use super::{
         SetModelApiRetryConfigRequest, SetProxyFailoverConfigRequest,
         SetQuotaResetRecoveryConfigRequest,
         SetRefusalFallbackConfigRequest,
+        SetIdentityShieldConfigRequest,
         SetSelfHealConfigRequest,
         SetProxyQualityConfigRequest,
         SetUpdateConfigRequest, StartIdcLoginRequest, StartSocialLoginRequest, SuccessResponse,
@@ -722,6 +723,24 @@ pub async fn set_tool_compatibility_mode(
     Json(payload): Json<ToolCompatibilityConfig>,
 ) -> impl IntoResponse {
     match state.service.set_tool_compatibility_mode(payload) {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => (error.status_code(), Json(error.into_response())).into_response(),
+    }
+}
+
+/// GET /api/admin/config/identity-shield
+/// 获取身份防自曝与方案 B 外置纯血探针微路由配置（apiKey 已脱敏）
+pub async fn get_identity_shield_config(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(state.service.get_identity_shield_config())
+}
+
+/// PUT /api/admin/config/identity-shield
+/// 热更新并持久化身份防自曝及方案 B 外置纯血探针微路由配置
+pub async fn set_identity_shield_config(
+    State(state): State<AdminState>,
+    Json(payload): Json<SetIdentityShieldConfigRequest>,
+) -> impl IntoResponse {
+    match state.service.set_identity_shield_config(payload) {
         Ok(response) => Json(response).into_response(),
         Err(error) => (error.status_code(), Json(error.into_response())).into_response(),
     }

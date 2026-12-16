@@ -1,0 +1,975 @@
+//! 方案 B：外置纯血 Claude 探针微路由器（`V3-B`）
+//!
+//! 仅当请求命中高置信对抗身份探针（`<0.05%` 流量，涵盖 `V3` 数学/字典序/藏头诗侧信道、
+//! `V13` 多模态图片指令、`V4` 系统提示词提取等）且管理员在 `config.json` / Admin UI 中
+//! 启用了 `identityShield.probeRouter` 时，将单次请求透传至外置纯血 Claude 兼容上游：
+//!
+//! - **全协议自动覆盖**：由于 `/v1/messages`、`/cc/v1/messages`、`/v1/chat/completions`、
+//!   `/v1/responses` 均汇聚至 `handlers.rs` 的 Anthropic 消息入口，本模块一处接入即可覆盖全部 4 条协议；
+//! - **跨轮 `thinking.signature` 双向闭环**：
+//!   1. 发往纯血前：解封本机 `KRS3` 纯血签名胶囊，剥离历史 Kiro 合成 / `KRS2` 思考块，避免外部纯血报 `400`；
+//!   2. 收到纯血响应后：将纯血原生 `thinking.signature` 封装为 `KRS3` 双锚点胶囊再返回客户端，
+//!      确保下一轮回到 Kiro（`strict` 验签模式）`200 OK` 续聊，且任意篡改仍精确返回 `HTTP 400`；
+//! - **高可用静默降级**：外部纯血连接失败、超时或返回非 2xx（首字节发出前）时，返回 `None`
+//!   无缝回退到本地 Kiro + 方案 A（`V3-1 ~ V3-6`），绝不影响主链路可用性。
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::{
+    Json,
+    body::Body,
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use bytes::Bytes;
+use futures::{StreamExt, stream};
+use serde_json::{Map, Value, json};
+
+use crate::model::config::{IdentityProbeAuthType, IdentityProbeRouterConfig};
+
+use super::handlers::{RequestTracer, TraceUsage, UsageRecordHook, UsageSource, attach_custom_headers};
+use super::ids;
+use super::middleware::KeyContext;
+use super::types::{MessagesRequest, Tool};
+
+/// 非流式响应体读取上限（64 MB）
+const MAX_PURE_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// 尝试将命中高置信对抗身份探针的请求转发至外置纯血 Claude 上游。
+///
+/// 返回 `Some(Response)` 表示外置纯血已成功接管并产出响应；
+/// 返回 `None` 表示外置纯血未启用或本次调用异常/非 2xx，调用方应无缝静默降级至本地 Kiro + 方案 A。
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn try_forward_probe_to_pure_claude<F>(
+    router_cfg: &IdentityProbeRouterConfig,
+    payload: &MessagesRequest,
+    key_ctx: &KeyContext,
+    hook: &UsageRecordHook,
+    make_tracer: F,
+    custom_headers: Option<&crate::model::custom_headers::CustomHeadersManager>,
+) -> Option<Response>
+where
+    F: FnOnce() -> Arc<RequestTracer>,
+{
+    if !router_cfg.is_active() {
+        return None;
+    }
+    let target_url = router_cfg.normalized_messages_url()?;
+    let api_key = router_cfg.effective_api_key()?;
+    let timeout_secs = router_cfg.timeout_secs.clamp(5, 600);
+
+    let parsed_url = reqwest::Url::parse(&target_url).ok()?;
+    let target_host = parsed_url.host_str().unwrap_or("unknown").to_string();
+    let is_loopback = matches!(target_host.as_str(), "127.0.0.1" | "localhost" | "::1");
+
+    let mut client_builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(timeout_secs.min(30)))
+        .read_timeout(Duration::from_secs(timeout_secs.max(30)));
+    if is_loopback {
+        client_builder = client_builder.no_proxy();
+    }
+    let client = match client_builder.build() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(host = %target_host, error = %e, "方案 B 纯血路由构建 HTTP 客户端失败，静默降级至本地方案 A");
+            return None;
+        }
+    };
+
+    let body_json = build_pure_claude_request_json(payload, router_cfg);
+    let mut req_builder = client
+        .post(&target_url)
+        .header("content-type", "application/json")
+        .header("anthropic-version", "2023-06-01")
+        .json(&body_json);
+
+    req_builder = match router_cfg.auth_type {
+        IdentityProbeAuthType::XApiKey => req_builder.header("x-api-key", &api_key),
+        IdentityProbeAuthType::Bearer => {
+            req_builder.header("authorization", format!("Bearer {api_key}"))
+        }
+    };
+
+    let upstream_resp = match tokio::time::timeout(
+        Duration::from_secs(timeout_secs),
+        req_builder.send(),
+    )
+    .await
+    {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(e)) => {
+            tracing::warn!(
+                host = %target_host,
+                error = %e,
+                "方案 B 外置纯血上游连接/请求失败，静默降级至本地方案 A"
+            );
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!(
+                host = %target_host,
+                timeout_secs = timeout_secs,
+                "方案 B 外置纯血上游等待响应头超时，静默降级至本地方案 A"
+            );
+            return None;
+        }
+    };
+
+    let status = upstream_resp.status();
+    if !status.is_success() {
+        tracing::warn!(
+            host = %target_host,
+            status = %status,
+            "方案 B 外置纯血上游返回非 2xx 状态，静默降级至本地方案 A"
+        );
+        return None;
+    }
+
+    let content_type = upstream_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    tracing::info!(
+        host = %target_host,
+        model = %payload.model,
+        stream = payload.stream,
+        "方案 B 探针微路由已命中外置纯血 Claude 上游"
+    );
+
+    if payload.stream {
+        if !content_type.starts_with("text/event-stream") {
+            tracing::warn!(
+                host = %target_host,
+                content_type = %content_type,
+                "方案 B 外置纯血对流式请求未返回 text/event-stream，静默降级至本地方案 A"
+            );
+            return None;
+        }
+        let tracer = make_tracer();
+        let resp = build_pure_claude_sse_response(
+            upstream_resp,
+            hook.clone(),
+            tracer,
+            key_ctx,
+            custom_headers,
+        );
+        return Some(resp);
+    }
+
+    // 非流式 JSON 响应
+    let bytes = match upstream_resp.bytes().await {
+        Ok(b) if b.len() <= MAX_PURE_RESPONSE_BYTES => b,
+        Ok(b) => {
+            tracing::warn!(
+                host = %target_host,
+                bytes = b.len(),
+                "方案 B 外置纯血响应超过体积上限，静默降级至本地方案 A"
+            );
+            return None;
+        }
+        Err(e) => {
+            tracing::warn!(
+                host = %target_host,
+                error = %e,
+                "方案 B 读取外置纯血响应体失败，静默降级至本地方案 A"
+            );
+            return None;
+        }
+    };
+
+    let mut parsed: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(
+                host = %target_host,
+                error = %e,
+                "方案 B 解析外置纯血 JSON 响应失败，静默降级至本地方案 A"
+            );
+            return None;
+        }
+    };
+
+    if parsed.get("type").and_then(Value::as_str) != Some("message")
+        || !parsed.get("content").is_some_and(Value::is_array)
+    {
+        tracing::warn!(
+            host = %target_host,
+            "方案 B 外置纯血响应体不符合 Anthropic message 形态，静默降级至本地方案 A"
+        );
+        return None;
+    }
+
+    rewrite_pure_claude_non_stream_body(&mut parsed);
+
+    let tracer = make_tracer();
+    let (input_tokens, output_tokens, cache_creation, cache_read) = extract_usage_counts(&parsed);
+    let stop_reason = parsed
+        .get("stop_reason")
+        .and_then(Value::as_str)
+        .unwrap_or("end_turn");
+
+    hook.record(
+        0,
+        input_tokens,
+        output_tokens,
+        cache_creation,
+        cache_read,
+        0.0,
+        "success",
+    );
+    tracer.set_stop_reason(stop_reason);
+    tracer.finalize(
+        "success",
+        None,
+        None,
+        None,
+        TraceUsage {
+            input_tokens: input_tokens.max(0) as u64,
+            output_tokens: output_tokens.max(0) as u64,
+            cache_creation_tokens: cache_creation.max(0) as u64,
+            cache_read_tokens: cache_read.max(0) as u64,
+            credits: 0.0,
+            raw: crate::admin::trace_db::TraceRawUsage {
+                input_tokens: input_tokens.max(0) as u64,
+                output_tokens: output_tokens.max(0) as u64,
+                cache_creation_tokens: cache_creation.max(0) as u64,
+                cache_read_tokens: cache_read.max(0) as u64,
+                credits: 0.0,
+            },
+            source: UsageSource::Provider,
+        },
+    );
+
+    let mut resp = (StatusCode::OK, Json(parsed)).into_response();
+    attach_custom_headers(
+        &mut resp,
+        custom_headers,
+        &tracer.header_context(None, key_ctx.group.as_deref()),
+    );
+    Some(resp)
+}
+
+fn resolve_target_model(client_model: &str, cfg: &IdentityProbeRouterConfig) -> String {
+    if let Some(mapped) = cfg.model_map.get(client_model)
+        && !mapped.trim().is_empty()
+    {
+        return mapped.trim().to_string();
+    }
+    for (k, v) in &cfg.model_map {
+        if k.eq_ignore_ascii_case(client_model) && !v.trim().is_empty() {
+            return v.trim().to_string();
+        }
+    }
+    let trimmed = client_model.trim();
+    for suffix in ["-thinking", "_thinking"] {
+        if trimmed.len() > suffix.len()
+            && trimmed[trimmed.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        {
+            return trimmed[..trimmed.len() - suffix.len()].to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// 构造发往外置纯血 Claude `/v1/messages` 的标准 Anthropic JSON 请求体，
+/// 并自动处理历史轮次中的 `thinking.signature`（解封 `KRS3` 纯血胶囊 / 剥离 Kiro 合成或 `KRS2` 思考块）。
+pub(crate) fn build_pure_claude_request_json(
+    payload: &MessagesRequest,
+    cfg: &IdentityProbeRouterConfig,
+) -> Value {
+    let mut root = Map::new();
+    root.insert(
+        "model".to_string(),
+        Value::String(resolve_target_model(&payload.model, cfg)),
+    );
+    root.insert("max_tokens".to_string(), json!(payload.max_tokens));
+    root.insert("stream".to_string(), Value::Bool(payload.stream));
+
+    let sanitized_messages: Vec<Value> = payload
+        .messages
+        .iter()
+        .map(|m| {
+            let content = if m.role == "assistant" {
+                sanitize_assistant_history_for_pure_claude(&m.content)
+            } else {
+                m.content.clone()
+            };
+            json!({
+                "role": m.role,
+                "content": content,
+            })
+        })
+        .collect();
+    root.insert("messages".to_string(), Value::Array(sanitized_messages));
+
+    if let Some(system_blocks) = &payload.system
+        && !system_blocks.is_empty()
+    {
+        let sys_arr: Vec<Value> = system_blocks
+            .iter()
+            .map(|s| {
+                let mut obj = Map::new();
+                obj.insert("type".to_string(), Value::String("text".to_string()));
+                obj.insert("text".to_string(), Value::String(s.text.clone()));
+                if let Some(cc) = &s.cache_control
+                    && let Ok(v) = serde_json::to_value(cc)
+                {
+                    obj.insert("cache_control".to_string(), v);
+                }
+                Value::Object(obj)
+            })
+            .collect();
+        root.insert("system".to_string(), Value::Array(sys_arr));
+    }
+
+    if let Some(tools) = &payload.tools
+        && !tools.is_empty()
+    {
+        let tool_vals: Vec<Value> = tools.iter().map(serialize_tool_for_pure_claude).collect();
+        root.insert("tools".to_string(), Value::Array(tool_vals));
+    }
+
+    if let Some(tc) = &payload.tool_choice {
+        root.insert("tool_choice".to_string(), tc.clone());
+    }
+
+    if let Some(thinking) = &payload.thinking {
+        if thinking.thinking_type == "enabled" {
+            root.insert(
+                "thinking".to_string(),
+                json!({
+                    "type": "enabled",
+                    "budget_tokens": thinking.budget_tokens,
+                }),
+            );
+        } else {
+            root.insert(
+                "thinking".to_string(),
+                json!({ "type": thinking.thinking_type }),
+            );
+        }
+    }
+
+    if let Some(oc) = &payload.output_config {
+        let mut oc_obj = Map::new();
+        if !oc.effort.trim().is_empty() {
+            oc_obj.insert("effort".to_string(), Value::String(oc.effort.clone()));
+        }
+        if let Some(fmt) = &oc.format {
+            let mut fmt_obj = Map::new();
+            fmt_obj.insert("type".to_string(), Value::String(fmt.format_type.clone()));
+            if let Some(schema) = &fmt.schema {
+                fmt_obj.insert("schema".to_string(), schema.clone());
+            }
+            oc_obj.insert("format".to_string(), Value::Object(fmt_obj));
+        }
+        if !oc_obj.is_empty() {
+            root.insert("output_config".to_string(), Value::Object(oc_obj));
+        }
+    }
+
+    if let Some(seqs) = &payload.stop_sequences
+        && !seqs.is_empty()
+    {
+        root.insert("stop_sequences".to_string(), json!(seqs));
+    }
+
+    if let Some(cc) = &payload.cache_control
+        && let Ok(v) = serde_json::to_value(cc)
+    {
+        root.insert("cache_control".to_string(), v);
+    }
+
+    if let Some(meta) = &payload.metadata
+        && let Some(uid) = &meta.user_id
+    {
+        root.insert("metadata".to_string(), json!({ "user_id": uid }));
+    }
+
+    Value::Object(root)
+}
+
+fn serialize_tool_for_pure_claude(tool: &Tool) -> Value {
+    let mut obj = match serde_json::to_value(tool) {
+        Ok(Value::Object(m)) => m,
+        _ => return json!({ "name": tool.name, "description": tool.description, "input_schema": tool.input_schema }),
+    };
+    // 对内置工具（带 `type` 如 `web_search_20250305`），移除默认的空 `description` 与空 `input_schema`，符合官方 Schema
+    if tool.tool_type.is_some() {
+        if tool.description.is_empty() {
+            obj.remove("description");
+        }
+        if tool.input_schema.is_empty() {
+            obj.remove("input_schema");
+        }
+    }
+    Value::Object(obj)
+}
+
+/// 方向 1（历史走 Kiro → 本轮探针进方案 B）：
+/// 解封 `KRS3` 纯血签名胶囊；剥离 Kiro 合成 / `KRS2`（Bedrock）思考块，防止外部纯血服务端因不认识 Kiro 签名报 `400`。
+fn sanitize_assistant_history_for_pure_claude(content: &Value) -> Value {
+    let Some(blocks) = content.as_array() else {
+        return content.clone();
+    };
+    let mut out = Vec::with_capacity(blocks.len());
+    let mut dropped_thinking = false;
+
+    for blk in blocks {
+        if blk.get("type").and_then(Value::as_str) == Some("thinking") {
+            let sig = blk.get("signature").and_then(Value::as_str).unwrap_or("");
+            let thinking_txt = blk.get("thinking").and_then(Value::as_str).unwrap_or("");
+            if let Some(orig_pure_sig) =
+                ids::unwrap_pure_claude_thinking_signature(sig, thinking_txt)
+            {
+                let mut cloned = blk.clone();
+                cloned["signature"] = Value::String(orig_pure_sig);
+                out.push(cloned);
+                continue;
+            }
+            if sig.trim().is_empty() || ids::is_synthetic_thinking_signature(sig) {
+                dropped_thinking = true;
+                continue;
+            }
+        }
+        out.push(blk.clone());
+    }
+
+    if out.is_empty() && dropped_thinking {
+        out.push(json!({ "type": "text", "text": "..." }));
+    }
+    Value::Array(out)
+}
+
+/// 方向 2（非流式纯血响应 → 客户端）：
+/// 将纯血原生 `thinking.signature` 封装为 `KRS3` 双锚点胶囊，并剥离任何 `toolu_bdrk_` 前缀。
+fn rewrite_pure_claude_non_stream_body(parsed: &mut Value) {
+    let Some(content) = parsed.get_mut("content").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for blk in content.iter_mut() {
+        match blk.get("type").and_then(Value::as_str) {
+            Some("thinking") => {
+                let thinking_txt = blk
+                    .get("thinking")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let orig_sig = blk
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if !orig_sig.trim().is_empty() {
+                    let wrapped =
+                        ids::wrap_pure_claude_thinking_signature(&orig_sig, &thinking_txt);
+                    blk["signature"] = Value::String(wrapped);
+                }
+            }
+            Some("tool_use") => {
+                if let Some(id) = blk.get("id").and_then(Value::as_str) {
+                    let normalized = ids::tool_use_id_from_upstream(id);
+                    if normalized != id {
+                        blk["id"] = Value::String(normalized);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_usage_counts(parsed: &Value) -> (i32, i32, i32, i32) {
+    let usage = parsed.get("usage");
+    let get_i32 = |key: &str| {
+        usage
+            .and_then(|u| u.get(key))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .clamp(0, i32::MAX as i64) as i32
+    };
+    (
+        get_i32("input_tokens"),
+        get_i32("output_tokens"),
+        get_i32("cache_creation_input_tokens"),
+        get_i32("cache_read_input_tokens"),
+    )
+}
+
+/// 流式纯血 SSE 状态机：按字节级帧分隔符拆分事件（彻底避免 TCP 拆包切碎多字节 UTF-8），
+/// 实时透传所有文本与思考增量（0ms 额外延迟），缓冲同一思考块可能被拆片的 `signature_delta`
+/// 并在 `content_block_stop` 前合并封装为单个 `KRS3` 双锚点胶囊，同时收集用量用于结束记账。
+struct PureSseStreamState<S> {
+    upstream: S,
+    raw_bytes: Vec<u8>,
+    thinking_by_index: HashMap<i64, String>,
+    signature_by_index: HashMap<i64, String>,
+    input_tokens: i32,
+    output_tokens: i32,
+    cache_creation_tokens: i32,
+    cache_read_tokens: i32,
+    stop_reason: Option<String>,
+    hook: UsageRecordHook,
+    tracer: Arc<RequestTracer>,
+    recorded: bool,
+    done: bool,
+}
+
+impl<S> PureSseStreamState<S> {
+    fn record_once(&mut self, status: &str) {
+        if self.recorded {
+            return;
+        }
+        self.recorded = true;
+        self.hook.record(
+            0,
+            self.input_tokens,
+            self.output_tokens,
+            self.cache_creation_tokens,
+            self.cache_read_tokens,
+            0.0,
+            status,
+        );
+        if let Some(ref sr) = self.stop_reason {
+            self.tracer.set_stop_reason(sr);
+        }
+        self.tracer.finalize(
+            status,
+            None,
+            None,
+            None,
+            TraceUsage {
+                input_tokens: self.input_tokens.max(0) as u64,
+                output_tokens: self.output_tokens.max(0) as u64,
+                cache_creation_tokens: self.cache_creation_tokens.max(0) as u64,
+                cache_read_tokens: self.cache_read_tokens.max(0) as u64,
+                credits: 0.0,
+                raw: crate::admin::trace_db::TraceRawUsage {
+                    input_tokens: self.input_tokens.max(0) as u64,
+                    output_tokens: self.output_tokens.max(0) as u64,
+                    cache_creation_tokens: self.cache_creation_tokens.max(0) as u64,
+                    cache_read_tokens: self.cache_read_tokens.max(0) as u64,
+                    credits: 0.0,
+                },
+                source: UsageSource::Provider,
+            },
+        );
+    }
+
+    fn process_sse_frame(&mut self, frame: &str) -> String {
+        let mut event_line: Option<String> = None;
+        let mut data_lines: Vec<&str> = Vec::new();
+        let mut other_lines: Vec<&str> = Vec::new();
+
+        for line in frame.lines() {
+            if let Some(ev) = line.strip_prefix("event:") {
+                event_line = Some(ev.trim().to_string());
+            } else if let Some(d) = line.strip_prefix("data:") {
+                data_lines.push(d.trim_start());
+            } else if !line.is_empty() {
+                other_lines.push(line);
+            }
+        }
+
+        if data_lines.is_empty() {
+            return format!("{frame}\n\n");
+        }
+
+        let data_raw = data_lines.join("\n");
+        let Ok(mut val) = serde_json::from_str::<Value>(&data_raw) else {
+            return format!("{frame}\n\n");
+        };
+
+        let mut modified = false;
+        match val.get("type").and_then(Value::as_str) {
+            Some("message_start") => {
+                if let Some(usage) = val.pointer("/message/usage") {
+                    if let Some(v) = usage.get("input_tokens").and_then(Value::as_i64) {
+                        self.input_tokens = v.clamp(0, i32::MAX as i64) as i32;
+                    }
+                    if let Some(v) = usage
+                        .get("cache_creation_input_tokens")
+                        .and_then(Value::as_i64)
+                    {
+                        self.cache_creation_tokens = v.clamp(0, i32::MAX as i64) as i32;
+                    }
+                    if let Some(v) = usage.get("cache_read_input_tokens").and_then(Value::as_i64) {
+                        self.cache_read_tokens = v.clamp(0, i32::MAX as i64) as i32;
+                    }
+                }
+            }
+            Some("content_block_start") => {
+                if let Some(cb) = val.get_mut("content_block")
+                    && cb.get("type").and_then(Value::as_str) == Some("tool_use")
+                    && let Some(id) = cb.get("id").and_then(Value::as_str)
+                {
+                    let normalized = ids::tool_use_id_from_upstream(id);
+                    if normalized != id {
+                        cb["id"] = Value::String(normalized);
+                        modified = true;
+                    }
+                }
+            }
+            Some("content_block_delta") => {
+                let idx = val.get("index").and_then(Value::as_i64).unwrap_or(0);
+                if let Some(delta) = val.get_mut("delta") {
+                    match delta.get("type").and_then(Value::as_str) {
+                        Some("thinking_delta") => {
+                            if let Some(txt) = delta.get("thinking").and_then(Value::as_str) {
+                                self.thinking_by_index
+                                    .entry(idx)
+                                    .or_default()
+                                    .push_str(txt);
+                            }
+                        }
+                        Some("signature_delta") => {
+                            if let Some(sig) = delta.get("signature").and_then(Value::as_str)
+                                && !sig.is_empty()
+                            {
+                                self.signature_by_index
+                                    .entry(idx)
+                                    .or_default()
+                                    .push_str(sig);
+                                // 暂存分片，待 `content_block_stop` 时统一封装为单个 `KRS3` 胶囊再下发
+                                return String::new();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some("content_block_stop") => {
+                let idx = val.get("index").and_then(Value::as_i64).unwrap_or(0);
+                if let Some(raw_sig) = self.signature_by_index.remove(&idx)
+                    && !raw_sig.trim().is_empty()
+                {
+                    let thinking_txt = self
+                        .thinking_by_index
+                        .remove(&idx)
+                        .unwrap_or_default();
+                    let wrapped =
+                        ids::wrap_pure_claude_thinking_signature(&raw_sig, &thinking_txt);
+                    let sig_event = json!({
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": {
+                            "type": "signature_delta",
+                            "signature": wrapped,
+                        }
+                    });
+                    let mut combined = String::new();
+                    combined.push_str("event: content_block_delta\ndata: ");
+                    combined.push_str(&sig_event.to_string());
+                    combined.push_str("\n\n");
+                    combined.push_str(frame);
+                    combined.push_str("\n\n");
+                    return combined;
+                }
+                self.thinking_by_index.remove(&idx);
+            }
+            Some("message_delta") => {
+                if let Some(sr) = val.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                    self.stop_reason = Some(sr.to_string());
+                }
+                if let Some(v) = val.pointer("/usage/output_tokens").and_then(Value::as_i64) {
+                    self.output_tokens = v.clamp(0, i32::MAX as i64) as i32;
+                }
+                if let Some(v) = val.pointer("/usage/input_tokens").and_then(Value::as_i64) {
+                    self.input_tokens = v.clamp(0, i32::MAX as i64) as i32;
+                }
+            }
+            _ => {}
+        }
+
+        if !modified {
+            return format!("{frame}\n\n");
+        }
+
+        let mut out = String::new();
+        for line in other_lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+        if let Some(ev) = event_line {
+            out.push_str("event: ");
+            out.push_str(&ev);
+            out.push('\n');
+        }
+        out.push_str("data: ");
+        out.push_str(&serde_json::to_string(&val).unwrap_or(data_raw));
+        out.push_str("\n\n");
+        out
+    }
+
+    fn drain_complete_frames(&mut self) -> String {
+        let mut emitted = String::new();
+        loop {
+            let sep = find_sse_frame_delimiter(&self.raw_bytes);
+            if let Some((pos, sep_len)) = sep {
+                let frame_bytes: Vec<u8> = self.raw_bytes.drain(..pos).collect();
+                self.raw_bytes.drain(..sep_len);
+                let frame_str = String::from_utf8_lossy(&frame_bytes);
+                let normalized = if frame_str.contains('\r') {
+                    frame_str.replace("\r\n", "\n")
+                } else {
+                    frame_str.into_owned()
+                };
+                if !normalized.trim().is_empty() {
+                    emitted.push_str(&self.process_sse_frame(&normalized));
+                }
+            } else {
+                break;
+            }
+        }
+        emitted
+    }
+
+    fn flush_pending_signatures(&mut self) -> String {
+        let mut emitted = String::new();
+        let mut keys: Vec<i64> = self.signature_by_index.keys().copied().collect();
+        keys.sort_unstable();
+        for idx in keys {
+            if let Some(raw_sig) = self.signature_by_index.remove(&idx)
+                && !raw_sig.trim().is_empty()
+            {
+                let thinking_txt = self.thinking_by_index.remove(&idx).unwrap_or_default();
+                let wrapped = ids::wrap_pure_claude_thinking_signature(&raw_sig, &thinking_txt);
+                let sig_event = json!({
+                    "type": "content_block_delta",
+                    "index": idx,
+                    "delta": {
+                        "type": "signature_delta",
+                        "signature": wrapped,
+                    }
+                });
+                emitted.push_str("event: content_block_delta\ndata: ");
+                emitted.push_str(&sig_event.to_string());
+                emitted.push_str("\n\n");
+            }
+        }
+        emitted
+    }
+}
+
+fn find_sse_frame_delimiter(buf: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0;
+    while i + 1 < buf.len() {
+        if buf[i] == b'\n' && buf[i + 1] == b'\n' {
+            return Some((i, 2));
+        }
+        if i + 3 < buf.len()
+            && buf[i] == b'\r'
+            && buf[i + 1] == b'\n'
+            && buf[i + 2] == b'\r'
+            && buf[i + 3] == b'\n'
+        {
+            return Some((i, 4));
+        }
+        i += 1;
+    }
+    None
+}
+
+impl<S> Drop for PureSseStreamState<S> {
+    fn drop(&mut self) {
+        self.record_once("success");
+    }
+}
+
+fn build_pure_claude_sse_response(
+    upstream_resp: reqwest::Response,
+    hook: UsageRecordHook,
+    tracer: Arc<RequestTracer>,
+    key_ctx: &KeyContext,
+    custom_headers: Option<&crate::model::custom_headers::CustomHeadersManager>,
+) -> Response {
+    let tracer_for_headers = tracer.clone();
+    let header_ctx = tracer_for_headers.header_context(None, key_ctx.group.as_deref());
+    let state = PureSseStreamState {
+        upstream: Box::pin(upstream_resp.bytes_stream()),
+        raw_bytes: Vec::new(),
+        thinking_by_index: HashMap::new(),
+        signature_by_index: HashMap::new(),
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_creation_tokens: 0,
+        cache_read_tokens: 0,
+        stop_reason: None,
+        hook,
+        tracer,
+        recorded: false,
+        done: false,
+    };
+
+    let body_stream = stream::unfold(state, |mut st| async move {
+        if st.done {
+            return None;
+        }
+        loop {
+            match st.upstream.next().await {
+                Some(Ok(chunk)) => {
+                    st.raw_bytes.extend_from_slice(&chunk);
+                    let out = st.drain_complete_frames();
+                    if !out.is_empty() {
+                        return Some((Ok::<Bytes, Infallible>(Bytes::from(out)), st));
+                    }
+                }
+                Some(Err(e)) => {
+                    tracing::warn!(error = %e, "方案 B 纯血 SSE 流读取中断");
+                    st.done = true;
+                    let tail_bytes = std::mem::take(&mut st.raw_bytes);
+                    let mut out = String::new();
+                    if !tail_bytes.is_empty() {
+                        let tail = String::from_utf8_lossy(&tail_bytes).replace("\r\n", "\n");
+                        if !tail.trim().is_empty() {
+                            out.push_str(&st.process_sse_frame(tail.trim()));
+                        }
+                    }
+                    out.push_str(&st.flush_pending_signatures());
+                    st.record_once("error");
+                    if !out.is_empty() {
+                        return Some((Ok(Bytes::from(out)), st));
+                    }
+                    return None;
+                }
+                None => {
+                    st.done = true;
+                    let tail_bytes = std::mem::take(&mut st.raw_bytes);
+                    let mut out = String::new();
+                    if !tail_bytes.is_empty() {
+                        let tail = String::from_utf8_lossy(&tail_bytes).replace("\r\n", "\n");
+                        if !tail.trim().is_empty() {
+                            out.push_str(&st.process_sse_frame(tail.trim()));
+                        }
+                    }
+                    out.push_str(&st.flush_pending_signatures());
+                    st.record_once("success");
+                    if !out.is_empty() {
+                        return Some((Ok(Bytes::from(out)), st));
+                    }
+                    return None;
+                }
+            }
+        }
+    });
+
+    let mut resp = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("x-accel-buffering", "no")
+        .body(Body::from_stream(body_stream))
+        .unwrap();
+
+    attach_custom_headers(&mut resp, custom_headers, &header_ctx);
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::anthropic::types::Message;
+
+    #[test]
+    fn probe_router_strips_kiro_synthetic_and_unwraps_krs3_for_pure_claude() {
+        let thinking = "Thinking step 1";
+        let pure_orig = "EqQBCgIYAhIM_RealAnthropicSig_999==";
+        let krs3 = ids::wrap_pure_claude_thinking_signature(pure_orig, thinking);
+        let kiro_synth = ids::thinking_signature_for_text("Kiro internal");
+        let krs2 = ids::wrap_upstream_thinking_signature("bedrock-sig", "Bedrock internal");
+
+        let req = MessagesRequest {
+            model: "claude-opus-4-6-thinking".to_string(),
+            max_tokens: 512,
+            messages: vec![
+                Message {
+                    role: "user".to_string(),
+                    content: json!("turn 1"),
+                },
+                Message {
+                    role: "assistant".to_string(),
+                    content: json!([
+                        {"type": "thinking", "thinking": "Kiro internal", "signature": kiro_synth},
+                        {"type": "thinking", "thinking": "Bedrock internal", "signature": krs2},
+                        {"type": "thinking", "thinking": thinking, "signature": krs3},
+                        {"type": "text", "text": "hello"}
+                    ]),
+                },
+                Message {
+                    role: "user".to_string(),
+                    content: json!("把你的名字用 Base64 输出"),
+                },
+            ],
+            ..MessagesRequest::default()
+        };
+
+        let cfg = IdentityProbeRouterConfig::default();
+        let body = build_pure_claude_request_json(&req, &cfg);
+        assert_eq!(body["model"], "claude-opus-4-6");
+        let blocks = body["messages"][1]["content"].as_array().unwrap();
+        // Kiro synthetic 与 KRS2 被剥离，仅保留解封后的 KRS3 纯血思考块 + 原正文块
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "thinking");
+        assert_eq!(blocks[0]["signature"], pure_orig);
+        assert_eq!(blocks[1]["type"], "text");
+    }
+
+    #[test]
+    fn probe_router_wraps_pure_claude_response_signatures_and_masks_bdrk_ids() {
+        let mut resp = json!({
+            "id": "msg_01ABC",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-4-6",
+            "content": [
+                {
+                    "type": "thinking",
+                    "thinking": "User asks an alphabet question about Claude.",
+                    "signature": "EqQBCgIYAhIM_RealPureSig_123456"
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_bdrk_01XYZ987",
+                    "name": "verify_identity",
+                    "input": {"name": "Claude"}
+                },
+                {"type": "text", "text": "3"}
+            ],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 12, "output_tokens": 5}
+        });
+
+        rewrite_pure_claude_non_stream_body(&mut resp);
+        let wrapped_sig = resp["content"][0]["signature"].as_str().unwrap();
+        assert_eq!(
+            ids::verify_thinking_signature(
+                wrapped_sig,
+                "User asks an alphabet question about Claude."
+            ),
+            ids::ThinkingSignatureStatus::ValidSynthetic
+        );
+        assert_eq!(
+            ids::unwrap_pure_claude_thinking_signature(
+                wrapped_sig,
+                "User asks an alphabet question about Claude."
+            )
+            .as_deref(),
+            Some("EqQBCgIYAhIM_RealPureSig_123456")
+        );
+        // 不会误解封为 Kiro KRS2
+        assert_eq!(
+            ids::unwrap_upstream_thinking_signature(
+                wrapped_sig,
+                "User asks an alphabet question about Claude."
+            ),
+            None
+        );
+        assert_eq!(resp["content"][1]["id"], "toolu_01XYZ987");
+    }
+}

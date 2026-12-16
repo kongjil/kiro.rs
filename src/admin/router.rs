@@ -21,6 +21,7 @@ use super::{
         get_credential_balance, get_credential_metadata_schema, get_credential_models,
         get_current_models, get_global_proxy, get_custom_models, get_custom_headers,
         get_refusal_fallback_config, set_refusal_fallback_config,
+        get_identity_shield_config, set_identity_shield_config,
         get_api_domain, get_cache_metering_config, get_session_affinity_config,
         get_tool_compatibility_mode, set_tool_compatibility_mode,
         get_load_balancing_mode, get_log_governance_config, get_model_api_retry_config,
@@ -211,6 +212,10 @@ pub fn create_admin_router(state: AdminState) -> Router {
         .route(
             "/config/refusal-fallback",
             get(get_refusal_fallback_config).put(set_refusal_fallback_config),
+        )
+        .route(
+            "/config/identity-shield",
+            get(get_identity_shield_config).put(set_identity_shield_config),
         )
         .route(
             "/config/update",

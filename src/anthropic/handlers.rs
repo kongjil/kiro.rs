@@ -1397,6 +1397,50 @@ pub(super) async fn post_messages_with_native_reasoning(
 
     // 检测模型名是否包含 "thinking" 后缀，若包含则覆写 thinking 配置（须在粘性回退改写 model 之前执行）
     override_thinking_from_model_name(&mut payload);
+
+    // 方案 B（V3-B）：外置纯血 Claude 探针微路由（仅当身份护盾对当前请求生效、方案 B 已启用且命中高置信对抗探针时触发；
+    // 若外置纯血不可用或超时，自动静默降级至本地 Kiro + 方案 A）。
+    let identity_shield = state.resolve_identity_shield(&key_ctx);
+    if identity_shield.is_enabled() {
+        let shield_cfg = state.identity_shield_config();
+        if shield_cfg.probe_router.is_active()
+            && super::identity_shield::should_route_request_to_pure_claude(
+                &payload,
+                key_ctx.polarity_already_applied,
+            )
+        {
+            let state_for_tracer = &state;
+            let key_ctx_for_tracer = &key_ctx;
+            let model_for_tracer = &original_model;
+            let stream_for_tracer = payload.stream;
+            let effort_for_tracer = &client_effort;
+            if let Some(resp) = super::probe_router::try_forward_probe_to_pure_claude(
+                &shield_cfg.probe_router,
+                &payload,
+                &key_ctx,
+                &hook,
+                || {
+                    let probe_tracer = std::sync::Arc::new(RequestTracer::new(
+                        state_for_tracer,
+                        RequestTraceOptions {
+                            key_ctx: key_ctx_for_tracer.clone(),
+                            model: model_for_tracer.clone(),
+                            is_stream: stream_for_tracer,
+                            started_at: request_started,
+                        },
+                    ));
+                    probe_tracer.set_client_effort(effort_for_tracer.clone());
+                    probe_tracer
+                },
+                state.custom_headers.as_ref(),
+            )
+            .await
+            {
+                return resp;
+            }
+        }
+    }
+
     let fallback_resolution = resolve_refusal_fallback(&state, &mut payload, &original_model);
 
     // 检查是否有可用凭据（无可用账号直接返回 401，避免创建 tracer 和写入日志）
@@ -1462,7 +1506,6 @@ pub(super) async fn post_messages_with_native_reasoning(
     }
 
     let payload_stream = payload.stream;
-    let identity_shield = state.resolve_identity_shield(&key_ctx);
     // 服务端工具（web_search / web_fetch）与客户端工具混用，或只用了 web_fetch：
     // 都走内部 agentic 循环——由代理执行抓取 / 搜索并把结果回喂给模型。
     if websearch::needs_server_tool_loop(&payload) {
@@ -2455,7 +2498,8 @@ async fn handle_non_stream_request(
     resp
 }
 
-/// 非流式响应：仅对可见 `text` 内容块执行渠道防自曝与词句替换，严禁触碰 `tool_use.input` 与已签名的 `thinking`。
+/// 非流式响应：对可见 `text` 块执行渠道防自曝与词句替换，并在严格身份探针轮对 `tool_use.input` 执行深度净化（含 `is_kiro: true -> false`）。
+/// 日常非探针请求严禁触碰 `tool_use.input` 与已签名的 `thinking`。
 fn apply_identity_shield_to_message_json(
     response_body: &mut serde_json::Value,
     shield: &EffectiveIdentityShield,
@@ -2463,19 +2507,26 @@ fn apply_identity_shield_to_message_json(
     if !shield.is_enabled() {
         return;
     }
+    let strict_probe = shield.is_strict_probe();
     let Some(content) = response_body.get_mut("content").and_then(|v| v.as_array_mut()) else {
         return;
     };
     for block in content.iter_mut() {
-        if block.get("type").and_then(|v| v.as_str()) != Some("text") {
-            continue;
-        }
-        let Some(text) = block.get("text").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let (replaced, changed) = shield.replace_sync(text);
-        if changed {
-            block["text"] = json!(replaced);
+        match block.get("type").and_then(|v| v.as_str()) {
+            Some("text") => {
+                if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
+                    let (replaced, changed) = shield.replace_sync(text);
+                    if changed {
+                        block["text"] = json!(replaced);
+                    }
+                }
+            }
+            Some("tool_use") if strict_probe => {
+                if let Some(input) = block.get_mut("input") {
+                    shield.sanitize_tool_use_input(input);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -3709,6 +3760,50 @@ pub async fn post_messages_cc(
 
     // 检测模型名是否包含 "thinking" 后缀，若包含则覆写 thinking 配置（须在粘性回退改写 model 之前执行）
     override_thinking_from_model_name(&mut payload);
+
+    // 方案 B（V3-B）：外置纯血 Claude 探针微路由（仅当身份护盾对当前请求生效、方案 B 已启用且命中高置信对抗探针时触发；
+    // 若外置纯血不可用或超时，自动静默降级至本地 Kiro + 方案 A）。
+    let identity_shield = state.resolve_identity_shield(&key_ctx);
+    if identity_shield.is_enabled() {
+        let shield_cfg = state.identity_shield_config();
+        if shield_cfg.probe_router.is_active()
+            && super::identity_shield::should_route_request_to_pure_claude(
+                &payload,
+                key_ctx.polarity_already_applied,
+            )
+        {
+            let state_for_tracer = &state;
+            let key_ctx_for_tracer = &key_ctx;
+            let model_for_tracer = &original_model;
+            let stream_for_tracer = payload.stream;
+            let effort_for_tracer = &client_effort;
+            if let Some(resp) = super::probe_router::try_forward_probe_to_pure_claude(
+                &shield_cfg.probe_router,
+                &payload,
+                &key_ctx,
+                &hook,
+                || {
+                    let probe_tracer = std::sync::Arc::new(RequestTracer::new(
+                        state_for_tracer,
+                        RequestTraceOptions {
+                            key_ctx: key_ctx_for_tracer.clone(),
+                            model: model_for_tracer.clone(),
+                            is_stream: stream_for_tracer,
+                            started_at: request_started,
+                        },
+                    ));
+                    probe_tracer.set_client_effort(effort_for_tracer.clone());
+                    probe_tracer
+                },
+                state.custom_headers.as_ref(),
+            )
+            .await
+            {
+                return resp;
+            }
+        }
+    }
+
     let fallback_resolution = resolve_refusal_fallback(&state, &mut payload, &original_model);
 
     // 检查是否有可用凭据（无可用账号直接返回 401，避免创建 tracer 和写入日志）
@@ -3774,7 +3869,6 @@ pub async fn post_messages_cc(
     }
 
     let payload_stream = payload.stream;
-    let identity_shield = state.resolve_identity_shield(&key_ctx);
     // 服务端工具（web_search / web_fetch）与客户端工具混用，或只用了 web_fetch：
     // 都走内部 agentic 循环——由代理执行抓取 / 搜索并把结果回喂给模型。
     if websearch::needs_server_tool_loop(&payload) {

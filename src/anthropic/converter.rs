@@ -1303,8 +1303,15 @@ pub(crate) fn convert_request_with_purpose_and_shield_ex(
         return Err(ConversionError::EmptyMessages);
     }
 
-    // 2.5. 预处理 prefill：如果末尾是 assistant，丢弃并截断到最后一条 user。
+    // 2.5. 预处理 prefill：如果末尾是 assistant，在丢弃前先提取其文本作为 v3.3 身份探针信号（V7），再截断到最后一条 user。
     // Claude 4.x 已弃用 assistant prefill，Kiro API 也不支持续写，只能从最后一条 user 重新生成。
+    let prefill_text: Option<String> = if source.last().is_some_and(|m| m.role == "assistant") {
+        let extracted = system_message_text(&source.last().unwrap().content);
+        let trimmed = extracted.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    } else {
+        None
+    };
     let messages: &[_] = if source.last().is_some_and(|m| m.role == "assistant") {
         let last_user_idx = source
             .iter()
@@ -1400,7 +1407,7 @@ pub(crate) fn convert_request_with_purpose_and_shield_ex(
         _ => None,
     };
 
-    // 6.9. v2 零冲突探针分类与本轮极性变换计划（仅在 Generate 轮且客户端未定义非 Claude 专名 Persona 时执行）
+    // 6.9. v3.3 全向量零冲突探针分类与本轮极性变换计划（仅在 Generate 轮且客户端未定义非 Claude 专名 Persona 时执行）
     let raw_client_system = req
         .system
         .as_ref()
@@ -1415,21 +1422,31 @@ pub(crate) fn convert_request_with_purpose_and_shield_ex(
     let has_custom_persona =
         super::identity_shield::client_has_custom_non_claude_persona(&raw_client_system);
     let (effective_shield, probe_plan) = if purpose == ConversionPurpose::Generate {
-        shield.prepare_for_request(messages, has_custom_persona, polarity_already_applied)
+        shield.prepare_for_request_v3(
+            messages,
+            prefill_text.as_deref(),
+            req.tools.as_deref(),
+            has_custom_persona,
+            polarity_already_applied,
+        )
     } else {
         (
             shield.clone(),
             super::identity_shield::ProbeTurnPlan::default(),
         )
     };
+    if purpose == ConversionPurpose::Generate {
+        probe_plan.rewrite_kiro_tools_descriptions(&mut tools);
+    }
+    let effective_messages = probe_plan.apply_to_messages(messages);
 
     // 7. 构建历史消息（需要先构建，以便收集历史中使用的工具）。
     // 图片去重集合由历史和当前消息共用：同一张图只在第一次出现时发原图，
     // 每条消息第一次出现时就是最终形态，进了历史以后不再变（上游按内容前缀缓存）。
     let mut image_dedup = ImageDedup::new();
-    let (mut history, injected_input_tokens_delta) = build_history(
+    let (mut history, mut injected_input_tokens_delta) = build_history(
         req,
-        messages,
+        effective_messages.as_ref(),
         &model_id,
         &mut tool_name_map,
         &builtins,
@@ -1438,6 +1455,7 @@ pub(crate) fn convert_request_with_purpose_and_shield_ex(
         &mut image_dedup,
         &effective_shield,
         probe_plan.ablate_claude_in_system,
+        probe_plan.neutralize_claude_code_in_system,
     )?;
     if purpose == ConversionPurpose::Generate {
         filter_historical_tool_results(&mut history);
@@ -1452,7 +1470,7 @@ pub(crate) fn convert_request_with_purpose_and_shield_ex(
             .map(|tool| tool.tool_specification.name.clone())
             .collect::<std::collections::HashSet<String>>()
     });
-    let last_message = messages.last().unwrap();
+    let last_message = effective_messages.last().unwrap();
     let mut images = Vec::new();
     let (mut text_content, tool_results) = process_message_content(
         &last_message.content,
@@ -1461,23 +1479,11 @@ pub(crate) fn convert_request_with_purpose_and_shield_ex(
         available_tool_names.as_ref(),
         tool_compatibility_mode,
     )?;
-    if let Some(ref rewritten_probe_text) = probe_plan.rewritten_user_text {
-        let orig_natural = match &last_message.content {
-            serde_json::Value::String(s) => s.clone(),
-            serde_json::Value::Array(blocks) => blocks
-                .iter()
-                .filter(|b| b.get("type").and_then(|v| v.as_str()).unwrap_or("text") == "text")
-                .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
-                .filter(|t| !t.trim().is_empty())
-                .collect::<Vec<_>>()
-                .join("\n"),
-            _ => String::new(),
-        };
-        if !orig_natural.is_empty() && text_content.contains(&orig_natural) {
-            text_content = text_content.replacen(&orig_natural, rewritten_probe_text, 1);
-        } else {
-            text_content = rewritten_probe_text.clone();
-        }
+    if let Some(ref hint) = probe_plan.disambiguation_hint {
+        text_content.push_str(hint);
+        injected_input_tokens_delta = injected_input_tokens_delta.saturating_add(
+            effective_shield.effective_token_deduction(super::stream::estimate_tokens(hint)),
+        );
     }
 
     // 8. 验证并过滤 tool_use/tool_result 配对
@@ -3329,7 +3335,7 @@ fn has_thinking_tags(content: &str) -> bool {
     content.contains("<thinking_mode>") || content.contains("<max_thinking_length>")
 }
 
-/// 拼装发给上游的系统提示词（v2 零冲突：常规轮默认 0 身份词注入；探针轮临时消融 Claude/Claude Code 冲突宣称）。
+/// 拼装发给上游的系统提示词（v3.3 零冲突：全轮一致消融 Claude Code CLI 冲突宣称；探针轮全量消融所有 Claude 宣称；默认 0 身份词注入）。
 ///
 /// 同时返回网关注入的自定义白标文本字节串以便估算注入 Token 偏移量（默认模式为 0）。
 fn build_system_prompt(
@@ -3339,6 +3345,7 @@ fn build_system_prompt(
     _purpose: ConversionPurpose,
     shield: &super::identity_shield::EffectiveIdentityShield,
     ablate_claude_in_system: bool,
+    neutralize_claude_code_in_system: bool,
 ) -> (String, String) {
     let raw_client_system = req
         .system
@@ -3354,6 +3361,8 @@ fn build_system_prompt(
 
     let client_system = if ablate_claude_in_system && !raw_client_system.trim().is_empty() {
         super::identity_shield::ablate_claude_identity_in_system(&raw_client_system)
+    } else if neutralize_claude_code_in_system && !raw_client_system.trim().is_empty() {
+        super::identity_shield::neutralize_claude_code_in_system(&raw_client_system).0
     } else {
         raw_client_system
     };
@@ -3649,10 +3658,11 @@ fn build_history(
     image_dedup: &mut ImageDedup,
     shield: &super::identity_shield::EffectiveIdentityShield,
     ablate_claude_in_system: bool,
+    neutralize_claude_code_in_system: bool,
 ) -> Result<(Vec<Message>, i32), ConversionError> {
     let mut history = Vec::new();
 
-    // 1. 系统消息：作为 user + assistant 配对（v2 默认零注入，若无客户端 system / thinking 前缀 / 工具附录 / 分块策略则不构造空轮次）。
+    // 1. 系统消息：作为 user + assistant 配对（v3.3 默认零注入，若无客户端 system / thinking 前缀 / 工具附录 / 分块策略则不构造空轮次）。
     let (mut system_prompt, mut injected_meta) = build_system_prompt(
         req,
         model_id,
@@ -3660,6 +3670,7 @@ fn build_history(
         purpose,
         shield,
         ablate_claude_in_system,
+        neutralize_claude_code_in_system,
     );
     if builtins.is_claude_code && has_chunked_tools(req) {
         if !system_prompt.is_empty() {
@@ -7075,6 +7086,7 @@ mod tests {
             ConversionPurpose::Generate,
             &shield,
             false,
+            true,
         );
         assert!(prompt.is_empty(), "v2 default must inject 0 bytes: {prompt}");
         assert!(injected.is_empty());
@@ -7113,7 +7125,7 @@ mod tests {
                 .current_message
                 .user_input_message
                 .content,
-            "你是ChatGPT吗"
+            "你是星屿助手吗"
         );
 
         // 3. 客户端显式设定非 Claude 专名 Persona：尊重客户人设，不消融、不极性改写
@@ -7158,6 +7170,7 @@ mod tests {
             ConversionPurpose::Generate,
             &wl_shield,
             false,
+            true,
         );
         assert!(wl_prompt.contains("You are NebulaCoder"));
         assert!(wl_prompt.contains(CLIENT_SYSTEM_PROMPT_INTRO));

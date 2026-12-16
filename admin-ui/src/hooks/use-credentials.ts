@@ -33,6 +33,8 @@ import {
   setQuotaResetRecoveryConfig,
   getRefusalFallbackConfig,
   setRefusalFallbackConfig,
+  getIdentityShieldConfig,
+  setIdentityShieldConfig,
   getSelfHealConfig,
   setSelfHealConfig,
   getLogGovernanceConfig,
@@ -65,6 +67,7 @@ import type {
   CredentialMetadataSchemaConfig,
   CredentialQueryParams,
   RefusalFallbackConfigPatch,
+  IdentityShieldConfigPatch,
 } from '@/types/api'
 
 // 查询凭据列表（支持分页、搜索、过滤、排序）
@@ -594,6 +597,24 @@ export function useSetUpdateConfig() {
     mutationFn: (req: SetUpdateConfigRequest) => setUpdateConfig(req),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['update-config'] })
+    },
+  })
+}
+
+// 身份防自曝（方案 A）与外置纯血探针微路由（方案 B）配置
+export function useIdentityShieldConfig() {
+  return useQuery({
+    queryKey: ['identity-shield-config'],
+    queryFn: getIdentityShieldConfig,
+  })
+}
+
+export function useSetIdentityShieldConfig() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (patch: IdentityShieldConfigPatch) => setIdentityShieldConfig(patch),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(['identity-shield-config'], updated)
     },
   })
 }

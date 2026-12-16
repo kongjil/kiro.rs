@@ -1444,6 +1444,8 @@ pub struct MultiTokenManager {
     /// 对话 / MCP 上游域名（运行时可修改）
     api_domain: Mutex<ApiDomain>,
     tool_compatibility_mode: Mutex<ToolCompatibilityMode>,
+    /// 身份防自曝与方案 B 纯血探针微路由配置（运行时可热更新并持久化 config.json）
+    identity_shield: RwLock<crate::model::config::IdentityShieldConfig>,
     /// 会话粘性路由：会话 → 上一轮成功凭据 的绑定表（运行时可开关 / 改 TTL）
     session_affinity: SessionAffinity,
     /// 账号级 429 限流故障转移开关（运行时可修改）
@@ -1835,6 +1837,7 @@ impl MultiTokenManager {
         let quota_reset_recovery_enabled = config.quota_reset_recovery_enabled;
         let proxy_auto_rotate_enabled = config.proxy_auto_rotate_enabled;
         let proxy_direct_fallback_enabled = config.proxy_direct_fallback_enabled;
+        let identity_shield = config.identity_shield.clone();
         let manager = Self {
             config,
             proxy: Mutex::new(proxy),
@@ -1854,6 +1857,7 @@ impl MultiTokenManager {
             group_manager: RwLock::new(None),
             api_domain: Mutex::new(api_domain),
             tool_compatibility_mode: Mutex::new(tool_compatibility_mode),
+            identity_shield: RwLock::new(identity_shield),
             session_affinity,
             account_throttle_failover: AtomicBool::new(throttle_failover),
             account_throttle_cooldown_secs: AtomicU64::new(throttle_cooldown_secs),
@@ -5717,9 +5721,30 @@ impl MultiTokenManager {
         }
     }
 
-    /// 获取全局身份防自曝配置快照。
-    pub fn identity_shield_config(&self) -> &crate::model::config::IdentityShieldConfig {
-        &self.config.identity_shield
+    /// 获取全局身份防自曝配置快照（含运行时热更新后的方案 B 探针微路由配置）。
+    pub fn identity_shield_config(&self) -> crate::model::config::IdentityShieldConfig {
+        self.identity_shield.read().clone()
+    }
+
+    /// 热更新并持久化全局身份防自曝及方案 B 纯血探针微路由配置。
+    pub fn set_identity_shield_config(
+        &self,
+        next: crate::model::config::IdentityShieldConfig,
+    ) -> anyhow::Result<crate::model::config::IdentityShieldConfig> {
+        let _update_guard = self.runtime_config_update_lock.lock();
+        if self.config.config_path().is_none() {
+            anyhow::bail!("配置文件路径未知，无法保存身份防自曝配置");
+        }
+        self.update_config_file(|config| config.identity_shield = next.clone())?;
+        *self.identity_shield.write() = next.clone();
+        tracing::info!(
+            enabled = next.enabled,
+            probe_polarity_enabled = next.probe_polarity_enabled,
+            probe_router_enabled = next.probe_router.enabled,
+            probe_router_active = next.probe_router.is_active(),
+            "身份防自曝配置已热更新并持久化"
+        );
+        Ok(next)
     }
 
     /// 解析请求分组 scope 的分组级身份防自曝覆盖（`None` 表示继承全局）。

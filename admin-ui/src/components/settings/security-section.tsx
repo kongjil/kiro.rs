@@ -8,6 +8,7 @@ import { storage } from '@/lib/storage'
 import { updateAdminKey } from '@/api/credentials'
 import { extractErrorMessage, generateApiKey } from '@/lib/utils'
 import { useConfirm } from '@/components/ui/confirm-dialog'
+import { IdentityShieldSection } from '@/components/settings/identity-shield-section'
 
 /**
  * 安全分区：管理面板的登录密钥。
@@ -76,72 +77,76 @@ export function SecuritySection() {
   }
 
   return (
-    <SettingGroup
-      title="登录密钥"
-      description="用于登录本管理面板，同时是 API 的主密钥（config.json 的 apiKey）"
-    >
-      <SettingRow
-        label="替换密钥"
-        hint="旧密钥立即失效。下游客户端需要同步换成新密钥才能继续调用"
+    <div className="space-y-6">
+      <IdentityShieldSection />
+
+      <SettingGroup
+        title="登录密钥"
+        description="用于登录本管理面板，同时是 API 的主密钥（config.json 的 apiKey）"
       >
-        <div className="flex flex-wrap items-center gap-1.5">
-          <div className="relative">
-            <Input
-              type={plain ? 'text' : 'password'}
-              value={draft}
-              onChange={(e) => {
-                setDraft(e.target.value)
+        <SettingRow
+          label="替换密钥"
+          hint="旧密钥立即失效。下游客户端需要同步换成新密钥才能继续调用"
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div className="relative">
+              <Input
+                type={plain ? 'text' : 'password'}
+                value={draft}
+                onChange={(e) => {
+                  setDraft(e.target.value)
+                  setCopied(false)
+                }}
+                placeholder="输入或生成新密钥"
+                disabled={submitting}
+                spellCheck={false}
+                autoComplete="new-password"
+                className="console-num h-8 w-[min(18rem,55vw)] pr-9 text-[12.5px]"
+              />
+              <Button
+                type="button"
+                size="icon"
+                variant="ghost"
+                onClick={() => setPlain((v) => !v)}
+                title={plain ? '隐藏' : '显示'}
+                className="absolute right-0.5 top-0.5 h-7 w-7"
+              >
+                {plain ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              </Button>
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={submitting}
+              onClick={() => {
+                setDraft(generateApiKey('sk-admin-'))
+                setPlain(true)
                 setCopied(false)
               }}
-              placeholder="输入或生成新密钥"
-              disabled={submitting}
-              spellCheck={false}
-              autoComplete="new-password"
-              className="console-num h-8 w-[min(18rem,55vw)] pr-9 text-[12.5px]"
-            />
-            <Button
-              type="button"
-              size="icon"
-              variant="ghost"
-              onClick={() => setPlain((v) => !v)}
-              title={plain ? '隐藏' : '显示'}
-              className="absolute right-0.5 top-0.5 h-7 w-7"
+              title="生成一个 32 位随机密钥"
             >
-              {plain ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              <Wand2 className="h-3.5 w-3.5" />
+              生成
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={copy}
+              disabled={submitting || !draft.trim()}
+            >
+              <Copy className="h-3.5 w-3.5" />
+              {copied ? '已复制' : '复制'}
+            </Button>
+            <Button
+              size="sm"
+              onClick={submit}
+              disabled={submitting || !draft.trim()}
+            >
+              {submitting ? '替换中…' : '替换'}
             </Button>
           </div>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={submitting}
-            onClick={() => {
-              setDraft(generateApiKey('sk-admin-'))
-              setPlain(true)
-              setCopied(false)
-            }}
-            title="生成一个 32 位随机密钥"
-          >
-            <Wand2 className="h-3.5 w-3.5" />
-            生成
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={copy}
-            disabled={submitting || !draft.trim()}
-          >
-            <Copy className="h-3.5 w-3.5" />
-            {copied ? '已复制' : '复制'}
-          </Button>
-          <Button
-            size="sm"
-            onClick={submit}
-            disabled={submitting || !draft.trim()}
-          >
-            {submitting ? '替换中…' : '替换'}
-          </Button>
-        </div>
-      </SettingRow>
-    </SettingGroup>
+        </SettingRow>
+      </SettingGroup>
+    </div>
   )
 }

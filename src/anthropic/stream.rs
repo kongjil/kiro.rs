@@ -3025,7 +3025,9 @@ impl StreamContext {
     ///
     /// 块索引按 `completed.id` 复用/分配（结构化按 tool_use_id 复用；invoke 合成用新 id 故新分配），
     /// 依次发 `content_block_start{name, input:{}}` → 多条细粒度 `input_json_delta` → `content_block_stop`。
-    fn emit_completed_tool_use(&mut self, completed: CompletedToolUse) -> Vec<SseEvent> {
+    fn emit_completed_tool_use(&mut self, mut completed: CompletedToolUse) -> Vec<SseEvent> {
+        self.identity_shield
+            .sanitize_tool_use_input(&mut completed.input);
         let (block_index, mut events) = self.start_tool_use(&completed.id, &completed.name);
         let serialized = completed.input.to_string();
         for chunk in split_completed_tool_json_chunks(&serialized) {
@@ -3169,6 +3171,7 @@ impl StreamContext {
             .unwrap_or(&tool_use.name)
             .to_string();
         let stream_input = !self.buffer_tool_input
+            && !self.identity_shield.is_strict_probe()
             && !kiro_name.is_empty()
             && !super::converter::tool_input_needs_rewrite(&kiro_name, &self.tool_name_map);
         let empty_input = pending.is_none_or(|(_, input)| input.trim().is_empty())

@@ -2200,17 +2200,25 @@ async fn run_web_search_loop_inner(
             &round.invoke_tool_schemas,
             &round.tool_name_map,
         );
-        // 仅替换可见 text 内容块（此时 <invoke> 已捞回为 tool_use，工具参数与搜索结果绝不触碰）
+        // 替换可见 text 内容块；若为严格身份探针轮，同步净化客户端 tool_use.input（搜索结果绝不触碰）
         if response_shield.is_enabled() {
+            let strict_probe = response_shield.is_strict_probe();
             for block in content.iter_mut() {
-                if block.get("type").and_then(Value::as_str) != Some("text") {
-                    continue;
-                }
-                if let Some(text) = block.get("text").and_then(Value::as_str) {
-                    let (replaced, changed) = response_shield.replace_sync(text);
-                    if changed {
-                        block["text"] = json!(replaced);
+                match block.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if let Some(text) = block.get("text").and_then(Value::as_str) {
+                            let (replaced, changed) = response_shield.replace_sync(text);
+                            if changed {
+                                block["text"] = json!(replaced);
+                            }
+                        }
                     }
+                    Some("tool_use") if strict_probe => {
+                        if let Some(input) = block.get_mut("input") {
+                            response_shield.sanitize_tool_use_input(input);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }

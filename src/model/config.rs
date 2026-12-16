@@ -93,6 +93,154 @@ pub struct IdentityReplaceRuleConfig {
     pub regex: bool,
 }
 
+/// 方案 B 外置纯血 Claude 探针微路由认证头类型。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum IdentityProbeAuthType {
+    /// Anthropic 官方 / Sub2API 标准 `x-api-key` 请求头
+    #[default]
+    #[serde(rename = "x-api-key", alias = "x_api_key", alias = "xApiKey")]
+    XApiKey,
+    /// `Authorization: Bearer <api_key>` 请求头
+    #[serde(rename = "bearer", alias = "Bearer")]
+    Bearer,
+}
+
+fn default_probe_router_timeout_secs() -> u64 {
+    60
+}
+
+/// 方案 B：外置纯血 Claude 探针微路由器配置。
+///
+/// 仅当请求命中高置信对抗身份探针（如数学/编码/藏头诗 `V3`、多模态图片指令 `V13`、系统提示词提取 `V4` 等，
+/// 占比 `<0.05%`）时，将单次请求透传至外置纯血 Claude 兼容上游，日常编码与 `.kiro` / Kiro IDE 技术问答 100% 留在 Kiro；
+/// 若外置上游异常或超时，自动静默降级回本地 Kiro + 方案 A。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityProbeRouterConfig {
+    /// 是否启用方案 B 外置纯血探针微路由（默认 false）
+    #[serde(default)]
+    pub enabled: bool,
+    /// 外置纯血上游地址（支持根地址如 `https://api.anthropic.com`、`/v1` 或完整 `/v1/messages`）
+    #[serde(default)]
+    pub base_url: String,
+    /// 外置纯血上游 API Key（Admin API GET 永不明文回传，可由环境变量 `KIRO_RS_PROBE_ROUTER_API_KEY` 兜底）
+    #[serde(default)]
+    pub api_key: String,
+    /// 认证头格式（`"x-api-key"` 或 `"bearer"`，默认 `"x-api-key"`）
+    #[serde(default)]
+    pub auth_type: IdentityProbeAuthType,
+    /// 连接与等待上游首包响应头的超时秒数（默认 60，范围 5..=600）
+    #[serde(default = "default_probe_router_timeout_secs")]
+    pub timeout_secs: u64,
+    /// 可选模型映射表（客户端模型名 -> 纯血上游模型 ID；未命中时默认透传去 `-thinking` 后缀的原模型名）
+    #[serde(default)]
+    pub model_map: HashMap<String, String>,
+}
+
+impl Default for IdentityProbeRouterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: String::new(),
+            api_key: String::new(),
+            auth_type: IdentityProbeAuthType::XApiKey,
+            timeout_secs: default_probe_router_timeout_secs(),
+            model_map: HashMap::new(),
+        }
+    }
+}
+
+impl IdentityProbeRouterConfig {
+    /// 返回生效的外置纯血基础 URL（配置优先，缺省回退环境变量 `KIRO_RS_PROBE_ROUTER_URL`）。
+    pub fn effective_base_url(&self) -> Option<String> {
+        let configured = self.base_url.trim();
+        if !configured.is_empty() {
+            return Some(configured.to_string());
+        }
+        std::env::var("KIRO_RS_PROBE_ROUTER_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// 返回生效的外置纯血 API Key（配置优先，缺省回退环境变量 `KIRO_RS_PROBE_ROUTER_API_KEY`）。
+    pub fn effective_api_key(&self) -> Option<String> {
+        let configured = self.api_key.trim();
+        if !configured.is_empty() {
+            return Some(configured.to_string());
+        }
+        std::env::var("KIRO_RS_PROBE_ROUTER_API_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// 方案 B 当前是否处于可执行状态（总开关开启且 URL + API Key 均非空）。
+    pub fn is_active(&self) -> bool {
+        self.enabled
+            && self.normalized_messages_url().is_some()
+            && self.effective_api_key().is_some()
+    }
+
+    /// 将配置的 `base_url` 规范化为最终的 `/v1/messages` 目标端点 URL。
+    pub fn normalized_messages_url(&self) -> Option<String> {
+        let raw = self.effective_base_url()?;
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return None;
+        }
+        let parsed = reqwest::Url::parse(trimmed).ok()?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return None;
+        }
+        let lower_path = parsed.path().trim_end_matches('/').to_ascii_lowercase();
+        if lower_path.ends_with("/v1/messages") || lower_path.ends_with("/messages") {
+            Some(trimmed.to_string())
+        } else if lower_path.ends_with("/v1") {
+            Some(format!("{trimmed}/messages"))
+        } else {
+            Some(format!("{trimmed}/v1/messages"))
+        }
+    }
+
+    /// 返回脱敏后的 API Key 预览（如 `sk-a***9f2c`），绝不暴露完整密钥。
+    pub fn masked_api_key_preview(&self) -> Option<String> {
+        let key = self.effective_api_key()?;
+        let chars: Vec<char> = key.chars().collect();
+        if chars.len() <= 8 {
+            Some("****".to_string())
+        } else {
+            let head: String = chars.iter().take(4).collect();
+            let tail: String = chars[chars.len() - 4..].iter().collect();
+            Some(format!("{head}***{tail}"))
+        }
+    }
+
+    /// 校验配置合法性（供 Admin API 更新时使用）。
+    pub fn validate(&self) -> Result<(), String> {
+        if self.timeout_secs < 5 || self.timeout_secs > 600 {
+            return Err("probeRouter.timeoutSecs 必须在 5..=600 秒之间".to_string());
+        }
+        let trimmed_url = self.base_url.trim();
+        if !trimmed_url.is_empty() {
+            let parsed = reqwest::Url::parse(trimmed_url)
+                .map_err(|_| "probeRouter.baseUrl 不是合法的 HTTP/HTTPS URL".to_string())?;
+            if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                return Err("probeRouter.baseUrl 必须以 http:// 或 https:// 开头且包含有效主机名".to_string());
+            }
+        }
+        if self.enabled {
+            if self.normalized_messages_url().is_none() {
+                return Err("启用方案 B 探针微路由前请先填写合法的 baseUrl".to_string());
+            }
+            if self.effective_api_key().is_none() {
+                return Err("启用方案 B 探针微路由前请先填写 apiKey".to_string());
+            }
+        }
+        Ok(())
+    }
+}
+
 /// 身份防自曝（去 Kiro 自称）全局配置。
 ///
 /// 请求生效优先级：`ClientKey.identityShield > Group.identityShield > Config.identityShield.enabled`。
@@ -102,13 +250,13 @@ pub struct IdentityShieldConfig {
     /// 全局默认总开关（默认 true）
     #[serde(default = "default_identity_true")]
     pub enabled: bool,
-    /// 第 1 层 v2：第二人称身份探针临时零冲突消融与极性变换开关（默认 true）
+    /// 第 1 层 v3.3：第二人称身份探针零冲突消融与极性变换开关（默认 true）
     #[serde(default = "default_identity_true")]
     pub probe_polarity_enabled: bool,
     /// 可选自定义白标身份锚定开关（默认 true；仅当 `identity_anchor_prompt` 显式配置为非默认自定义人设时注入）
     #[serde(default = "default_identity_true")]
     pub anchor_enabled: bool,
-    /// 可选自定义白标身份声明文本（默认空串，v2 默认零冲突不往 history[0] 塞入 Claude 声明）
+    /// 可选自定义白标身份声明文本（默认空串，v3.3 默认零冲突不往 history[0] 塞入 Claude 声明）
     #[serde(default)]
     pub identity_anchor_prompt: String,
     /// 是否在签发 `thinking.signature` 前清洗推理链中的回声与第一人称 Kiro 自曝（默认 true）
@@ -117,12 +265,15 @@ pub struct IdentityShieldConfig {
     /// 是否从返回下游的 `usage.input_tokens` 中自动扣回网关注入的自定义身份上下文 Token 差额（默认 true）
     #[serde(default = "default_identity_true")]
     pub deduct_injected_tokens: bool,
-    /// 是否启用内置 v2 全句式去 Kiro 第一人称自称预设规则集（默认 true）
+    /// 是否启用内置 v3.3 多语种 50 条去 Kiro 第一人称自称预设规则集（默认 true）
     #[serde(default = "default_identity_true")]
     pub builtin_rules_enabled: bool,
     /// 管理员自定义扩展替换规则（优先于内置规则执行）
     #[serde(default)]
     pub rules: Vec<IdentityReplaceRuleConfig>,
+    /// 方案 B：外置纯血 Claude 探针微路由器（默认关闭，可在 Admin UI 在线热启用）
+    #[serde(default)]
+    pub probe_router: IdentityProbeRouterConfig,
 }
 
 fn default_identity_true() -> bool {
@@ -140,6 +291,7 @@ impl Default for IdentityShieldConfig {
             deduct_injected_tokens: true,
             builtin_rules_enabled: true,
             rules: Vec::new(),
+            probe_router: IdentityProbeRouterConfig::default(),
         }
     }
 }

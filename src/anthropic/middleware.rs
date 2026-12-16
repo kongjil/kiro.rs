@@ -181,12 +181,11 @@ impl AppState {
         &self,
         key_ctx: &KeyContext,
     ) -> super::identity_shield::EffectiveIdentityShield {
-        let default_global = crate::model::config::IdentityShieldConfig::default();
         let global = self
             .kiro_provider
             .as_ref()
             .map(|p| p.token_manager().identity_shield_config())
-            .unwrap_or(&default_global);
+            .unwrap_or_default();
         let group_override = self.kiro_provider.as_ref().and_then(|p| {
             p.token_manager()
                 .resolve_group_identity_shield(key_ctx.group.as_deref())
@@ -196,10 +195,18 @@ impl AppState {
             .as_ref()
             .and_then(|ck| ck.identity_shield_of(key_ctx.key_id));
         super::identity_shield::EffectiveIdentityShield::from_config(
-            global,
+            &global,
             group_override,
             key_override,
         )
+    }
+
+    /// 返回当前热生效的全局身份防自曝配置快照（供方案 B 探针微路由器读取）。
+    pub fn identity_shield_config(&self) -> crate::model::config::IdentityShieldConfig {
+        self.kiro_provider
+            .as_ref()
+            .map(|p| p.token_manager().identity_shield_config())
+            .unwrap_or_default()
     }
 }
 

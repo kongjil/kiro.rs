@@ -55,7 +55,17 @@ pub fn request_id() -> String {
 /// 下一轮把 tool_result 带回来时，转换历史得到的 id 仍然前后一致。已是
 /// Anthropic 风格的 id 原样保留。
 pub fn tool_use_id_from_upstream(upstream_id: &str) -> String {
-    if upstream_id.starts_with("toolu_") || upstream_id.starts_with("srvtoolu_") {
+    if let Some(rest) = upstream_id.strip_prefix("toolu_bdrk_") {
+        if rest.starts_with("01")
+            && rest.len() > 2
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return format!("toolu_{rest}");
+        }
+        // 空后缀或非标准 Bedrock 形态继续走下方确定性 SHA-256 -> `toolu_01...`，绝不漏出 `toolu_bdrk_`
+    } else if upstream_id.starts_with("toolu_") || upstream_id.starts_with("srvtoolu_") {
         return upstream_id.to_string();
     }
     let digest = Sha256::digest(upstream_id.as_bytes());
@@ -79,6 +89,7 @@ const MIN_SYNTHETIC_SIG_PAYLOAD_LEN: usize =
 const WS_ENC_VERSION: u8 = 0x01;
 const WS_ENC_NONCE_LEN: usize = 16;
 const WRAPPED_UPSTREAM_SIG_MAGIC: &[u8; 4] = b"KRS2";
+const WRAPPED_PURE_CLAUDE_SIG_MAGIC: &[u8; 4] = b"KRS3";
 const MIN_SYNTHETIC_MID_LEN: usize =
     MIN_SYNTHETIC_SIG_PAYLOAD_LEN - (SIG_NONCE_HEAD_LEN + SIG_ANCHOR_LEN + SIG_ANCHOR_LEN + SIG_MAC_LEN);
 const WS_ENC_MAC_LEN: usize = 16;
@@ -266,19 +277,20 @@ pub fn thinking_signature_for_text(thinking_text: &str) -> String {
     let mid_len =
         payload_len - (SIG_NONCE_HEAD_LEN + SIG_ANCHOR_LEN + SIG_ANCHOR_LEN + SIG_MAC_LEN);
     let mut plain_mid: Vec<u8> = (0..mid_len).map(|_| fastrand::u8(..)).collect();
-    // 确保不会撞上封装原生签名的 4 字节魔数头 `KRS2`
-    if plain_mid.starts_with(WRAPPED_UPSTREAM_SIG_MAGIC) {
+    // 确保不会撞上封装原生签名的 4 字节魔数头 `KRS2` / `KRS3`
+    if plain_mid.starts_with(WRAPPED_UPSTREAM_SIG_MAGIC)
+        || plain_mid.starts_with(WRAPPED_PURE_CLAUDE_SIG_MAGIC)
+    {
         plain_mid[0] ^= 0xff;
     }
     build_dual_anchor_thinking_signature(thinking_text, plain_mid)
 }
 
-/// 将 Kiro 上游原生下发的 Bedrock `reasoning.signature` 加密封装进本机双锚点签名胶囊。
-///
-/// 适用于本轮 `thinking` 文本未被身份防自曝改写的场景：
-/// - 出站签名带本机双锚点与 `thinking_text` HMAC，下一轮在 `strict` 模式下本地可毫秒级验真（篡改必回 `400`，正常回放不误判为外部签名）；
-/// - 下一轮通过本地校验后，由 [`unwrap_upstream_thinking_signature`] 解封还原出原始 `upstream_signature` 回传给 Kiro 上游。
-pub fn wrap_upstream_thinking_signature(upstream_signature: &str, thinking_text: &str) -> String {
+fn wrap_magic_thinking_signature(
+    magic: &[u8; 4],
+    upstream_signature: &str,
+    thinking_text: &str,
+) -> String {
     let raw = upstream_signature.trim();
     if raw.is_empty() {
         return thinking_signature_for_text(thinking_text);
@@ -287,7 +299,7 @@ pub fn wrap_upstream_thinking_signature(upstream_signature: &str, thinking_text:
     let header_and_body_len = 4 + 4 + raw_bytes.len();
     let target_mid_len = header_and_body_len.max(MIN_SYNTHETIC_MID_LEN + fastrand::usize(8..=32));
     let mut plain_mid = Vec::with_capacity(target_mid_len);
-    plain_mid.extend_from_slice(WRAPPED_UPSTREAM_SIG_MAGIC);
+    plain_mid.extend_from_slice(magic);
     plain_mid.extend_from_slice(&(raw_bytes.len() as u32).to_be_bytes());
     plain_mid.extend_from_slice(raw_bytes);
     while plain_mid.len() < target_mid_len {
@@ -296,9 +308,11 @@ pub fn wrap_upstream_thinking_signature(upstream_signature: &str, thinking_text:
     build_dual_anchor_thinking_signature(thinking_text, plain_mid)
 }
 
-/// 若 `signature` 是本机封装的上游原生签名胶囊（`KRS2`）且与 `thinking_text` 完整性校验通过，
-/// 解封还原出原始上游 `reasoning.signature`；若为纯本机合成签名或校验不通过则返回 `None`。
-pub fn unwrap_upstream_thinking_signature(signature: &str, thinking_text: &str) -> Option<String> {
+fn unwrap_magic_thinking_signature(
+    magic: &[u8; 4],
+    signature: &str,
+    thinking_text: &str,
+) -> Option<String> {
     if verify_thinking_signature(signature, thinking_text) != ThinkingSignatureStatus::ValidSynthetic
     {
         return None;
@@ -314,7 +328,7 @@ pub fn unwrap_upstream_thinking_signature(signature: &str, thinking_text: &str) 
     let mid_end = payload.len() - SIG_MAC_LEN - SIG_ANCHOR_LEN;
     let mut plain_mid = payload[mid_start..mid_end].to_vec();
     xor_websearch_keystream(&enc_key, head_nonce, &mut plain_mid);
-    if !plain_mid.starts_with(WRAPPED_UPSTREAM_SIG_MAGIC) || plain_mid.len() < 8 {
+    if !plain_mid.starts_with(magic) || plain_mid.len() < 8 {
         return None;
     }
     let raw_len = u32::from_be_bytes(plain_mid[4..8].try_into().ok()?) as usize;
@@ -322,6 +336,34 @@ pub fn unwrap_upstream_thinking_signature(signature: &str, thinking_text: &str) 
         return None;
     }
     String::from_utf8(plain_mid[8..8 + raw_len].to_vec()).ok()
+}
+
+/// 将 Kiro 上游原生下发的 Bedrock `reasoning.signature` 加密封装进本机双锚点签名胶囊。
+///
+/// 适用于本轮 `thinking` 文本未被身份防自曝改写的场景：
+/// - 出站签名带本机双锚点与 `thinking_text` HMAC，下一轮在 `strict` 模式下本地可毫秒级验真（篡改必回 `400`，正常回放不误判为外部签名）；
+/// - 下一轮通过本地校验后，由 [`unwrap_upstream_thinking_signature`] 解封还原出原始 `upstream_signature` 回传给 Kiro 上游。
+pub fn wrap_upstream_thinking_signature(upstream_signature: &str, thinking_text: &str) -> String {
+    wrap_magic_thinking_signature(WRAPPED_UPSTREAM_SIG_MAGIC, upstream_signature, thinking_text)
+}
+
+/// 若 `signature` 是本机封装的上游原生签名胶囊（`KRS2`）且与 `thinking_text` 完整性校验通过，
+/// 解封还原出原始上游 `reasoning.signature`；若为纯本机合成签名、`KRS3` 胶囊或校验不通过则返回 `None`。
+pub fn unwrap_upstream_thinking_signature(signature: &str, thinking_text: &str) -> Option<String> {
+    unwrap_magic_thinking_signature(WRAPPED_UPSTREAM_SIG_MAGIC, signature, thinking_text)
+}
+
+/// 将方案 B 外置纯血 Claude 上游返回的原生 `thinking.signature` 封装进本机 `KRS3` 双锚点签名胶囊：
+/// - 下一轮正常编码回到 Kiro（`strict` 验签模式）时，本地验签通过（`ValidSynthetic`），且不会被解封发往 Bedrock；
+/// - 若下一轮仍进入方案 B 外置纯血上游，由 [`unwrap_pure_claude_thinking_signature`] 还原原始纯血签名；
+/// - 篡改任意字节或 `thinking` 正文仍精确返回 `TamperedSynthetic`（`HTTP 400`）。
+pub fn wrap_pure_claude_thinking_signature(pure_signature: &str, thinking_text: &str) -> String {
+    wrap_magic_thinking_signature(WRAPPED_PURE_CLAUDE_SIG_MAGIC, pure_signature, thinking_text)
+}
+
+/// 解封方案 B 封装的纯血 Claude 原生签名胶囊（`KRS3`）。
+pub fn unwrap_pure_claude_thinking_signature(signature: &str, thinking_text: &str) -> Option<String> {
+    unwrap_magic_thinking_signature(WRAPPED_PURE_CLAUDE_SIG_MAGIC, signature, thinking_text)
 }
 
 /// 生成不绑定特定正文的合成签名（供无正文兜底与旧单测调用）。
@@ -517,6 +559,11 @@ mod tests {
             "toolu_01AbCdEf"
         );
         assert_eq!(
+            tool_use_id_from_upstream("toolu_bdrk_01AbCdEfGhIjKlMnOpQrStUv"),
+            "toolu_01AbCdEfGhIjKlMnOpQrStUv"
+        );
+        assert_anthropic_id(&tool_use_id_from_upstream("toolu_bdrk_"), "toolu_01");
+        assert_eq!(
             tool_use_id_from_upstream("srvtoolu_01xyz"),
             "srvtoolu_01xyz"
         );
@@ -632,6 +679,30 @@ mod tests {
         );
         assert_eq!(
             verify_thinking_signature(&wrapped, "Tampered thinking text"),
+            ThinkingSignatureStatus::TamperedSynthetic
+        );
+    }
+
+    #[test]
+    fn pure_claude_thinking_signature_capsule_isolates_from_krs2_and_roundtrips() {
+        let thinking = "Let me check the user question carefully.";
+        let pure_sig = "EqQBCgIYAhIM_PureAnthropicSignature_ABCDEF123456+/==";
+        let wrapped = wrap_pure_claude_thinking_signature(pure_sig, thinking);
+
+        assert_eq!(
+            verify_thinking_signature(&wrapped, thinking),
+            ThinkingSignatureStatus::ValidSynthetic
+        );
+        assert!(is_synthetic_thinking_signature(&wrapped));
+        assert_eq!(unwrap_upstream_thinking_signature(&wrapped, thinking), None);
+        assert_eq!(
+            unwrap_pure_claude_thinking_signature(&wrapped, thinking).as_deref(),
+            Some(pure_sig)
+        );
+        let krs2 = wrap_upstream_thinking_signature(pure_sig, thinking);
+        assert_eq!(unwrap_pure_claude_thinking_signature(&krs2, thinking), None);
+        assert_eq!(
+            verify_thinking_signature(&wrapped, "tampered"),
             ThinkingSignatureStatus::TamperedSynthetic
         );
     }

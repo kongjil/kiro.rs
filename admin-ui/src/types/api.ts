@@ -1066,3 +1066,58 @@ export interface RefusalFallbackConfig {
 export type RefusalFallbackConfigPatch = Partial<
   Pick<RefusalFallbackConfig, 'enabled' | 'models' | 'sessionTtlSecs'>
 >
+
+export type IdentityProbeAuthType = 'x-api-key' | 'bearer'
+
+export interface IdentityReplaceRule {
+  find: string
+  replace: string
+  ignoreCase?: boolean
+  regex?: boolean
+}
+
+export interface IdentityProbeRouterConfig {
+  enabled: boolean
+  baseUrl: string
+  effectiveTargetUrl?: string
+  apiKeySet: boolean
+  apiKeyPreview?: string
+  authType: IdentityProbeAuthType
+  timeoutSecs: number
+  modelMap: Record<string, string>
+  active: boolean
+}
+
+export interface IdentityShieldConfig {
+  enabled: boolean
+  probePolarityEnabled: boolean
+  anchorEnabled: boolean
+  identityAnchorPrompt: string
+  replaceThinking: boolean
+  deductInjectedTokens: boolean
+  builtinRulesEnabled: boolean
+  rules: IdentityReplaceRule[]
+  probeRouter: IdentityProbeRouterConfig
+}
+
+export interface IdentityProbeRouterPatch {
+  enabled?: boolean
+  baseUrl?: string
+  apiKey?: string
+  clearApiKey?: boolean
+  authType?: IdentityProbeAuthType
+  timeoutSecs?: number
+  modelMap?: Record<string, string>
+}
+
+export interface IdentityShieldConfigPatch {
+  enabled?: boolean
+  probePolarityEnabled?: boolean
+  anchorEnabled?: boolean
+  identityAnchorPrompt?: string
+  replaceThinking?: boolean
+  deductInjectedTokens?: boolean
+  builtinRulesEnabled?: boolean
+  rules?: IdentityReplaceRule[]
+  probeRouter?: IdentityProbeRouterPatch
+}

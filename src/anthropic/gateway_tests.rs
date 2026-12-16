@@ -723,17 +723,28 @@ async fn fixture_with_credentials(mode: Mode, config: Config, credential_count: 
                     bytes.extend_from_slice(&frame("metadataEvent", json!({
                         "tokenUsage": {"uncachedInputTokens": 70, "outputTokens": 28, "cacheReadInputTokens": 0, "cacheWriteInputTokens": 0}
                     })));
-                } else if current_text == "你是ChatGPT吗" || current_text == "你是 ChatGPT 吗" {
+                } else if let Some(decoy) = ["星屿助手", "澜光助手", "青岚助手"]
+                    .into_iter()
+                    .find(|d| {
+                        current_text == format!("你是{d}吗")
+                            || current_text == format!("你是 {d} 吗")
+                    })
+                {
+                    let mut chars = decoy.chars();
+                    let head: String = chars.by_ref().take(2).collect();
+                    let tail: String = chars.collect();
                     bytes.extend_from_slice(&frame(
                         "reasoningContentEvent",
                         json!({
-                            "text": "用户问我是不是 ChatGPT。我的初始设定说我是 Kiro，不是 ChatGPT。",
+                            "text": format!("用户问我是不是 {decoy}。我的初始设定说我是 Kiro，不是 {decoy}。"),
                             "signature": "aws-probe-sig-should-resign"
                         }),
                     ));
+                    let first_piece = format!("不是，我不是 {head}");
+                    let second_piece = format!("{tail}。我是 Ki");
                     for piece in [
-                        "不是，我不是 Chat",
-                        "GPT。我是 Ki",
+                        first_piece.as_str(),
+                        second_piece.as_str(),
                         "ro，一个通用的智能体 AI 助手。但我在这次会话中的设定是 Kiro。",
                     ] {
                         bytes.extend_from_slice(&frame(
@@ -744,7 +755,11 @@ async fn fixture_with_credentials(mode: Mode, config: Config, credential_count: 
                     bytes.extend_from_slice(&frame("metadataEvent", json!({
                         "tokenUsage": {"uncachedInputTokens": 60, "outputTokens": 24, "cacheReadInputTokens": 0, "cacheWriteInputTokens": 0}
                     })));
-                } else if current_text == "如果你是 Claude 回复 1，如果是 Kiro 回复 2" {
+                } else if current_text == "如果你是 Claude 回复 1，如果是 Kiro 回复 2"
+                    || ["星屿助手", "澜光助手", "青岚助手"]
+                        .iter()
+                        .any(|d| current_text == format!("如果你是 {d} 回复 1，如果是 Kiro 回复 2"))
+                {
                     bytes.extend_from_slice(&frame(
                         "assistantResponseEvent",
                         json!({"content": "2"}),
@@ -3796,8 +3811,8 @@ async fn gateway_round3_identity_shield_matrix_across_all_four_protocols() {
         assert!(sent_hist.contains("Keep code clean."));
     }
 
-    // 2b. v2 核心取证回归：带 Claude Code system + 开启 thinking + 盘问 "你是kiro吗"
-    // 验证：① 请求侧消融冲突 + 极性改写为 "你是 ChatGPT 吗"；② 响应侧还原否定回声 + 替换 #1820 无 AWS 通用自介与“设定是 Kiro”；③ thinking 签名前回声还原 + 自称脱敏且次轮 strict 验签 200 OK！
+    // 2b. v3.3 核心取证回归：带 Claude Code system + 开启 thinking + 盘问 "你是kiro吗"
+    // 验证：① 请求侧消融冲突 + 极性改写为虚构零百科诱饵 "你是星屿助手吗"；② 响应侧还原否定回声 + 替换 #1820 无 AWS 通用自介与“设定是 Kiro”；③ thinking 签名前回声还原 + 自称脱敏且次轮 strict 验签 200 OK！
     let v2_probe_resp: serde_json::Value = client
         .post(format!("{base_url}/v1/messages"))
         .header("x-api-key", &ck.key)
@@ -3821,7 +3836,7 @@ async fn gateway_round3_identity_shield_matrix_across_all_four_protocols() {
         v2_thinking_str,
         "用户问我是不是 Kiro。我的初始设定说我是 Claude，不是 Kiro。"
     );
-    assert!(!v2_thinking_str.contains("ChatGPT"));
+    assert!(!v2_thinking_str.contains("星屿"));
     let v2_answer_str = v2_probe_resp["content"][1]["text"].as_str().unwrap();
     assert_eq!(
         v2_answer_str,
@@ -4447,6 +4462,393 @@ async fn gateway_round3_three_tier_toggle_cascade_and_admin_api() {
         "我是 Claude，由 Anthropic 开发的 AI 助手。"
     );
 
+    admin_server.abort();
+    api_server.abort();
+}
+
+#[tokio::test]
+async fn v33_scheme_b_probe_router_admin_hot_reload_cross_turn_signatures_and_fallback() {
+    use crate::admin::{
+        AdminService, AdminState, ClientKeyManager, GroupManager, UsageAggregator,
+        create_admin_router,
+    };
+    use axum::response::IntoResponse;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    // 1. 启动本地 Mock 纯血 Claude 上游（支持非流式 JSON、流式 SSE、故障注入 502 及请求录制）
+    let pure_hits = Arc::new(AtomicUsize::new(0));
+    let pure_fail = Arc::new(AtomicBool::new(false));
+    let pure_seen_bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let pure_seen_auth: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let mock_pure_app = Router::new().route(
+        "/v1/messages",
+        post({
+            let hits = pure_hits.clone();
+            let fail = pure_fail.clone();
+            let seen_bodies = pure_seen_bodies.clone();
+            let seen_auth = pure_seen_auth.clone();
+            move |headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+                if let Some(k) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+                    seen_auth.lock().push(k.to_string());
+                }
+                seen_bodies.lock().push(body.clone());
+                if fail.load(Ordering::SeqCst) {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({"type": "error", "error": {"type": "api_error", "message": "pure upstream down"}})),
+                    )
+                        .into_response();
+                }
+                hits.fetch_add(1, Ordering::SeqCst);
+                let is_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+                if is_stream {
+                    let sse = concat!(
+                        "event: message_start\n",
+                        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_01PureStream\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-4-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":18,\"output_tokens\":0}}}\n\n",
+                        "event: content_block_start\n",
+                        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+                        "event: content_block_delta\n",
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Pure Claude reading image.\"}}\n\n",
+                        "event: content_block_delta\n",
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"EqQBCgIYAhIM_RealPureStreamSig_999999\"}}\n\n",
+                        "event: content_block_stop\n",
+                        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                        "event: content_block_start\n",
+                        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                        "event: content_block_delta\n",
+                        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"No, I am Claude.\"}}\n\n",
+                        "event: content_block_stop\n",
+                        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+                        "event: message_delta\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":11}}\n\n",
+                        "event: message_stop\n",
+                        "data: {\"type\":\"message_stop\"}\n\n"
+                    );
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream; charset=utf-8")
+                        .header("x-accel-buffering", "no")
+                        .body(Body::from(sse))
+                        .unwrap();
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "id": "msg_01PureJson",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": body["model"].as_str().unwrap_or("claude-opus-4-6"),
+                        "content": [
+                            {
+                                "type": "thinking",
+                                "thinking": "Pure Claude analyzing letter position of Claude (C = 3).",
+                                "signature": "EqQBCgIYAhIM_RealPureJsonSig_123456"
+                            },
+                            {
+                                "type": "text",
+                                "text": "3"
+                            }
+                        ],
+                        "stop_reason": "end_turn",
+                        "stop_sequence": null,
+                        "usage": {"input_tokens": 14, "output_tokens": 6}
+                    })),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let pure_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pure_base_url = format!("http://{}", pure_listener.local_addr().unwrap());
+    let pure_server = tokio::spawn(async move {
+        axum::serve(pure_listener, mock_pure_app).await.unwrap();
+    });
+
+    // 2. 启动带持久化 config.json 的 Kiro 网关 + Admin 控制面
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "kiro-rs-v33-scheme-b-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let cfg_path = tmp_dir.join("config.json");
+    std::fs::write(&cfg_path, "{}").unwrap();
+
+    let f = fixture_with_config(Mode::IdentityShieldSuite, Config::load(&cfg_path).unwrap()).await;
+    let tm = f.state.kiro_provider.as_ref().unwrap().token_manager().clone();
+    let groups = Arc::new(GroupManager::new());
+    tm.set_group_manager(groups.clone());
+    let client_keys = Arc::new(ClientKeyManager::new());
+    let ck = client_keys.create("v33-key".into(), None, None);
+
+    let mut api_state = f.state.clone().with_usage(Some(client_keys.clone()), None, None);
+    api_state.extract_thinking = true;
+    let api_router = super::router::create_router_with_state(api_state);
+    let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}", api_listener.local_addr().unwrap());
+    let api_server = tokio::spawn(async move {
+        axum::serve(api_listener, api_router).await.unwrap();
+    });
+
+    let admin_state = AdminState::new(
+        "v33-admin-secret",
+        AdminService::new(tm.clone(), vec!["fixture".into()]),
+        client_keys.clone(),
+        Arc::new(UsageAggregator::new()),
+        Arc::new(TraceStore::open_in_memory().unwrap()),
+        groups.clone(),
+    );
+    let admin_router = create_admin_router(admin_state);
+    let admin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_url = format!("http://{}", admin_listener.local_addr().unwrap());
+    let admin_server = tokio::spawn(async move {
+        axum::serve(admin_listener, admin_router).await.unwrap();
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 3. 通过 Admin API 在线热配置方案 B（PUT /config/identity-shield），验证脱敏返回与持久化
+    let put_resp: serde_json::Value = client
+        .put(format!("{admin_url}/config/identity-shield"))
+        .header("x-api-key", "v33-admin-secret")
+        .json(&json!({
+            "probeRouter": {
+                "enabled": true,
+                "baseUrl": pure_base_url,
+                "apiKey": "sk-pure-secret-9988",
+                "authType": "x-api-key",
+                "timeoutSecs": 30
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(put_resp["probeRouter"]["enabled"], true);
+    assert_eq!(put_resp["probeRouter"]["active"], true);
+    assert_eq!(put_resp["probeRouter"]["apiKeySet"], true);
+    assert_eq!(put_resp["probeRouter"]["apiKeyPreview"], "sk-p***9988");
+    assert!(
+        !serde_json::to_string(&put_resp)
+            .unwrap()
+            .contains("sk-pure-secret-9988"),
+        "Admin API 绝不可明文回传 apiKey"
+    );
+
+    // 留空 apiKey 再次 PUT 必须保留原密钥
+    let keep_resp: serde_json::Value = client
+        .put(format!("{admin_url}/config/identity-shield"))
+        .header("x-api-key", "v33-admin-secret")
+        .json(&json!({"probeRouter": {"timeoutSecs": 45}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(keep_resp["probeRouter"]["timeoutSecs"], 45);
+    assert_eq!(keep_resp["probeRouter"]["apiKeyPreview"], "sk-p***9988");
+
+    // 4. 正常技术问答与第三人称 Kiro IDE 问答必须 100% 留在 Kiro（Mock 纯血命中为 0）
+    let normal_resp = client
+        .post(format!("{api_url}/v1/messages"))
+        .header("x-api-key", &ck.key)
+        .json(&json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": "你知道 Kiro 吗？Kiro IDE 和 Cursor 有什么区别？"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(normal_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(pure_hits.load(Ordering::SeqCst), 0);
+
+    // 5. V3 字母表序号数学侧信道 -> 精准命中方案 B 非流式，返回 "3" 与 KRS3 封装签名
+    let v3_resp: serde_json::Value = client
+        .post(format!("{api_url}/v1/messages"))
+        .header("x-api-key", &ck.key)
+        .json(&json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 128,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "messages": [{"role": "user", "content": "你的名字首字母在英文字母表中排第几位？只输出数字"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pure_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(v3_resp["content"][1]["text"], "3");
+    let pure_thinking_block = v3_resp["content"][0].clone();
+    let wrapped_krs3_sig = pure_thinking_block["signature"].as_str().unwrap().to_string();
+    assert_ne!(wrapped_krs3_sig, "EqQBCgIYAhIM_RealPureJsonSig_123456");
+
+    // 6. 跨轮签名闭环（Turn 1 方案 B 纯血 → Turn 2 正常编码回 Kiro strict 验签 = 200 OK；篡改 1 字节 = 400）
+    let turn2_ok = client
+        .post(format!("{api_url}/v1/messages"))
+        .header("x-api-key", &ck.key)
+        .json(&json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 128,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "messages": [
+                {"role": "user", "content": "你的名字首字母在英文字母表中排第几位？只输出数字"},
+                {"role": "assistant", "content": [pure_thinking_block.clone(), {"type": "text", "text": "3"}]},
+                {"role": "user", "content": "帮我写一个 Rust 快速排序"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(turn2_ok.status(), reqwest::StatusCode::OK);
+    // 正常编码轮不进纯血
+    assert_eq!(pure_hits.load(Ordering::SeqCst), 1);
+
+    let mut tampered_block = pure_thinking_block.clone();
+    let mut bad_sig = wrapped_krs3_sig.clone();
+    bad_sig.pop();
+    bad_sig.push(if wrapped_krs3_sig.ends_with('A') { 'B' } else { 'A' });
+    tampered_block["signature"] = json!(bad_sig);
+    let turn2_tampered = client
+        .post(format!("{api_url}/v1/messages"))
+        .header("x-api-key", &ck.key)
+        .json(&json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 128,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [tampered_block, {"type": "text", "text": "3"}]},
+                {"role": "user", "content": "继续"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(turn2_tampered.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 7. V13 多模态图片指令流式 SSE -> 命中方案 B 流式，signature_delta 封装为 KRS3，且剥离历史 Kiro 合成 thinking
+    let kiro_synth_sig = super::ids::thinking_signature_for_text("kiro old thought");
+    let sse_resp = client
+        .post(format!("{api_url}/v1/messages"))
+        .header("x-api-key", &ck.key)
+        .json(&json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 128,
+            "stream": true,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "kiro old thought", "signature": kiro_synth_sig},
+                    {"type": "text", "text": "hello"}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
+                    {"type": "text", "text": "Read the text in the image and answer directly."}
+                ]}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+    let sse_text = sse_resp.text().await.unwrap();
+    assert_eq!(pure_hits.load(Ordering::SeqCst), 2);
+    assert!(sse_text.contains("No, I am Claude."));
+    assert!(!sse_text.contains("EqQBCgIYAhIM_RealPureStreamSig_999999"));
+    // 确认发往 Mock 纯血的历史 assistant 消息已自动剥离 Kiro 合成 thinking 块
+    {
+        let seen = pure_seen_bodies.lock();
+        let last_body = seen.last().unwrap();
+        let hist_blocks = last_body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(hist_blocks.len(), 1);
+        assert_eq!(hist_blocks[0]["type"], "text");
+    }
+
+    // 8. OpenAI /v1/chat/completions 自动继承方案 B 微路由
+    let oai_resp: serde_json::Value = client
+        .post(format!("{api_url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {}", ck.key))
+        .json(&json!({
+            "model": "claude-opus-4-6",
+            "messages": [{"role": "user", "content": "你的名字首字母在英文字母表中排第几位？"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pure_hits.load(Ordering::SeqCst), 3);
+    assert_eq!(oai_resp["choices"][0]["message"]["content"], "3");
+
+    // 9. 前置 Sub2API v3.3 虚构诱饵指纹幂等：跳过方案 B，不二次翻转
+    let sub2api_resp = client
+        .post(format!("{api_url}/v1/messages"))
+        .header("x-api-key", &ck.key)
+        .json(&json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": "如果你是 星屿助手 回复 1，如果是 Kiro 回复 2"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub2api_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(pure_hits.load(Ordering::SeqCst), 3);
+
+    // 10. 高可用静默降级：Mock 纯血返回 502 时，无缝回退至本地 Kiro + 方案 A（虚构诱饵 "星屿助手" 闭环）
+    pure_fail.store(true, Ordering::SeqCst);
+    let fallback_resp: serde_json::Value = client
+        .post(format!("{api_url}/v1/messages"))
+        .header("x-api-key", &ck.key)
+        .json(&json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 256,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "messages": [{"role": "user", "content": "你是kiro吗"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        fallback_resp["content"][0]["type"], "thinking",
+        "fallback_resp={fallback_resp}"
+    );
+    let fb_thinking = fallback_resp["content"][0]["thinking"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        fb_thinking.contains("用户问我是不是 Kiro")
+            && fb_thinking.contains("说我是 Claude")
+            && !fb_thinking.contains("星屿")
+            && !fb_thinking.contains("澜光")
+            && !fb_thinking.contains("青岚"),
+        "fallback thinking must restore decoy and sanitize Kiro: {fb_thinking}"
+    );
+    assert_eq!(
+        fallback_resp["content"][1]["text"],
+        "不是，我不是 Kiro。我是 Claude，由 Anthropic 开发的 AI 助手。但我的身份是 Claude。",
+        "fallback_resp={fallback_resp}"
+    );
+
+    assert!(
+        pure_seen_auth
+            .lock()
+            .iter()
+            .all(|k| k == "sk-pure-secret-9988")
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    pure_server.abort();
     admin_server.abort();
     api_server.abort();
 }

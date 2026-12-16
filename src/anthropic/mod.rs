@@ -32,6 +32,7 @@ pub(crate) mod ids;
 pub(crate) mod middleware;
 mod openai;
 mod pdf_text;
+mod probe_router;
 mod responses;
 pub(crate) mod router;
 mod structured_output;

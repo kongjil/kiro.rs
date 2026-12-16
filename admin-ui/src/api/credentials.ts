@@ -52,6 +52,8 @@ import type {
   BillingPricesResponse,
   RefusalFallbackConfig,
   RefusalFallbackConfigPatch,
+  IdentityShieldConfig,
+  IdentityShieldConfigPatch,
 } from '@/types/api'
 
 // 创建 axios 实例
@@ -722,6 +724,20 @@ export async function setRefusalFallbackConfig(
   patch: RefusalFallbackConfigPatch,
 ): Promise<RefusalFallbackConfig> {
   const { data } = await api.put<RefusalFallbackConfig>('/config/refusal-fallback', patch)
+  return data
+}
+
+// 获取身份防自曝与方案 B 外置纯血探针微路由配置
+export async function getIdentityShieldConfig(): Promise<IdentityShieldConfig> {
+  const { data } = await api.get<IdentityShieldConfig>('/config/identity-shield')
+  return data
+}
+
+// 热更新并持久化身份防自曝及方案 B 外置纯血探针微路由配置
+export async function setIdentityShieldConfig(
+  patch: IdentityShieldConfigPatch,
+): Promise<IdentityShieldConfig> {
+  const { data } = await api.put<IdentityShieldConfig>('/config/identity-shield', patch)
   return data
 }
 

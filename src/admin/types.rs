@@ -2154,6 +2154,84 @@ pub struct SetRefusalFallbackConfigRequest {
     #[serde(default)]
     pub session_ttl_secs: Option<u64>,
 }
+
+// ============ 身份防自曝与方案 B 探针微路由配置 ============
+
+/// 方案 B 外置纯血探针微路由响应体（严格脱敏，绝不明文返回 apiKey）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityProbeRouterResponse {
+    pub enabled: bool,
+    pub base_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_target_url: Option<String>,
+    pub api_key_set: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_preview: Option<String>,
+    pub auth_type: crate::model::config::IdentityProbeAuthType,
+    pub timeout_secs: u64,
+    pub model_map: std::collections::HashMap<String, String>,
+    pub active: bool,
+}
+
+/// 身份防自曝全局配置响应体
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityShieldConfigResponse {
+    pub enabled: bool,
+    pub probe_polarity_enabled: bool,
+    pub anchor_enabled: bool,
+    pub identity_anchor_prompt: String,
+    pub replace_thinking: bool,
+    pub deduct_injected_tokens: bool,
+    pub builtin_rules_enabled: bool,
+    pub rules: Vec<crate::model::config::IdentityReplaceRuleConfig>,
+    pub probe_router: IdentityProbeRouterResponse,
+}
+
+/// 更新方案 B 外置纯血探针微路由请求（部分更新）
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetIdentityProbeRouterRequest {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub clear_api_key: Option<bool>,
+    #[serde(default)]
+    pub auth_type: Option<crate::model::config::IdentityProbeAuthType>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub model_map: Option<std::collections::HashMap<String, String>>,
+}
+
+/// 更新身份防自曝全局配置请求（部分更新）
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetIdentityShieldConfigRequest {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub probe_polarity_enabled: Option<bool>,
+    #[serde(default)]
+    pub anchor_enabled: Option<bool>,
+    #[serde(default)]
+    pub identity_anchor_prompt: Option<String>,
+    #[serde(default)]
+    pub replace_thinking: Option<bool>,
+    #[serde(default)]
+    pub deduct_injected_tokens: Option<bool>,
+    #[serde(default)]
+    pub builtin_rules_enabled: Option<bool>,
+    #[serde(default)]
+    pub rules: Option<Vec<crate::model::config::IdentityReplaceRuleConfig>>,
+    #[serde(default)]
+    pub probe_router: Option<SetIdentityProbeRouterRequest>,
+}
 #[cfg(test)]
 mod query_tests {
     use super::*;
