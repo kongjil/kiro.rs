@@ -173,6 +173,20 @@ impl SessionAffinity {
         );
     }
 
+    /// 仅当该会话当前正绑定在 `credential_id` 上时解除绑定，避免误删并发新请求写入的健康绑定。
+    pub fn unbind_if_matches(&self, session: &str, credential_id: u64) -> bool {
+        let mut map = self.bindings.lock();
+        if map
+            .get(session)
+            .is_some_and(|b| b.credential_id == credential_id)
+        {
+            map.remove(session);
+            true
+        } else {
+            false
+        }
+    }
+
     /// 计入一次选号结果。Off 不计入命中率分母。
     pub fn record(&self, outcome: StickyOutcome) {
         match outcome {
@@ -287,6 +301,16 @@ mod tests {
         assert_eq!(a.lookup("s0"), None, "过期条目被淘汰");
         assert_eq!(a.lookup("overflow"), Some(2));
         assert_eq!(a.lookup("s1"), Some(1), "未过期条目保留");
+    }
+
+    #[test]
+    fn unbind_if_matches_only_removes_matching_credential() {
+        let a = SessionAffinity::new(true, 3600);
+        a.bind("s1", 7);
+        assert!(!a.unbind_if_matches("s1", 8));
+        assert_eq!(a.lookup("s1"), Some(7));
+        assert!(a.unbind_if_matches("s1", 7));
+        assert_eq!(a.lookup("s1"), None);
     }
 
     #[test]

@@ -7,10 +7,10 @@
 //! - 跨平台 `currentRelease` 一致，固定使用 win32-x64 元数据即可；
 //! - 获取失败时调用方回退到 `config.kiro_version`，不阻塞启动。
 //!
-//! 注意：`getUsageLimits` / `ListAvailableProfiles` / `setUserPreference` 仍优先使用
-//! [`USAGE_API_KIRO_VERSION`]（兼容无真实 profileArn 的 BuilderID 账号），遇到上游
-//! `FEATURE_NOT_SUPPORTED` 时自动回退到最新版本；`ListAvailableModels` 已由上游强制要求
-//! 新版 IDE UA，直接使用 [`effective`] 获取最新版本号。
+//! 注意：所有接口（对话、`ListAvailableModels`、`getUsageLimits`、`ListAvailableProfiles`、
+//! `setUserPreference`）默认统一使用 [`effective`] 获取的最新版本号，消除同一设备指纹混发
+//! 多个 IDE 版本号的反代特征；[`USAGE_API_KIRO_VERSION`] 仅保留给无真实 `profileArn` 的旧
+//! BuilderID 账号在最新版本号失败时的兜底回退。
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -75,25 +75,73 @@ pub async fn fetch_latest(
         .ok_or_else(|| anyhow::anyhow!("元数据缺少 currentRelease"))
 }
 
-/// 启动后台任务：立即拉取一次，之后每 `interval` 刷新一次。
+/// 启动失败时的快速重试间隔（避免启动期网络/代理未就绪时死等 12 小时）。
+const FAILURE_RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// 依次通过候选代理列表尝试拉取最新版本号（任一成功即返回）。
+async fn fetch_latest_with_candidates(
+    candidates: &[Option<ProxyConfig>],
+    tls_backend: TlsBackend,
+) -> anyhow::Result<String> {
+    let mut last_err: Option<anyhow::Error> = None;
+    for candidate in candidates {
+        match fetch_latest(candidate.as_ref(), tls_backend).await {
+            Ok(version) => return Ok(version),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("无可用的版本元数据探测路径")))
+}
+
+/// 启动后台任务：立即拉取一次，之后每 `interval` 刷新一次（失败时按较短间隔重试）。
 ///
 /// 失败仅记录告警，不影响服务（调用方会回退到 `config.kiro_version`）。
+#[allow(dead_code)]
 pub fn spawn_refresher(proxy: Option<ProxyConfig>, tls_backend: TlsBackend, interval: Duration) {
+    spawn_refresher_with_candidates(
+        move || vec![proxy.clone()],
+        tls_backend,
+        interval,
+    );
+}
+
+/// 启动支持动态候选代理回退的后台版本刷新任务。
+///
+/// 适用于未配置全局 `proxyUrl`、仅凭据级配置代理或运行期动态热改代理的部署：
+/// 每轮动态读取候选代理序列（全局代理 → 直连 → 活跃凭据代理），任一成功即缓存最新版本号；
+/// 若本轮全部失败，则按 `min(interval, 5m)` 较短退避重试，避免长期停留在静态旧版本号。
+pub fn spawn_refresher_with_candidates<F>(
+    proxy_candidates: F,
+    tls_backend: TlsBackend,
+    interval: Duration,
+) where
+    F: Fn() -> Vec<Option<ProxyConfig>> + Send + Sync + 'static,
+{
     tokio::spawn(async move {
         loop {
-            match fetch_latest(proxy.as_ref(), tls_backend).await {
+            let mut candidates = proxy_candidates();
+            if candidates.is_empty() {
+                candidates.push(None);
+            }
+            let sleep_for = match fetch_latest_with_candidates(&candidates, tls_backend).await {
                 Ok(version) => {
                     let changed = cached().as_deref() != Some(version.as_str());
                     *cell().write() = Some(version.clone());
                     if changed {
                         tracing::info!("已自动获取 Kiro IDE 版本: {}", version);
                     }
+                    interval
                 }
                 Err(e) => {
-                    tracing::warn!("自动获取 Kiro IDE 版本失败（继续使用配置中的版本）: {}", e);
+                    tracing::warn!(
+                        attempts = candidates.len(),
+                        "自动获取 Kiro IDE 版本失败（继续使用配置中的版本）: {}",
+                        e
+                    );
+                    interval.min(FAILURE_RETRY_INTERVAL)
                 }
-            }
-            tokio::time::sleep(interval).await;
+            };
+            tokio::time::sleep(sleep_for).await;
         }
     });
 }

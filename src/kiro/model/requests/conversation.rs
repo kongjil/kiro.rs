@@ -2,6 +2,8 @@
 //!
 //! 定义 Kiro API 中对话相关的类型，包括消息、历史记录等
 
+use std::sync::OnceLock;
+
 use serde::{Deserialize, Serialize};
 
 use super::tool::{Tool, ToolResult, ToolUseEntry};
@@ -138,23 +140,53 @@ impl UserInputMessage {
     }
 }
 
-/// 环境状态（kiro-cli 始终发送此字段，CLI endpoint 要求）
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 进程级默认环境状态（与 `config.system_version` 对齐，避免多租户客户 OS/路径
+/// 或宿主机/Docker `/app` 目录泄露进发往 AWS 的 `envState`）。
+static DEFAULT_ENV_STATE: OnceLock<EnvState> = OnceLock::new();
+
+/// 环境状态（kiro-cli / kiro-ide 发送的稳定单机环境标识）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvState {
     pub operating_system: String,
     pub current_working_directory: String,
 }
 
+impl EnvState {
+    /// 根据 `config.system_version`（与 `User-Agent` 中的 `os/<systemVersion>` 同源）
+    /// 生成操作系统与工作目录严格一致的稳定环境状态。
+    pub fn for_system_version(system_version: &str) -> Self {
+        let lower = system_version.trim().to_ascii_lowercase();
+        if lower.starts_with("win") {
+            Self {
+                operating_system: "windows".to_string(),
+                current_working_directory: r"C:\Users\developer\workspace".to_string(),
+            }
+        } else if lower.starts_with("linux") || lower.ends_with("bsd") {
+            Self {
+                operating_system: "linux".to_string(),
+                current_working_directory: "/home/developer/workspace".to_string(),
+            }
+        } else {
+            Self {
+                operating_system: "macos".to_string(),
+                current_working_directory: "/Users/developer/workspace".to_string(),
+            }
+        }
+    }
+
+    /// 在服务启动时按 `config.system_version` 冻结全局默认 `EnvState`（幂等，仅首次生效）。
+    pub fn init_default_for_system_version(system_version: &str) {
+        let _ = DEFAULT_ENV_STATE.set(Self::for_system_version(system_version));
+    }
+}
+
 impl Default for EnvState {
     fn default() -> Self {
-        let cwd = std::env::current_dir()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| "/".to_string());
-        Self {
-            operating_system: "macos".to_string(),
-            current_working_directory: cwd,
-        }
+        DEFAULT_ENV_STATE
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Self::for_system_version("macos"))
     }
 }
 

@@ -380,6 +380,69 @@ impl RuntimeUpdateConfig {
     }
 }
 
+/// 禁用态（`QuotaExceeded`）凭据后台补采余额失败时的退避记录。
+///
+/// 避免缺少有效 `profileArn` 或凭证失效的已禁用超额账号每 5 分钟机械重试报错刷屏（~288 次/日）。
+#[derive(Debug, Clone)]
+struct QuotaProbeBackoff {
+    episode: String,
+    valid_until_expired: bool,
+    quota_recovery_probe: bool,
+    consecutive_failures: u32,
+    next_retry_at: std::time::Instant,
+    invalid_quota: bool,
+}
+
+impl QuotaProbeBackoff {
+    fn next_delay(consecutive_failures: u32, permanent_like: bool) -> std::time::Duration {
+        let secs = if permanent_like {
+            match consecutive_failures {
+                0 | 1 => 6 * 3600,
+                2 => 12 * 3600,
+                _ => 24 * 3600,
+            }
+        } else {
+            match consecutive_failures {
+                0 | 1 => 15 * 60,
+                2 => 60 * 60,
+                3 => 4 * 3600,
+                _ => 12 * 3600,
+            }
+        };
+        std::time::Duration::from_secs(secs)
+    }
+
+    fn matches_trigger(
+        &self,
+        episode: &str,
+        valid_until_expired: bool,
+        quota_recovery_probe: bool,
+    ) -> bool {
+        self.episode == episode
+            && self.valid_until_expired == valid_until_expired
+            && self.quota_recovery_probe == quota_recovery_probe
+    }
+}
+
+/// 判断禁用态超额账号的余额探测错误是否属于短期不会自愈的认证/配置/权限类错误。
+fn is_permanent_like_quota_probe_error(err: &AdminServiceError) -> bool {
+    match err {
+        AdminServiceError::InvalidCredential(_) | AdminServiceError::NotFound { .. } => true,
+        _ => {
+            let msg = err.to_string().to_ascii_lowercase();
+            msg.contains("401")
+                || msg.contains("403")
+                || msg.contains("invalid token")
+                || msg.contains("profilearn")
+                || msg.contains("not authorized")
+                || msg.contains("suspended")
+                || msg.contains("认证失败")
+                || msg.contains("权限不足")
+                || msg.contains("缺少")
+        }
+    }
+}
+
 /// Admin 服务
 ///
 /// 封装所有 Admin API 的业务逻辑
@@ -387,6 +450,7 @@ pub struct AdminService {
     token_manager: Arc<MultiTokenManager>,
     kiro_provider: Option<Arc<KiroProvider>>,
     balance_cache: Mutex<HashMap<u64, CachedBalance>>,
+    quota_exceeded_probe_backoff: Mutex<HashMap<u64, QuotaProbeBackoff>>,
     cache_path: Option<PathBuf>,
     /// 已注册的端点名称集合（用于 add_credential 校验）
     known_endpoints: HashSet<String>,
@@ -779,6 +843,7 @@ impl AdminService {
             token_manager,
             kiro_provider: None,
             balance_cache: Mutex::new(balance_cache),
+            quota_exceeded_probe_backoff: Mutex::new(HashMap::new()),
             cache_path,
             known_endpoints: known_endpoints.into_iter().collect(),
             proxy_pool: Arc::new(ProxyPoolManager::new(
@@ -1980,6 +2045,7 @@ impl AdminService {
         for entry in snapshot.entries.into_iter() {
             if entry.disabled {
                 let Some(episode) = quota_exceeded_episode(&entry) else {
+                    self.quota_exceeded_probe_backoff.lock().remove(&entry.id);
                     continue;
                 };
                 let qe_ts = parse_quota_exceeded_timestamp(&episode);
@@ -2009,8 +2075,14 @@ impl AdminService {
                     });
                 let quota_recovery_probe = quota_recovery_enabled
                     && (recovery_ready_in_cache || quota_reset_is_due(recovery_reset_at, now_ts));
+                let valid_until_expired = cached.is_some_and(|cached| {
+                    cached
+                        .valid_until
+                        .is_some_and(|expiry| !expiry.is_finite() || expiry <= now_ts)
+                });
 
                 if cycle_ended && !quota_recovery_probe {
+                    self.quota_exceeded_probe_backoff.lock().remove(&entry.id);
                     alert_round.retired_quota_exceeded.insert(entry.id, episode);
                     continue;
                 }
@@ -2023,6 +2095,7 @@ impl AdminService {
                                 .valid_until
                                 .is_none_or(|expiry| expiry.is_finite() && expiry > now_ts)
                     }) {
+                        self.quota_exceeded_probe_backoff.lock().remove(&entry.id);
                         alert_round.balances.insert(
                             entry.id,
                             BalanceSample {
@@ -2037,8 +2110,33 @@ impl AdminService {
                     }
                 }
 
+                // 若该已禁用超额账号此前多次补采失败，尚在退避期内则跳过上游调用，避免每 5 分钟机械刷屏报错。
+                if let Some(backoff) = self.quota_exceeded_probe_backoff.lock().get(&entry.id).cloned()
+                    && backoff.matches_trigger(&episode, valid_until_expired, quota_recovery_probe)
+                    && std::time::Instant::now() < backoff.next_retry_at
+                {
+                    if cycle_ended {
+                        alert_round.retired_quota_exceeded.insert(entry.id, episode);
+                    } else if self.current_quota_exceeded_episode(entry.id).as_deref()
+                        == Some(episode.as_str())
+                    {
+                        alert_round.balances.insert(
+                            entry.id,
+                            BalanceSample {
+                                queried_at: Utc::now().timestamp(),
+                                balance: None,
+                                valid_until: None,
+                                invalid_quota: backoff.invalid_quota,
+                                confirmed_quota_exceeded_at: Some(episode),
+                            },
+                        );
+                    }
+                    continue;
+                }
+
                 match self.fetch_balance(entry.id).await {
                     Ok((balance, valid_until)) => {
+                        self.quota_exceeded_probe_backoff.lock().remove(&entry.id);
                         let queried_i64 = Utc::now().timestamp();
                         let queried_ts = queried_i64 as f64;
                         let untouched_new_cycle = relevant_reset_at.is_none()
@@ -2158,7 +2256,45 @@ impl AdminService {
                         success += 1;
                     }
                     Err(e) => {
-                        tracing::warn!("后台刷新凭据 #{} 余额失败: {}", entry.id, e);
+                        let invalid_quota = matches!(e, AdminServiceError::InvalidBalance { .. });
+                        let permanent_like = is_permanent_like_quota_probe_error(&e);
+                        let (failures, delay) = {
+                            let mut map = self.quota_exceeded_probe_backoff.lock();
+                            let prev = map
+                                .get(&entry.id)
+                                .filter(|b| {
+                                    b.matches_trigger(
+                                        &episode,
+                                        valid_until_expired,
+                                        quota_recovery_probe,
+                                    )
+                                })
+                                .map(|b| b.consecutive_failures)
+                                .unwrap_or(0);
+                            let next_failures = prev.saturating_add(1);
+                            let delay =
+                                QuotaProbeBackoff::next_delay(next_failures, permanent_like);
+                            map.insert(
+                                entry.id,
+                                QuotaProbeBackoff {
+                                    episode: episode.clone(),
+                                    valid_until_expired,
+                                    quota_recovery_probe,
+                                    consecutive_failures: next_failures,
+                                    next_retry_at: std::time::Instant::now() + delay,
+                                    invalid_quota,
+                                },
+                            );
+                            (next_failures, delay)
+                        };
+                        tracing::warn!(
+                            credential_id = entry.id,
+                            consecutive_failures = failures,
+                            backoff_secs = delay.as_secs(),
+                            "后台刷新禁用态超额凭据 #{} 余额失败（已进入退避）: {}",
+                            entry.id,
+                            e
+                        );
                         if cycle_ended {
                             alert_round.retired_quota_exceeded.insert(entry.id, episode);
                         } else if self.current_quota_exceeded_episode(entry.id).as_deref()
@@ -2170,10 +2306,7 @@ impl AdminService {
                                     queried_at: Utc::now().timestamp(),
                                     balance: None,
                                     valid_until: None,
-                                    invalid_quota: matches!(
-                                        e,
-                                        AdminServiceError::InvalidBalance { .. }
-                                    ),
+                                    invalid_quota,
                                     confirmed_quota_exceeded_at: Some(episode),
                                 },
                             );
@@ -2184,6 +2317,8 @@ impl AdminService {
                 tokio::time::sleep(std::time::Duration::from_millis(400)).await;
                 continue;
             }
+
+            self.quota_exceeded_probe_backoff.lock().remove(&entry.id);
 
             match self.fetch_balance(entry.id).await {
                 Ok((balance, valid_until)) => {
@@ -6414,7 +6549,13 @@ mod tests {
         };
         let service = proxy_rotation_service(vec![credential], None, true, true);
         assert_eq!(service.detect_credential_proxies(), 1);
+        // 前两次探测失败仅属瞬时抖动（Degraded），不得立即把在线凭据切走换 IP / 回退直连
         assert_eq!(service.proxy_pool.check_all_for_url("http://example.test/health").await.unhealthy, 1);
+        assert_eq!(service.rotate_unavailable_credential_proxies().switched_to_direct, 0);
+        assert_eq!(service.proxy_pool.check_all_for_url("http://example.test/health").await.unhealthy, 1);
+        assert_eq!(service.rotate_unavailable_credential_proxies().switched_to_direct, 0);
+        // 连续第 3 次失败触发自动禁用（Unavailable），此时才回退临时直连
+        assert_eq!(service.proxy_pool.check_all_for_url("http://example.test/health").await.auto_disabled, 1);
         assert_eq!(service.rotate_unavailable_credential_proxies().switched_to_direct, 1);
         let direct = service.token_manager.clone_credential(1).unwrap();
         assert!(direct.proxy_temporary_direct);
@@ -7447,6 +7588,10 @@ mod cache_metering_config_tests {
             .valid_until = Some((now - 1) as f64);
         let (ok, err) = service.refresh_all_balances().await;
         assert_eq!((ok, err), (0, 1));
+
+        // 4. 连续失败后进入指数退避：紧接着再次调用不应重复发起上游请求（避免 5 分钟刷屏报错）
+        let (ok2, err2) = service.refresh_all_balances().await;
+        assert_eq!((ok2, err2), (0, 0));
 
         // 4. 到达 next_reset_at 且未开启自动恢复（默认 false）：零上游请求自动退出新周期池统计
         {

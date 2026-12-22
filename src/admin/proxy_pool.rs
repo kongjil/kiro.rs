@@ -199,7 +199,10 @@ pub struct CheckSummary {
 pub enum ProxyAvailability {
     /// 已登记且可用（启用且最近一次探测未失败）
     Available,
-    /// 已登记但不可用（被禁用，或最近一次探测失败）
+    /// 已登记且仍启用，但最近探测出现偶发抖动（失败次数未达连续自动禁用阈值 `MAX_PROXY_PROBE_FAILURES`）。
+    /// 不应据此立即把在线凭据切走换 IP，也不应把临时直连凭据恢复回该代理。
+    Degraded,
+    /// 已登记且确认不可用（手动禁用，或连续探测失败达阈值 / 纯净度判脏而自动禁用）
     Unavailable,
     /// 未登记，无判定依据
     Untracked,
@@ -550,10 +553,9 @@ impl ProxyPoolManager {
     pub fn availability(&self, url: &str) -> ProxyAvailability {
         match self.entries.lock().iter().find(|e| e.url == url) {
             None => ProxyAvailability::Untracked,
-            Some(e) if e.enabled && e.health != ProxyHealth::Unhealthy => {
-                ProxyAvailability::Available
-            }
-            Some(_) => ProxyAvailability::Unavailable,
+            Some(e) if !e.enabled => ProxyAvailability::Unavailable,
+            Some(e) if e.health == ProxyHealth::Unhealthy => ProxyAvailability::Degraded,
+            Some(_) => ProxyAvailability::Available,
         }
     }
 
@@ -566,10 +568,12 @@ impl ProxyPoolManager {
             }
         }) {
             None => ProxyAvailability::Untracked,
-            Some(entry) if !entry.enabled && !entry.auto_disabled => ProxyAvailability::Unavailable,
-            Some(entry) if entry.auto_detected && entry.health == ProxyHealth::Unknown => ProxyAvailability::Untracked,
-            Some(entry) if entry.enabled && entry.health != ProxyHealth::Unhealthy => ProxyAvailability::Available,
-            Some(_) => ProxyAvailability::Unavailable,
+            Some(entry) if !entry.enabled => ProxyAvailability::Unavailable,
+            Some(entry) if entry.auto_detected && entry.health == ProxyHealth::Unknown => {
+                ProxyAvailability::Untracked
+            }
+            Some(entry) if entry.health == ProxyHealth::Unhealthy => ProxyAvailability::Degraded,
+            Some(_) => ProxyAvailability::Available,
         }
     }
 
@@ -1320,6 +1324,40 @@ mod tests {
         );
 
         mgr.set_enabled(entry.id, false).unwrap();
+        assert_eq!(
+            mgr.availability("socks5://127.0.0.1:1080"),
+            ProxyAvailability::Unavailable
+        );
+    }
+
+    #[test]
+    fn single_probe_failure_marks_degraded_until_auto_disable_threshold() {
+        let mgr = ProxyPoolManager::new(None, TlsBackend::Rustls);
+        let entry = mgr.add("socks5://127.0.0.1:1080".to_string(), None).unwrap();
+        let err = ProbeResult::Err {
+            error: "transient timeout".to_string(),
+        };
+
+        // 连续失败 1..MAX-1 次：标记为 Degraded，未达自动禁用阈值不判 Unavailable
+        for _ in 1..MAX_PROXY_PROBE_FAILURES {
+            {
+                let mut entries = mgr.entries.lock();
+                let target = entries.iter_mut().find(|e| e.id == entry.id).unwrap();
+                ProxyPoolManager::apply_probe_result(target, &err);
+            }
+            assert_eq!(
+                mgr.availability("socks5://127.0.0.1:1080"),
+                ProxyAvailability::Degraded
+            );
+            assert!(mgr.assignable_urls().is_empty());
+        }
+
+        // 达到 MAX_PROXY_PROBE_FAILURES：自动禁用并判 Unavailable
+        {
+            let mut entries = mgr.entries.lock();
+            let target = entries.iter_mut().find(|e| e.id == entry.id).unwrap();
+            ProxyPoolManager::apply_probe_result(target, &err);
+        }
         assert_eq!(
             mgr.availability("socks5://127.0.0.1:1080"),
             ProxyAvailability::Unavailable

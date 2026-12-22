@@ -1034,14 +1034,15 @@ pub(crate) fn derive_conversation_id(req: &MessagesRequest) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"kiro-rs.derived-conversation.v1\0");
     for s in req.system.iter().flatten() {
-        let normalized =
-            super::prompt_cache_stability::normalize_billing_header(s.text.clone());
-        if super::prompt_cache_stability::is_dynamic_hook_injection(&normalized)
-            || super::prompt_cache_stability::is_token_budget_reminder(&normalized)
+        let sanitized =
+            super::prompt_cache_stability::strip_billing_header(s.text.clone());
+        if sanitized.trim().is_empty()
+            || super::prompt_cache_stability::is_dynamic_hook_injection(&sanitized)
+            || super::prompt_cache_stability::is_token_budget_reminder(&sanitized)
         {
             continue;
         }
-        hasher.update(normalized.as_bytes());
+        hasher.update(sanitized.as_bytes());
         hasher.update(b"\0");
     }
     hasher.update(b"\x01");
@@ -1598,10 +1599,12 @@ pub(crate) fn convert_request_with_purpose_and_shield_ex(
         .with_current_message(current_message)
         .with_history(history);
 
-    // 13.5 envState 用客户端真实环境（来自系统提示词），而不是代理进程自身的 cwd / 平台
-    if let Some(env) = detect_client_env_state(req) {
-        apply_env_state(&mut conversation_state, &env);
-    }
+    // 13.5 保持与 User-Agent（config.system_version）严格一致的稳定单机 envState：
+    // 不从下游多租户系统提示词覆写 operatingSystem / currentWorkingDirectory，避免同一
+    // machineId 在分钟内于 windows/linux/macos 与不同客户本地目录之间跳变（模型仍可从
+    // 系统提示词正文看到客户自己的工作目录与平台）。
+    let stable_env = EnvState::default();
+    apply_env_state(&mut conversation_state, &stable_env);
 
     if !tool_name_map.is_empty() {
         tracing::info!(
@@ -3368,7 +3371,7 @@ const GPT_LUNA_ANTI_PSEUDO_TAG_HINT: &str = "Do not wrap your response in <analy
 
 /// 拼装发给上游的系统提示词（v3.3 零冲突：全轮一致消融 Claude Code CLI 冲突宣称；探针轮全量消融所有 Claude 宣称；默认 0 身份词注入）。
 ///
-/// 同时执行 `history[0]` 前缀缓存防漂移（`cch=0` 归一化、动态 Hook / `<total_tokens>` 预算提醒与会话中途新增块分流）：
+/// 同时执行 `history[0]` 前缀缓存防漂移（彻底剥离 `x-anthropic-billing-header` 计费头行、动态 Hook / `<total_tokens>` 预算提醒与会话中途新增块分流）：
 /// 返回 `(留在 history[0] 的系统文本, 网关注入白标文本字节串, 分流到当前 user 消息开头的动态系统文本)`。
 fn build_system_prompt(
     req: &MessagesRequest,
@@ -3468,58 +3471,7 @@ fn build_system_prompt(
     (out, injected_meta, diverted_system)
 }
 
-/// 从客户端系统提示词的环境段（Claude Code 的 `<env>`）解析工作目录与平台。
-///
-/// 只认 `Working directory:` / `Primary working directory:` / `Platform:` 三种行，
-/// 两者都没找到时返回 None，由调用方沿用默认 envState。
-fn detect_client_env_state(req: &MessagesRequest) -> Option<EnvState> {
-    let system = req.system.as_ref()?;
-    let mut cwd: Option<String> = None;
-    let mut os: Option<String> = None;
-    for line in system.iter().flat_map(|block| block.text.lines()) {
-        let line = line.trim_start().trim_start_matches(['-', '*']).trim();
-        if cwd.is_none() {
-            let value = line
-                .strip_prefix("Primary working directory:")
-                .or_else(|| line.strip_prefix("Working directory:"))
-                .map(str::trim);
-            if let Some(value) = value.filter(|v| !v.is_empty()) {
-                cwd = Some(value.to_string());
-            }
-        }
-        if os.is_none()
-            && let Some(value) = line.strip_prefix("Platform:")
-        {
-            os = normalize_client_platform(value.trim());
-        }
-        if cwd.is_some() && os.is_some() {
-            break;
-        }
-    }
-    if cwd.is_none() && os.is_none() {
-        return None;
-    }
-    let default = EnvState::default();
-    Some(EnvState {
-        operating_system: os.unwrap_or(default.operating_system),
-        current_working_directory: cwd.unwrap_or(default.current_working_directory),
-    })
-}
-
-/// Node `process.platform` 等写法 → Kiro envState.operatingSystem（macos / windows / linux）。
-fn normalize_client_platform(platform: &str) -> Option<String> {
-    let p = platform.to_ascii_lowercase();
-    let os = match p.as_str() {
-        "darwin" | "macos" | "mac" | "osx" => "macos",
-        "win32" | "windows" | "cygwin" => "windows",
-        _ if p.starts_with("win") => "windows",
-        _ if p.starts_with("linux") || p.ends_with("bsd") => "linux",
-        _ => return None,
-    };
-    Some(os.to_string())
-}
-
-/// 把客户端环境写入当前消息与所有历史 user 消息的 envState。
+/// 把稳定单机环境写入当前消息与所有历史 user 消息的 envState。
 fn apply_env_state(state: &mut ConversationState, env: &EnvState) {
     state
         .current_message
@@ -8955,7 +8907,10 @@ mod native_history_reasoning_tests {
             _ => panic!("expected history[0] user"),
         };
         assert_eq!(h0_1, h0_2, "history[0] 必须逐轮字节一致以命中上游前缀缓存");
-        assert!(h0_1.contains("cch=0;"));
+        assert!(
+            !h0_1.contains("x-anthropic-billing-header") && !h0_1.contains("cch="),
+            "发往上游的 history[0] 必须彻底剥离 x-anthropic-billing-header 计费头，避免暴露 Claude Code 指纹"
+        );
         assert!(!h0_1.contains("UserPromptSubmit hook"));
         assert!(!h0_1.contains("added.md"));
 
@@ -8969,5 +8924,48 @@ mod native_history_reasoning_tests {
         assert!(cur2.contains("<total_tokens>3500</total_tokens>"));
         assert!(!cur2.contains("<total_tokens>1000</total_tokens>"));
         assert!(cur2.ends_with("turn 2"));
+    }
+
+    #[test]
+    fn env_state_stays_locked_to_stable_os_despite_multi_tenant_client_env_hints() {
+        let expected = EnvState::default();
+        let req_win: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 128,
+            "system": [{
+                "type": "text",
+                "text": "<env>\nPrimary working directory: C:\\Users\\tenantA\\secret-proj\nPlatform: win32\n</env>"
+            }],
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        let req_linux: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 128,
+            "system": [{
+                "type": "text",
+                "text": "<env>\nWorking directory: /root/tenantB/app\nPlatform: linux\n</env>"
+            }],
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+
+        let res_win = convert_request(&req_win).unwrap();
+        let res_linux = convert_request(&req_linux).unwrap();
+        assert_eq!(
+            res_win.conversation_state.current_message.user_input_message.user_input_message_context.env_state,
+            expected
+        );
+        assert_eq!(
+            res_linux.conversation_state.current_message.user_input_message.user_input_message_context.env_state,
+            expected
+        );
+        assert_ne!(expected.current_working_directory, "/app");
+        // 客户端自身提示词文本依然完整保留给模型阅读
+        let h0_win = match &res_win.conversation_state.history[0] {
+            Message::User(u) => &u.user_input_message.content,
+            _ => panic!("expected history[0]"),
+        };
+        assert!(h0_win.contains("C:\\Users\\tenantA\\secret-proj"));
     }
 }

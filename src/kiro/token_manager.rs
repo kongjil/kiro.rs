@@ -604,6 +604,11 @@ fn set_user_preference_body(
 }
 
 /// 获取使用额度信息
+///
+/// 默认使用实时统一的 Kiro IDE 版本号（与流式对话、`ListAvailableModels` 保持一致），
+/// 避免同一设备指纹在余额接口与对话接口混发 `0.9.2` / 新版两个版本号。
+/// 仅对无真实 `profileArn` 的旧 BuilderID 账号，在最新版返回非封禁 `400/403` 时回退一次
+/// [`USAGE_API_KIRO_VERSION`]。
 pub(crate) async fn get_usage_limits(
     credentials: &KiroCredentials,
     config: &Config,
@@ -611,32 +616,34 @@ pub(crate) async fn get_usage_limits(
     token: &str,
     proxy: Option<&ProxyConfig>,
 ) -> anyhow::Result<UsageLimitsResponse> {
-    match get_usage_limits_with_version(
-        credentials,
-        config,
-        api_domain,
-        token,
-        proxy,
-        USAGE_API_KIRO_VERSION,
-    )
-    .await
+    let latest = crate::kiro::kiro_version::effective(&config.kiro_version);
+    match get_usage_limits_with_version(credentials, config, api_domain, token, proxy, &latest)
+        .await
     {
         Ok(data) => Ok(data),
-        Err((true, first_err)) => {
-            let latest = crate::kiro::kiro_version::effective(&config.kiro_version);
-            if latest == USAGE_API_KIRO_VERSION {
+        Err((can_legacy_fallback, first_err)) => {
+            if !can_legacy_fallback
+                || credentials.effective_profile_arn().is_some()
+                || latest == USAGE_API_KIRO_VERSION
+            {
                 return Err(first_err);
             }
             tracing::info!(
-                old_version = USAGE_API_KIRO_VERSION,
-                new_version = %latest,
-                "getUsageLimits 遇到上游版本淘汰（FEATURE_NOT_SUPPORTED），自动切换新版 Kiro UA 重试"
+                latest_version = %latest,
+                legacy_version = USAGE_API_KIRO_VERSION,
+                "无 profileArn 的旧 BuilderID 账号使用新版 UA 调用 getUsageLimits 失败，回退兼容版本重试一次"
             );
-            get_usage_limits_with_version(credentials, config, api_domain, token, proxy, &latest)
-                .await
-                .map_err(|(_, err)| err)
+            get_usage_limits_with_version(
+                credentials,
+                config,
+                api_domain,
+                token,
+                proxy,
+                USAGE_API_KIRO_VERSION,
+            )
+            .await
+            .map_err(|(_, _)| first_err)
         }
-        Err((false, err)) => Err(err),
     }
 }
 
@@ -706,7 +713,7 @@ async fn get_usage_limits_with_version(
 
         if is_unsupported_kiro_version(status.as_u16(), &body_text) {
             return Err((
-                true,
+                false,
                 anyhow::anyhow!(
                     "当前 Kiro IDE 版本 ({}) 已不被上游支持: {} {}",
                     kiro_version,
@@ -735,6 +742,11 @@ async fn get_usage_limits_with_version(
             continue;
         }
 
+        let is_suspended = crate::kiro::endpoint::default_is_account_suspended(&body_text);
+        let can_legacy_fallback = matches!(status.as_u16(), 400 | 403)
+            && !is_suspended
+            && credentials.effective_profile_arn().is_none();
+
         let error_msg = match status.as_u16() {
             401 => "认证失败，Token 无效或已过期",
             403 => "权限不足，无法获取使用额度",
@@ -742,7 +754,10 @@ async fn get_usage_limits_with_version(
             500..=599 => "服务器错误，AWS 服务暂时不可用",
             _ => "获取使用额度失败",
         };
-        return Err((false, anyhow::anyhow!("{}: {} {}", error_msg, status, body_text)));
+        return Err((
+            can_legacy_fallback,
+            anyhow::anyhow!("{}: {} {}", error_msg, status, body_text),
+        ));
     }
 
     // 所有候选端点均失败（理论上循环内已 return / bail，此处为兜底）
@@ -893,7 +908,7 @@ pub(crate) async fn list_available_profiles(
     let sso_region = credentials.effective_auth_region(config);
     let candidates = rest_api_region_candidates(sso_region);
     let machine_id = machine_id::generate_from_credentials(credentials, config);
-    let kiro_version = USAGE_API_KIRO_VERSION;
+    let kiro_version = available_models_kiro_version(config);
     let os_name = &config.system_version;
     let node_version = &config.node_version;
 
@@ -991,7 +1006,7 @@ pub(crate) async fn set_user_preference(
     let sso_region = credentials.effective_auth_region(config);
     let candidates = rest_api_region_candidates(sso_region);
     let machine_id = machine_id::generate_from_credentials(credentials, config);
-    let kiro_version = USAGE_API_KIRO_VERSION;
+    let kiro_version = available_models_kiro_version(config);
     let os_name = &config.system_version;
     let node_version = &config.node_version;
 
@@ -1502,6 +1517,14 @@ pub struct MultiTokenManager {
     stats_dirty: AtomicBool,
     /// 每个凭据最后一次成功加载的完整模型列表。
     model_cache: Mutex<HashMap<u64, ModelCacheEntry>>,
+    /// 运行期单模型拒绝表：`credential_id -> { model_id_lower -> refused_at }`。
+    ///
+    /// 当某个账号在对话时对单一模型（如 Opus）返回 `400 INVALID_MODEL_ID` 时，
+    /// 在不缩短 `model_cache_ttl_secs`、也不禁用该账号的前提下，立即仅屏蔽该账号的该模型，
+    /// 保留其继续服务 Sonnet/其他健康模型的能力。
+    refused_models: Mutex<HashMap<u64, HashMap<String, Instant>>>,
+    /// 单凭据因 `INVALID_MODEL_ID` 触发后台 `ListAvailableModels` 刷新的防抖时间戳。
+    last_refusal_model_refresh: Mutex<HashMap<u64, Instant>>,
     /// 每凭据单飞锁，避免并发模型列表请求重复访问上游。
     model_refresh_locks: Mutex<HashMap<u64, Arc<TokioMutex<()>>>>,
     /// 限制同时访问 ListAvailableModels 的凭据数。
@@ -1538,6 +1561,10 @@ pub const MAX_ACCOUNT_RPM: u32 = 100_000;
 const MAX_CONCURRENCY_WAIT_SECS: u64 = 600;
 /// 统计数据持久化防抖间隔
 const STATS_SAVE_DEBOUNCE: StdDuration = StdDuration::from_secs(30);
+/// 运行期单模型拒绝冷却时长（15 分钟；手动刷新缓存/重登/换代理会立即清除）
+const REFUSED_MODEL_COOLDOWN: StdDuration = StdDuration::from_secs(15 * 60);
+/// 单号触发 `INVALID_MODEL_ID` 后异步刷新 `ListAvailableModels` 的最小间隔（防抖 60 秒）
+const REFUSAL_MODEL_REFRESH_DEBOUNCE: StdDuration = StdDuration::from_secs(60);
 
 /// 在途请求引用计数守卫
 ///
@@ -1721,7 +1748,13 @@ impl MultiTokenManager {
                 if cred.fill_default_profile_arn() {
                     has_new_ids = true;
                 }
-                if cred.machine_id.is_none() {
+                if cred
+                    .machine_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                {
                     cred.machine_id =
                         Some(machine_id::generate_from_credentials(&cred, config_ref));
                     has_new_machine_ids = true;
@@ -1902,6 +1935,8 @@ impl MultiTokenManager {
             last_stats_save_at: Mutex::new(None),
             stats_dirty: AtomicBool::new(false),
             model_cache: Mutex::new(HashMap::new()),
+            refused_models: Mutex::new(HashMap::new()),
+            last_refusal_model_refresh: Mutex::new(HashMap::new()),
             model_refresh_locks: Mutex::new(HashMap::new()),
             model_refresh_semaphore: Semaphore::new(4),
             model_cache_generations: Mutex::new(HashMap::new()),
@@ -2009,6 +2044,8 @@ impl MultiTokenManager {
         let mut generations = self.model_cache_generations.lock();
         *generations.entry(id).or_insert(0) += 1;
         self.model_cache.lock().remove(&id);
+        self.refused_models.lock().remove(&id);
+        self.last_refusal_model_refresh.lock().remove(&id);
     }
 
     fn remove_model_cache(&self, id: u64) {
@@ -2019,6 +2056,97 @@ impl MultiTokenManager {
     pub fn invalidate_all_model_caches(&self) {
         self.model_cache_epoch.fetch_add(1, Ordering::Relaxed);
         self.model_cache.lock().clear();
+        self.refused_models.lock().clear();
+        self.last_refusal_model_refresh.lock().clear();
+    }
+
+    fn is_model_refused(&self, id: u64, model: &str) -> bool {
+        let key = model.to_ascii_lowercase();
+        let mut map = self.refused_models.lock();
+        let Some(by_model) = map.get_mut(&id) else {
+            return false;
+        };
+        let Some(refused_at) = by_model.get(&key).copied() else {
+            return false;
+        };
+        if refused_at.elapsed() < REFUSED_MODEL_COOLDOWN {
+            true
+        } else {
+            by_model.remove(&key);
+            if by_model.is_empty() {
+                map.remove(&id);
+            }
+            false
+        }
+    }
+
+    /// 运行期单号掉模型自愈：收到上游 `400 INVALID_MODEL_ID` 后仅屏蔽该账号的该模型、
+    /// 从现有模型缓存摘除该项、立即解绑会话粘性，并防抖触发一次后台模型列表同步。
+    ///
+    /// 不增加凭据失败计数，也不禁用凭据，确保其剩余健康模型（如 Sonnet）可继续正常服务。
+    pub fn report_model_refused_for_request(
+        self: &Arc<Self>,
+        id: u64,
+        model: &str,
+        session_id: Option<&str>,
+    ) {
+        let normalized = model.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        {
+            let mut map = self.refused_models.lock();
+            map.entry(id).or_default().insert(normalized, now);
+        }
+        {
+            let mut cache = self.model_cache.lock();
+            if let Some(entry) = cache.get_mut(&id) {
+                entry
+                    .response
+                    .models
+                    .retain(|m| !m.model_id.eq_ignore_ascii_case(model));
+            }
+        }
+        if let Some(session) = session_id {
+            self.session_affinity.unbind_if_matches(session, id);
+        }
+
+        let should_spawn_refresh = {
+            let mut last_map = self.last_refusal_model_refresh.lock();
+            let due = last_map
+                .get(&id)
+                .is_none_or(|ts| ts.elapsed() >= REFUSAL_MODEL_REFRESH_DEBOUNCE);
+            if due {
+                last_map.insert(id, now);
+            }
+            due
+        };
+
+        if !should_spawn_refresh || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+
+        #[cfg(test)]
+        if self.test_models_fetcher.lock().is_none() {
+            return;
+        }
+
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            match manager.refresh_model_cache_for(id, true).await {
+                Ok(response) => tracing::info!(
+                    credential_id = id,
+                    models = response.models.len(),
+                    "单号掉模型后后台同步 ListAvailableModels 完成"
+                ),
+                Err(error) => tracing::debug!(
+                    credential_id = id,
+                    error = %error,
+                    "单号掉模型后后台同步 ListAvailableModels 失败（维持运行期局部屏蔽）"
+                ),
+            }
+        });
     }
 
     fn model_refresh_lock(&self, id: u64) -> Arc<TokioMutex<()>> {
@@ -2047,6 +2175,9 @@ impl MultiTokenManager {
         let Some(model) = model else {
             return CachedModelSupport::Unknown;
         };
+        if self.is_model_refused(id, model) {
+            return CachedModelSupport::Unsupported;
+        }
         let cache = self.model_cache.lock();
         let Some(entry) = cache.get(&id) else {
             return CachedModelSupport::Unknown;
@@ -2187,6 +2318,36 @@ impl MultiTokenManager {
             })
             .map(|entry| entry.id)
             .collect()
+    }
+
+    /// 返回用于 Kiro IDE 版本元数据拉取的候选代理序列：
+    /// 1. 全局代理（若已配置）；
+    /// 2. 直连（`None`）；
+    /// 3. 至多 3 个已启用凭据的有效代理（去重），解决未配全局代理、仅配凭据代理的部署拉取失败问题。
+    pub fn version_refresher_proxy_candidates(&self) -> Vec<Option<ProxyConfig>> {
+        let mut candidates: Vec<Option<ProxyConfig>> = Vec::new();
+        let global_proxy = self.proxy.lock().clone();
+        if let Some(proxy) = global_proxy.as_ref() {
+            candidates.push(Some(proxy.clone()));
+        }
+        candidates.push(None);
+
+        let entries = self.entries.lock();
+        let mut cred_proxies_added = 0usize;
+        for entry in entries.iter().filter(|e| !e.disabled) {
+            let Some(proxy) = entry.credentials.effective_proxy(global_proxy.as_ref()) else {
+                continue;
+            };
+            if candidates.iter().any(|existing| existing.as_ref() == Some(&proxy)) {
+                continue;
+            }
+            candidates.push(Some(proxy));
+            cred_proxies_added += 1;
+            if cred_proxies_added >= 3 {
+                break;
+            }
+        }
+        candidates
     }
 
     /// 返回当前客户端分组可访问凭据的动态模型并集原始项。
@@ -5270,7 +5431,18 @@ impl MultiTokenManager {
         validated_cred.region = new_cred.region;
         validated_cred.auth_region = new_cred.auth_region;
         validated_cred.api_region = new_cred.api_region;
-        validated_cred.machine_id = new_cred.machine_id;
+        validated_cred.machine_id = new_cred
+            .machine_id
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        // 运行时新加/导入/OAuth 登录入库的凭据立即冻结并持久化 machineId，
+        // 避免首次 OAuth refreshToken 轮换后派生出完全不同的新硬件设备指纹。
+        if validated_cred.machine_id.is_none() {
+            validated_cred.machine_id = Some(machine_id::generate_from_credentials(
+                &validated_cred,
+                &self.config,
+            ));
+        }
         validated_cred.email = new_cred.email;
         validated_cred.proxy_url = new_cred.proxy_url;
         validated_cred.proxy_username = new_cred.proxy_username;
@@ -5677,6 +5849,21 @@ impl MultiTokenManager {
             let keep_proxy_precheck =
                 entry.disabled && entry.disabled_reason == Some(DisabledReason::ProxyPrecheck);
 
+            // 若旧凭据尚未持久化 machineId，在覆写 refreshToken 前先基于原凭据冻结设备指纹
+            if entry
+                .credentials
+                .machine_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                entry.credentials.machine_id = Some(machine_id::generate_from_credentials(
+                    &entry.credentials,
+                    &self.config,
+                ));
+            }
+
             entry.credentials.refresh_token = Some(new_refresh_token);
             entry.credentials.access_token = new_access_token.filter(|s| !s.is_empty());
             entry.credentials.expires_at = new_expires_at.filter(|s| !s.is_empty());
@@ -5736,6 +5923,20 @@ impl MultiTokenManager {
             let entry = &mut entries[idx];
             let keep_proxy_precheck =
                 entry.disabled && entry.disabled_reason == Some(DisabledReason::ProxyPrecheck);
+
+            if entry
+                .credentials
+                .machine_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                entry.credentials.machine_id = Some(machine_id::generate_from_credentials(
+                    &entry.credentials,
+                    &self.config,
+                ));
+            }
 
             entry.credentials.access_token = Some(update.access_token);
             entry.credentials.refresh_token = Some(update.refresh_token);
@@ -5803,6 +6004,20 @@ impl MultiTokenManager {
             let entry = &mut entries[idx];
             let keep_proxy_precheck =
                 entry.disabled && entry.disabled_reason == Some(DisabledReason::ProxyPrecheck);
+
+            if entry
+                .credentials
+                .machine_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                entry.credentials.machine_id = Some(machine_id::generate_from_credentials(
+                    &entry.credentials,
+                    &self.config,
+                ));
+            }
 
             entry.credentials.access_token = Some(update.access_token);
             entry.credentials.refresh_token = Some(update.refresh_token);
@@ -11496,6 +11711,53 @@ mod tests {
         let snap = manager.snapshot();
         assert_eq!(snap.entries[0].disabled, true);
         assert_eq!(snap.entries[0].disabled_reason.as_deref(), Some("Suspended"));
+    }
+
+    #[tokio::test]
+    async fn add_credential_freezes_machine_id_immediately() {
+        let manager =
+            Arc::new(MultiTokenManager::new(Config::default(), vec![], None, None, false).unwrap());
+        let new_cred = KiroCredentials {
+            auth_method: Some("api_key".into()),
+            kiro_api_key: Some("ksk_freeze_machine_id_test".into()),
+            machine_id: None,
+            ..Default::default()
+        };
+        let id = manager.add_credential(new_cred).await.unwrap();
+        let stored = manager.clone_credential(id).unwrap();
+        let frozen = stored
+            .machine_id
+            .as_deref()
+            .expect("运行时新增凭据必须立即冻结并存储 machine_id");
+        assert_eq!(frozen.len(), 64);
+        assert!(frozen.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn version_refresher_proxy_candidates_dedup_and_cap_credential_proxies() {
+        let creds: Vec<KiroCredentials> = (1..=5)
+            .map(|i| KiroCredentials {
+                id: Some(i),
+                proxy_url: Some(format!("socks5://10.0.0.{}:1080", i)),
+                ..Default::default()
+            })
+            .collect();
+        let manager = MultiTokenManager::new(
+            Config::default(),
+            creds,
+            Some(ProxyConfig::new("http://10.0.0.254:8080")),
+            None,
+            false,
+        )
+        .unwrap();
+        let candidates = manager.version_refresher_proxy_candidates();
+        // 1 global + 1 direct(None) + at most 3 credential proxies = 5
+        assert_eq!(candidates.len(), 5);
+        assert_eq!(
+            candidates[0].as_ref().map(|p| p.url.as_str()),
+            Some("http://10.0.0.254:8080")
+        );
+        assert!(candidates[1].is_none());
     }
 }
 

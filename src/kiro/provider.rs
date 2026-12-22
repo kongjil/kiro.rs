@@ -44,6 +44,11 @@ const MAX_TOTAL_RETRIES: usize = 4;
 /// 拉长客户端等待，因此只多试两次，仍失败就返回 529 交给客户端按 `Retry-After` 重试。
 const MAX_OVERLOAD_RETRIES: usize = 2;
 
+/// 单号运行期掉模型（`400 INVALID_MODEL_ID`）在单次请求内的最大换号重试次数上限。
+///
+/// 防止请求了一个全池都不支持的未知模型时把所有凭据扫一遍。
+const MAX_MODEL_REFUSAL_RETRIES: usize = 3;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModelApi429Action {
     Failover,
@@ -970,9 +975,10 @@ impl KiroProvider {
         let max_retries = (total_credentials * MAX_RETRIES_PER_CREDENTIAL).min(MAX_TOTAL_RETRIES);
         let mut last_error: Option<anyhow::Error> = None;
         let mut force_refreshed: HashSet<u64> = HashSet::new();
-        // 本次请求内报过模型过载的账号：重试时优先换别的账号，不写全局冷却
+        // 本次请求内报过模型过载或单模型拒绝的账号：重试时换别的健康账号
         let mut overloaded: HashSet<u64> = HashSet::new();
         let mut overload_retries = 0;
+        let mut model_refusal_retries = 0;
         let api_type = if is_stream { "流式" } else { "非流式" };
         // Keep the canonical body: endpoint-specific transformations must run again
         // after stripping history, especially if a later attempt selects another endpoint.
@@ -1315,6 +1321,48 @@ impl KiroProvider {
                         "上游拒绝历史思考签名，移除 history reasoningContent 后重试一次"
                     );
                     continue;
+                }
+                // 单号运行期掉模型自愈（如某号突然失去 Opus 权限返回 `400 INVALID_MODEL_ID`）：
+                // 仅局部屏蔽该账号上的该模型并解绑本会话粘性，不禁用整个账号（剩余 Sonnet 额度可继续用）；
+                // 若池内还有其他支持该模型的健康账号，就在本次请求内无缝换号重试。
+                if endpoint.is_model_not_supported(&body)
+                    && let Some(ref req_model) = model
+                {
+                    self.token_manager.report_model_refused_for_request(
+                        ctx.id,
+                        req_model,
+                        session_id.as_deref(),
+                    );
+                    overloaded.insert(ctx.id);
+                    model_refusal_retries += 1;
+                    let can_switch = model_refusal_retries <= MAX_MODEL_REFUSAL_RETRIES
+                        && attempt + 1 < max_retries
+                        && self.token_manager.has_selectable_excluding(
+                            model.as_deref(),
+                            group,
+                            &overloaded,
+                            true,
+                        );
+                    if can_switch {
+                        tracing::warn!(
+                            credential_id = ctx.id,
+                            model = %req_model,
+                            attempt = attempt + 1,
+                            max_retries,
+                            "API 请求失败（凭据 #{} 不支持/已掉模型 {}，已局部拉黑该模型并换号重试）: {} {}",
+                            ctx.id,
+                            req_model,
+                            status,
+                            body
+                        );
+                        last_error = Some(anyhow::anyhow!(
+                            "{} API 请求失败: {} {}",
+                            api_type,
+                            status,
+                            body
+                        ));
+                        continue;
+                    }
                 }
                 anyhow::bail!("{} API 请求失败: {} {}", api_type, status, body);
             }
@@ -2415,5 +2463,155 @@ mod history_reasoning_retry_tests {
         // 4) 503 瞬态错误归类为 Inconclusive，不误判封号
         let (inconclusive, _) = run_probe(StatusCode::SERVICE_UNAVAILABLE, r#"{"message":"busy"}"#).await;
         assert_eq!(inconclusive.status, SuspensionProbeStatus::Inconclusive);
+    }
+
+    #[tokio::test]
+    async fn call_api_fails_over_on_400_invalid_model_id_and_keeps_other_models_on_credential() {
+        use axum::{Router, body::Bytes, http::StatusCode, routing::post};
+        use crate::kiro::endpoint::{KiroEndpoint, RequestContext};
+
+        struct FakeEndpoint(String);
+        impl KiroEndpoint for FakeEndpoint {
+            fn name(&self) -> &'static str {
+                "model-refusal-test"
+            }
+            fn api_url(&self, _ctx: &RequestContext<'_>) -> String {
+                self.0.clone()
+            }
+            fn mcp_url(&self, _ctx: &RequestContext<'_>) -> String {
+                self.0.clone()
+            }
+            fn decorate_api(
+                &self,
+                req: reqwest::RequestBuilder,
+                ctx: &RequestContext<'_>,
+            ) -> reqwest::RequestBuilder {
+                req.header("Authorization", format!("Bearer {}", ctx.token))
+            }
+            fn decorate_mcp(
+                &self,
+                req: reqwest::RequestBuilder,
+                _ctx: &RequestContext<'_>,
+            ) -> reqwest::RequestBuilder {
+                req
+            }
+            fn transform_api_body(&self, body: &str, _ctx: &RequestContext<'_>) -> String {
+                body.to_string()
+            }
+        }
+
+        let hit_tokens = Arc::new(Mutex::new(Vec::<String>::new()));
+        let hit_tokens_srv = hit_tokens.clone();
+        let app = Router::new().route(
+            "/generateAssistantResponse",
+            post(move |headers: axum::http::HeaderMap, _body: Bytes| {
+                let hit_tokens_srv = hit_tokens_srv.clone();
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    hit_tokens_srv.lock().push(auth.clone());
+                    if auth == "Bearer tok-dropped-opus" {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            r#"{"reason":"INVALID_MODEL_ID","message":"Model is not supported"}"#,
+                        )
+                    } else {
+                        (StatusCode::OK, "ok")
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let expires = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        let cred1 = KiroCredentials {
+            id: Some(1),
+            priority: 0,
+            access_token: Some("tok-dropped-opus".into()),
+            expires_at: Some(expires.clone()),
+            profile_arn: Some("arn:aws:codewhisperer:us-east-1:111:profile/ONE".into()),
+            ..Default::default()
+        };
+        let cred2 = KiroCredentials {
+            id: Some(2),
+            priority: 1,
+            access_token: Some("tok-healthy-opus".into()),
+            expires_at: Some(expires),
+            profile_arn: Some("arn:aws:codewhisperer:us-east-1:111:profile/TWO".into()),
+            ..Default::default()
+        };
+        let manager = Arc::new(
+            MultiTokenManager::new(
+                crate::model::config::Config::default(),
+                vec![cred1, cred2],
+                None,
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        // 预先将粘性会话钉在 #1 上，模拟会话中途 #1 突然掉 Opus
+        manager.bind_session("sess-opus-drop", 1);
+
+        let url = format!("http://{addr}/generateAssistantResponse");
+        let endpoints = HashMap::from([(
+            "model-refusal-test".to_string(),
+            Arc::new(FakeEndpoint(url)) as Arc<dyn KiroEndpoint>,
+        )]);
+        let provider = KiroProvider::new(manager.clone(), endpoints, "model-refusal-test".into());
+
+        let req_body = serde_json::json!({
+            "conversationState": {
+                "conversationId": "sess-opus-drop",
+                "currentMessage": {
+                    "userInputMessage": {
+                        "content": "hello",
+                        "modelId": "claude-opus-4.6",
+                        "userInputMessageContext": {}
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        // 同一次请求内从 #1 无缝切换至 #2 成功
+        let call = provider
+            .call_api_with_retry(&req_body, false, None, None)
+            .await
+            .expect("400 INVALID_MODEL_ID 应在同一请求内换健康账号成功");
+        assert_eq!(call.credential_id, 2);
+        assert_eq!(
+            *hit_tokens.lock(),
+            vec![
+                "Bearer tok-dropped-opus".to_string(),
+                "Bearer tok-healthy-opus".to_string()
+            ]
+        );
+
+        // 会话粘性已重新绑定到健康账号 #2，不再回粘 #1
+        assert_eq!(manager.session_affinity().lookup("sess-opus-drop"), Some(2));
+        // #1 仅被局部拉黑 claude-opus-4.6，未被禁用，且仍可承接 claude-sonnet-4.6
+        assert!(!manager.clone_credential(1).unwrap().disabled);
+        assert_eq!(
+            manager
+                .select_next_credential(Some("claude-opus-4.6"), None)
+                .map(|(id, _)| id),
+            Some(2)
+        );
+        assert_eq!(
+            manager
+                .select_next_credential(Some("claude-sonnet-4.6"), None)
+                .map(|(id, _)| id),
+            Some(1)
+        );
+
+        server.abort();
     }
 }

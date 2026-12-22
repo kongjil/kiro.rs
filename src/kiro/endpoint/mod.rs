@@ -96,6 +96,15 @@ pub trait KiroEndpoint: Send + Sync {
     fn is_account_suspended(&self, body: &str) -> bool {
         default_is_account_suspended(body)
     }
+
+    /// 判断 `HTTP 400` 响应体是否表示「当前账号不支持或已被上游收回该模型权限」
+    /// （如 `INVALID_MODEL_ID` / `Model is not supported`）。
+    ///
+    /// 用于单号运行期掉模型（如 Opus 突然失效）时仅局部拉黑该账号上的单个模型、
+    /// 解绑会话粘性并在同一次请求内换健康账号无缝重试，而不禁用整个账号。
+    fn is_model_not_supported(&self, body: &str) -> bool {
+        default_is_model_not_supported(body)
+    }
 }
 
 /// 装饰请求时可用的上下文
@@ -236,6 +245,51 @@ pub fn default_is_account_suspended(body: &str) -> bool {
 
     // 策略 2/3：文案双短语交叉匹配
     lower.contains("locked your account") || lower.contains("locked it")
+}
+
+/// 默认的「单号不支持/已掉模型」判定逻辑（针对 `HTTP 400` 响应体）。
+///
+/// 精确识别 `INVALID_MODEL_ID` 与明确模型不支持文案；绝不误命中上下文超长
+/// （`CONTENT_LENGTH_EXCEEDS_THRESHOLD`）、思考签名失败或普通参数校验错误。
+pub fn default_is_model_not_supported(body: &str) -> bool {
+    if body.contains("CONTENT_LENGTH_EXCEEDS_THRESHOLD")
+        || body.contains("THINKING_SIGNATURE_INVALID")
+    {
+        return false;
+    }
+
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
+        let top = value.get("reason").and_then(|v| v.as_str());
+        let nested = value.pointer("/error/reason").and_then(|v| v.as_str());
+        if [top, nested]
+            .into_iter()
+            .flatten()
+            .any(|r| r.eq_ignore_ascii_case("INVALID_MODEL_ID"))
+        {
+            return true;
+        }
+        let message = value
+            .get("message")
+            .and_then(|v| v.as_str())
+            .or_else(|| value.pointer("/error/message").and_then(|v| v.as_str()));
+        if let Some(msg) = message {
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("model is not supported")
+                || lower.contains("modelid is not supported")
+                || lower.contains("model_id is not supported")
+                || lower.contains("invalid model id")
+                || lower.contains("not authorized to access model")
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    let lower = body.to_ascii_lowercase();
+    lower.contains("invalid_model_id")
+        || lower.contains("model is not supported")
+        || lower.contains("modelid is not supported")
 }
 
 /// 默认的上游网关超时判断逻辑。
@@ -718,6 +772,29 @@ mod tests {
         // 宽泛的 ValidationException 不再单独命中（无精确 reason / 无特异短语时）
         assert!(!default_is_client_validation_error(
             r#"{"__type":"ValidationException","message":"some other validation"}"#
+        ));
+    }
+
+    #[test]
+    fn test_default_is_model_not_supported() {
+        assert!(default_is_model_not_supported(
+            r#"{"reason":"INVALID_MODEL_ID","message":"Model is not supported"}"#
+        ));
+        assert!(default_is_model_not_supported(
+            r#"{"error":{"reason":"INVALID_MODEL_ID"}}"#
+        ));
+        assert!(default_is_model_not_supported(
+            r#"{"message":"You are not authorized to access model claude-opus-4.6"}"#
+        ));
+        // 绝不能误判上下文超长、思考签名失效或普通校验错误
+        assert!(!default_is_model_not_supported(
+            r#"{"reason":"CONTENT_LENGTH_EXCEEDS_THRESHOLD","message":"too long"}"#
+        ));
+        assert!(!default_is_model_not_supported(
+            r#"{"reason":"THINKING_SIGNATURE_INVALID","message":"Invalid signature"}"#
+        ));
+        assert!(!default_is_model_not_supported(
+            r#"{"message":"Improperly formed request."}"#
         ));
     }
 }

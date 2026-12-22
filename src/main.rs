@@ -128,17 +128,15 @@ async fn main() {
             proxy
         });
 
+    // 冻结进程级稳定单机 envState（与 User-Agent 中的 os/<systemVersion> 同源），
+    // 防止多租户客户系统/目录或 Docker 容器 /app 目录泄露进发往 AWS 的请求体。
+    kiro::model::requests::conversation::EnvState::init_default_for_system_version(
+        &config.system_version,
+    );
+
     if proxy_config.is_some() {
         tracing::info!("已配置 HTTP 代理: {}", config.proxy_url.as_ref().unwrap());
     }
-
-    // 启动 Kiro IDE 版本自动获取：从官方元数据端点拉取 currentRelease，
-    // 用于流式端点 User-Agent（替代写死的版本号）；失败时回退 config.kiroVersion。
-    kiro::kiro_version::spawn_refresher(
-        proxy_config.clone(),
-        config.tls_backend,
-        std::time::Duration::from_secs(12 * 3600),
-    );
 
     // 构建端点注册表
     let mut endpoints: HashMap<String, Arc<dyn KiroEndpoint>> = HashMap::new();
@@ -184,6 +182,16 @@ async fn main() {
         std::process::exit(1);
     });
     let token_manager = Arc::new(token_manager);
+    // 启动 Kiro IDE 版本自动获取：优先走全局代理/直连，失败时自动回退到活跃凭据代理，
+    // 解决仅配置凭据级代理的部署无法拉取官方元数据导致长期停留在静态版本的问题。
+    {
+        let tm_for_version = token_manager.clone();
+        kiro::kiro_version::spawn_refresher_with_candidates(
+            move || tm_for_version.version_refresher_proxy_candidates(),
+            config.tls_backend,
+            std::time::Duration::from_secs(12 * 3600),
+        );
+    }
     token_manager.start_model_cache_warmer();
     let mut kiro_provider = KiroProvider::new(
         token_manager.clone(),
