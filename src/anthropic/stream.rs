@@ -272,8 +272,12 @@ fn find_real_thinking_start_tag(buffer: &str) -> Option<usize> {
     None
 }
 
+/// DeepSeek DSML 工具调用标记命名空间前缀（如 `<｜DSML｜invoke name="...">`），
+/// 兼容 DeepSeek 3.2 在上游结构化事件之前以文本泄露的工具调用。
+const DSML_NAMESPACE: &str = "｜DSML｜";
+
 /// 检查 `name_pos`（指向标签名首字母）的前面是否构成合法的开标签起始，
-/// 兼容裸写法 `<tag` 和带命名空间前缀的写法 `<prefix:tag`。
+/// 兼容裸写法 `<tag`、带命名空间前缀 `<prefix:tag` 以及 DeepSeek `<｜DSML｜tag`。
 ///
 /// 返回 `Some(lt_pos)`（指向 `<` 的字节位置）表示合法；`None` 表示不是标签。
 fn open_tag_lt_pos(buffer: &str, name_pos: usize) -> Option<usize> {
@@ -284,6 +288,16 @@ fn open_tag_lt_pos(buffer: &str, name_pos: usize) -> Option<usize> {
     let prev = bytes[name_pos - 1];
     if prev == b'<' {
         return Some(name_pos - 1);
+    }
+    // DeepSeek DSML 形式：`<｜DSML｜tag`
+    let dsml_open_len = 1 + DSML_NAMESPACE.len();
+    if name_pos >= dsml_open_len {
+        let candidate_start = name_pos - dsml_open_len;
+        if bytes[candidate_start] == b'<'
+            && &bytes[candidate_start + 1..name_pos] == DSML_NAMESPACE.as_bytes()
+        {
+            return Some(candidate_start);
+        }
     }
     // 形如 `<prefix:tag`：name 前面是 ':'，再往前是一段标识符，再往前是 '<'
     if prev == b':' {
@@ -387,6 +401,12 @@ fn find_last_invoke_close(buffer: &str, from: usize, boundary: usize) -> Option<
         let name_pos = search + rel;
         // '</invoke>' 形式（按字节切片比较 ASCII b"</"，防止前置多字节 UTF-8 字符触发字符边界切片 Panic）
         if name_pos >= 2 && &bytes[name_pos - 2..name_pos] == b"</" {
+            last = Some(from + name_pos + "invoke>".len());
+        } else if name_pos >= 2 + DSML_NAMESPACE.len()
+            && &bytes[name_pos - DSML_NAMESPACE.len()..name_pos] == DSML_NAMESPACE.as_bytes()
+            && &bytes[name_pos - DSML_NAMESPACE.len() - 2..name_pos - DSML_NAMESPACE.len()] == b"</"
+        {
+            // '</｜DSML｜invoke>' 形式
             last = Some(from + name_pos + "invoke>".len());
         } else if name_pos >= 1 && bytes[name_pos - 1] == b':' {
             // '</prefix:invoke>' 形式
@@ -597,6 +617,15 @@ fn find_param_close(body: &str, from: usize) -> Option<(usize, usize)> {
         // '</parameter>' 形式（按字节切片比较 ASCII b"</"，防止前置多字节 UTF-8 字符触发切片 Panic）
         if name_pos >= 2 && &bytes[name_pos - 2..name_pos] == b"</" {
             last = Some((from + name_pos - 2, from + name_pos + kw.len()));
+        } else if name_pos >= 2 + DSML_NAMESPACE.len()
+            && &bytes[name_pos - DSML_NAMESPACE.len()..name_pos] == DSML_NAMESPACE.as_bytes()
+            && &bytes[name_pos - DSML_NAMESPACE.len() - 2..name_pos - DSML_NAMESPACE.len()] == b"</"
+        {
+            // '</｜DSML｜parameter>' 形式
+            last = Some((
+                from + name_pos - DSML_NAMESPACE.len() - 2,
+                from + name_pos + kw.len(),
+            ));
         } else if name_pos >= 1 && bytes[name_pos - 1] == b':' {
             // '</prefix:parameter>' 形式
             let mut j = name_pos - 1; // ':'
@@ -972,11 +1001,15 @@ impl InvokeSniffer {
 /// `tail`（以 `<` 开头）是否还可能长成 `<invoke` / `<prefix:invoke` 开标签。
 fn could_become_invoke_open(tail: &str) -> bool {
     const NAME: &str = "invoke";
+    const DSML_OPEN_BODY: &str = "｜DSML｜invoke";
     let Some(rest) = tail.strip_prefix('<') else {
         return false;
     };
     if rest.len() > 64 {
         return false;
+    }
+    if DSML_OPEN_BODY.starts_with(rest) {
+        return true;
     }
     let is_ident = |s: &str| s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
     match rest.find(':') {
@@ -1815,6 +1848,8 @@ pub struct StreamContext {
     matched_stop_sequence: bool,
     /// 本次请求生效的身份防护策略（默认关闭以保持裸单元测试直通，HTTP 入口显式注入）
     identity_shield: super::identity_shield::EffectiveIdentityShield,
+    /// 可见正文开头 `<system-reminder>` 回声剥离守卫
+    echo_guard: super::echo_guard::ResponseEchoGuard,
     /// 可见正文流式跨分片词句替换状态机
     text_replacer: super::identity_shield::StreamTextReplacer,
     /// `thinking` 流式跨分片词句替换状态机（签名前脱敏）
@@ -1981,6 +2016,7 @@ impl StreamContext {
             stop_holdback: String::new(),
             matched_stop_sequence: false,
             identity_shield: super::identity_shield::EffectiveIdentityShield::disabled(),
+            echo_guard: super::echo_guard::ResponseEchoGuard::new(),
             text_replacer: super::identity_shield::EffectiveIdentityShield::disabled()
                 .new_stream_replacer(),
             thinking_replacer: super::identity_shield::EffectiveIdentityShield::disabled()
@@ -2154,6 +2190,7 @@ impl StreamContext {
         self.returned_thinking_chars = 0;
         self.stop_holdback.clear();
         self.matched_stop_sequence = false;
+        self.echo_guard = super::echo_guard::ResponseEchoGuard::new();
         self.text_replacer = self.identity_shield.new_stream_replacer();
         self.thinking_replacer = self.identity_shield.new_thinking_stream_replacer();
         self.refusal_info = None;
@@ -2639,10 +2676,16 @@ impl StreamContext {
             return events;
         }
 
+        // 先剥离回复开头可能回声的 `<system-reminder>...</system-reminder>` 块
+        let filtered = self.echo_guard.filter(text);
+        if filtered.is_empty() {
+            return events;
+        }
+
         // 🛑 复读熔断（root cause: Opus 长上下文退化，把同一 stray token 一行行无限复读）。
         // 在文本出口处过滤：一旦同一短行连续重复超过阈值，丢弃后续复读文本，
         // 既不让它喷给客户端、不烧满 max_tokens，也不写进对话历史（断雪球）。
-        let kept = self.repeat_guard_filter(text);
+        let kept = self.repeat_guard_filter(&filtered);
         if kept.is_empty() {
             return events;
         }
@@ -2664,9 +2707,30 @@ impl StreamContext {
         events
     }
 
-    /// 冲刷可见正文替换缓冲器中的尾部暂存文本，并经停止词检测发出。
+    /// 冲刷回复开头回声守卫与可见正文替换缓冲器中的尾部暂存文本，并经停止词检测发出。
     fn flush_text_replacer(&mut self) -> Vec<SseEvent> {
         let mut events = Vec::new();
+        let echo_tail = self.echo_guard.flush();
+        if self.matched_stop_sequence {
+            let _ = self.text_replacer.flush();
+            return events;
+        }
+        if !echo_tail.is_empty() {
+            let kept = self.repeat_guard_filter(&echo_tail);
+            if !kept.is_empty() {
+                let kept = if std::mem::take(&mut self.pending_retry_separator) {
+                    let separator =
+                        super::truncation::continuation_separator(self.last_emitted_char, &kept);
+                    format!("{separator}{kept}")
+                } else {
+                    kept
+                };
+                let pushed = self.text_replacer.push(&kept);
+                if !pushed.is_empty() {
+                    self.apply_stop_sequences_and_emit(&pushed, &mut events);
+                }
+            }
+        }
         if self.matched_stop_sequence {
             let _ = self.text_replacer.flush();
             return events;
@@ -7177,5 +7241,61 @@ mod tests {
                 .any(|e| e.data["content_block"]["type"] == "tool_use"),
             "tool_use after stop_sequence match must be suppressed"
         );
+    }
+
+    #[test]
+    fn stream_strips_leading_echoed_system_reminder_and_rescues_dsml_invoke() {
+        let mut ctx = StreamContext::new_with_thinking(
+            "claude-sonnet-4-6",
+            10,
+            false,
+            HashMap::new(),
+            std::collections::HashSet::from(["Read".to_string()]),
+        );
+        let mut schemas = InvokeToolSchemas::new();
+        schemas.insert(
+            "Read".to_string(),
+            serde_json::json!({
+                "type": "object",
+                "properties": { "file_path": { "type": "string" } },
+                "required": ["file_path"]
+            }),
+        );
+        ctx.set_invoke_tool_schemas(schemas);
+
+        let mut evs = ctx.generate_initial_events();
+        evs.extend(ctx.process_assistant_response("<sys"));
+        evs.extend(ctx.process_assistant_response(
+            "tem-reminder>internal echo</system-reminder>\n\nChecking file.\n<｜DS",
+        ));
+        evs.extend(ctx.process_assistant_response(
+            "ML｜invoke name=\"Read\">\n<｜DSML｜parameter name=\"file_path\">src/main.rs</｜DSML｜parameter>\n</｜DSML｜invoke>",
+        ));
+        evs.extend(ctx.generate_final_events());
+
+        let text_concat: String = evs
+            .iter()
+            .filter(|e| e.event == "content_block_delta" && e.data["delta"]["type"] == "text_delta")
+            .filter_map(|e| e.data["delta"]["text"].as_str())
+            .collect();
+        assert_eq!(text_concat, "Checking file.\n");
+
+        let tool_starts: Vec<&str> = evs
+            .iter()
+            .filter(|e| e.event == "content_block_start" && e.data["content_block"]["type"] == "tool_use")
+            .filter_map(|e| e.data["content_block"]["name"].as_str())
+            .collect();
+        assert_eq!(tool_starts, vec!["Read"]);
+
+        let input_json: String = evs
+            .iter()
+            .filter(|e| {
+                e.event == "content_block_delta"
+                    && e.data["delta"]["type"] == "input_json_delta"
+            })
+            .filter_map(|e| e.data["delta"]["partial_json"].as_str())
+            .collect();
+        let parsed: serde_json::Value = serde_json::from_str(&input_json).unwrap();
+        assert_eq!(parsed["file_path"], "src/main.rs");
     }
 }

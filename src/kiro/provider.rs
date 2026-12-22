@@ -113,6 +113,77 @@ impl ClientCache {
     }
 }
 
+/// 零积分 AWS 账号封号预探针所使用的刻意不存在模型 ID。
+///
+/// 绕过任何自定义模型映射直接写入 Kiro 请求体，确保永远不会触发真实推理扣费：
+/// 健康账号会在模型校验层返回 `400 INVALID_MODEL_ID`（0 积分），而被 AWS 封禁账号
+/// 在进入模型校验前就会返回 `403 TEMPORARILY_SUSPENDED`。
+pub const SUSPENSION_PROBE_MODEL_ID: &str = "kiro-proxy-suspension-probe";
+
+/// 单凭据零积分封号预探针判定结果
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuspensionProbeStatus {
+    /// 账号健康（0 积分消耗确认未封号）
+    Healthy,
+    /// 账号已被 AWS 封禁/停用
+    Suspended,
+    /// 凭据认证失败（401 或 refreshToken 失效，不误判为封号）
+    AuthFailed,
+    /// 网络/代理/429/5xx 等不确定结果（不误判为封号，不禁用）
+    Inconclusive,
+}
+
+/// 单凭据零积分封号预探针明细
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuspensionProbeOutcome {
+    pub credential_id: u64,
+    pub status: SuspensionProbeStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub latency_ms: u64,
+}
+
+fn classify_suspension_probe_response(
+    status: u16,
+    body: &str,
+    is_suspended: bool,
+) -> SuspensionProbeStatus {
+    if is_suspended {
+        return SuspensionProbeStatus::Suspended;
+    }
+    if status == 400 {
+        // 账号通过了 AWS 封禁检查，随后因刻意构造的无效探针模型 ID 被拒（0 积分消耗）
+        let lower = body.to_ascii_lowercase();
+        let recognized_invalid_model = lower.contains("invalid_model")
+            || lower.contains("invalid model")
+            || lower.contains("improperly formed")
+            || lower.contains("model is not supported")
+            || lower.contains("model_not_found")
+            || lower.contains("unknown model")
+            || lower.contains("validationexception");
+        if !recognized_invalid_model {
+            tracing::debug!(
+                http_status = status,
+                body = %truncate_snippet(body).unwrap_or_default(),
+                "封号预探针返回非预期 400 文案（仍已通过账号封禁校验，按健康处理）"
+            );
+        }
+        return SuspensionProbeStatus::Healthy;
+    }
+    if (200..300).contains(&status) {
+        tracing::warn!("封号预探针模型 ID 意外返回 2xx，按健康处理");
+        return SuspensionProbeStatus::Healthy;
+    }
+    if status == 401 {
+        return SuspensionProbeStatus::AuthFailed;
+    }
+    SuspensionProbeStatus::Inconclusive
+}
+
 /// API 调用结果，附带本次实际命中的上游凭据 ID（用于用量统计）
 pub struct KiroCallResult {
     pub response: reqwest::Response,
@@ -1570,6 +1641,192 @@ impl KiroProvider {
         }))
     }
 
+    /// 对指定凭据执行一次零积分 AWS 封号实时预探针。
+    ///
+    /// 使用刻意不存在的 [`SUSPENSION_PROBE_MODEL_ID`] 发起最小化对话请求：
+    /// - 健康账号返回 `400 INVALID_MODEL_ID`（0 积分）；
+    /// - 封禁账号返回 `403 TEMPORARILY_SUSPENDED` / 命中自定义封号关键词；
+    /// - 401 时若为 token 失效则尝试强制刷新并重试一次；
+    /// - 网络/代理/超时/429/5xx 等返回 `Inconclusive`，绝不误伤健康账号。
+    pub async fn probe_credential_suspension(&self, id: u64) -> SuspensionProbeOutcome {
+        const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+        let started = Instant::now();
+
+        let make_outcome = |status: SuspensionProbeStatus,
+                            http_status: Option<u16>,
+                            detail: Option<String>| {
+            SuspensionProbeOutcome {
+                credential_id: id,
+                status,
+                http_status,
+                detail,
+                latency_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            }
+        };
+
+        let mut retried_refresh = false;
+        loop {
+            let mut ctx = match self.token_manager.acquire_probe_context_for(id).await {
+                Ok(ctx) => ctx,
+                Err(err) => {
+                    let msg = err.to_string();
+                    let status = if err.is::<crate::kiro::token_manager::RefreshTokenInvalidError>()
+                        || msg.contains("invalid_grant")
+                    {
+                        SuspensionProbeStatus::AuthFailed
+                    } else {
+                        SuspensionProbeStatus::Inconclusive
+                    };
+                    return make_outcome(status, None, Some(msg));
+                }
+            };
+
+            let _ = self.ensure_profile_arn(&mut ctx).await;
+
+            let endpoint = match self.endpoint_for(&ctx.credentials) {
+                Ok(e) => e,
+                Err(err) => {
+                    return make_outcome(
+                        SuspensionProbeStatus::Inconclusive,
+                        None,
+                        Some(err.to_string()),
+                    );
+                }
+            };
+
+            let client = match self.client_for(&ctx.credentials) {
+                Ok(c) => c,
+                Err(err) => {
+                    return make_outcome(
+                        SuspensionProbeStatus::Inconclusive,
+                        None,
+                        Some(err.to_string()),
+                    );
+                }
+            };
+
+            let conversation_state =
+                crate::kiro::model::requests::conversation::ConversationState::new(
+                    uuid::Uuid::new_v4().to_string(),
+                )
+                .with_agent_continuation_id(uuid::Uuid::new_v4().to_string())
+                .with_agent_task_type("vibe")
+                .with_chat_trigger_type("MANUAL")
+                .with_current_message(
+                    crate::kiro::model::requests::conversation::CurrentMessage::new(
+                        crate::kiro::model::requests::conversation::UserInputMessage::new(
+                            "hi",
+                            SUSPENSION_PROBE_MODEL_ID,
+                        )
+                        .with_origin("AI_EDITOR"),
+                    ),
+                );
+            let raw_body = match serde_json::to_string(
+                &crate::kiro::model::requests::kiro::KiroRequest {
+                    conversation_state,
+                    profile_arn: None,
+                    additional_model_request_fields: None,
+                },
+            ) {
+                Ok(b) => b,
+                Err(err) => {
+                    return make_outcome(
+                        SuspensionProbeStatus::Inconclusive,
+                        None,
+                        Some(err.to_string()),
+                    );
+                }
+            };
+
+            let config = self.token_manager.config();
+            let machine_id = machine_id::generate_from_credentials(&ctx.credentials, config);
+            let rctx = RequestContext {
+                credentials: &ctx.credentials,
+                token: &ctx.token,
+                machine_id: &machine_id,
+                config,
+                api_domain: self.token_manager.api_domain(),
+            };
+            let url = endpoint.api_url(&rctx);
+            let body = endpoint.transform_api_body(&raw_body, &rctx);
+            let req_builder = endpoint.decorate_api(
+                client
+                    .post(&url)
+                    .body(body)
+                    .header("content-type", endpoint.content_type()),
+                &rctx,
+            );
+            let request = match req_builder.build() {
+                Ok(r) => r,
+                Err(err) => {
+                    return make_outcome(
+                        SuspensionProbeStatus::Inconclusive,
+                        None,
+                        Some(format!("构建预探针请求失败: {err}")),
+                    );
+                }
+            };
+
+            let response = match tokio::time::timeout(PROBE_TIMEOUT, client.execute(request)).await {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(err)) => {
+                    return make_outcome(
+                        SuspensionProbeStatus::Inconclusive,
+                        None,
+                        Some(err.to_string()),
+                    );
+                }
+                Err(_) => {
+                    return make_outcome(
+                        SuspensionProbeStatus::Inconclusive,
+                        None,
+                        Some("封号预探针请求超时".to_string()),
+                    );
+                }
+            };
+
+            let status_code = response.status().as_u16();
+            let resp_body = match tokio::time::timeout(PROBE_TIMEOUT, response.text()).await {
+                Ok(Ok(text)) => text,
+                Ok(Err(err)) => {
+                    return make_outcome(
+                        SuspensionProbeStatus::Inconclusive,
+                        Some(status_code),
+                        Some(err.to_string()),
+                    );
+                }
+                Err(_) => {
+                    return make_outcome(
+                        SuspensionProbeStatus::Inconclusive,
+                        Some(status_code),
+                        Some("读取预探针响应体超时".to_string()),
+                    );
+                }
+            };
+
+            // 若 401 且为 OAuth token 失效，尝试强制刷新一次再探，避免过期 token 掩盖真实封禁状态
+            if status_code == 401
+                && !retried_refresh
+                && !ctx.credentials.is_api_key_credential()
+                && endpoint.is_bearer_token_invalid(&resp_body)
+            {
+                retried_refresh = true;
+                if self.token_manager.force_refresh_token_for(id).await.is_ok() {
+                    continue;
+                }
+            }
+
+            let is_suspended = endpoint.is_account_suspended(&resp_body)
+                || self.token_manager.matches_suspended_ban_keywords(&resp_body);
+            let verdict = classify_suspension_probe_response(status_code, &resp_body, is_suspended);
+            let detail = match verdict {
+                SuspensionProbeStatus::Healthy => None,
+                _ => truncate_snippet(&resp_body),
+            };
+            return make_outcome(verdict, Some(status_code), detail);
+        }
+    }
+
     /// 向 trace sink 上报一跳结果（sink 为 None 时无开销）
     #[allow(clippy::too_many_arguments)]
     fn emit_attempt(
@@ -2083,5 +2340,80 @@ mod history_reasoning_retry_tests {
             assert_eq!(attempts[0].http_status, Some(400));
             assert_eq!(attempts[0].outcome, outcome::BAD_REQUEST);
         }
+    }
+
+    #[tokio::test]
+    async fn suspension_probe_classifies_healthy_suspended_and_inconclusive_at_zero_credits() {
+        async fn run_probe(status: StatusCode, body: &'static str) -> (SuspensionProbeOutcome, Vec<Value>) {
+            let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+            let cap = captured.clone();
+            let app = Router::new().fallback(move |raw: Bytes| {
+                let cap = cap.clone();
+                async move {
+                    cap.lock().push(serde_json::from_slice(&raw).unwrap());
+                    (status, body.to_string())
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+
+            let credentials = KiroCredentials {
+                id: Some(7),
+                auth_method: Some("api_key".into()),
+                kiro_api_key: Some("ksk_probe_test".into()),
+                ..Default::default()
+            };
+            let manager = Arc::new(
+                MultiTokenManager::new(
+                    crate::model::config::Config::default(),
+                    vec![credentials],
+                    None,
+                    None,
+                    false,
+                )
+                .unwrap(),
+            );
+            let endpoints = HashMap::from([(
+                "signature-test".to_string(),
+                Arc::new(Endpoint(url)) as Arc<dyn KiroEndpoint>,
+            )]);
+            let provider = KiroProvider::new(manager, endpoints, "signature-test".into());
+            let outcome = provider.probe_credential_suspension(7).await;
+            server.abort();
+            let reqs = captured.lock().clone();
+            (outcome, reqs)
+        }
+
+        // 1) 健康账号返回 400 INVALID_MODEL_ID（0 积分消耗），请求体携带探针模型 ID
+        let (healthy, reqs) = run_probe(
+            StatusCode::BAD_REQUEST,
+            r#"{"reason":"INVALID_MODEL_ID","message":"Model is not supported"}"#,
+        )
+        .await;
+        assert_eq!(healthy.status, SuspensionProbeStatus::Healthy);
+        assert_eq!(healthy.http_status, Some(400));
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            reqs[0]["conversationState"]["currentMessage"]["userInputMessage"]["modelId"],
+            SUSPENSION_PROBE_MODEL_ID
+        );
+
+        // 2) 封禁账号返回 403 TEMPORARILY_SUSPENDED
+        let (suspended, _) = run_probe(
+            StatusCode::FORBIDDEN,
+            r#"{"reason":"TEMPORARILY_SUSPENDED","message":"Account is temporarily suspended"}"#,
+        )
+        .await;
+        assert_eq!(suspended.status, SuspensionProbeStatus::Suspended);
+        assert_eq!(suspended.http_status, Some(403));
+
+        // 3) 401 归类为 AuthFailed，不误判封号
+        let (auth_fail, _) = run_probe(StatusCode::UNAUTHORIZED, r#"{"message":"Unauthorized"}"#).await;
+        assert_eq!(auth_fail.status, SuspensionProbeStatus::AuthFailed);
+
+        // 4) 503 瞬态错误归类为 Inconclusive，不误判封号
+        let (inconclusive, _) = run_probe(StatusCode::SERVICE_UNAVAILABLE, r#"{"message":"busy"}"#).await;
+        assert_eq!(inconclusive.status, SuspensionProbeStatus::Inconclusive);
     }
 }

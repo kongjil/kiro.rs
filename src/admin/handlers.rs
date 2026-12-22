@@ -249,6 +249,19 @@ pub async fn audit_suspended_credentials(
     }
 }
 
+/// POST /api/admin/credentials/probe-suspended
+/// 通过零积分封号预探针主动检测 AWS 封禁账号并标记为 Suspended
+pub async fn probe_suspended_credentials(
+    State(state): State<AdminState>,
+    payload: Option<Json<super::types::ProbeSuspendedRequest>>,
+) -> impl IntoResponse {
+    let req = payload.map(|Json(p)| p);
+    match state.service.probe_suspended_credentials(req).await {
+        Ok(result) => Json(result).into_response(),
+        Err(e) => e.into_http_response(),
+    }
+}
+
 /// POST /api/admin/credentials/:id/overage
 /// 开启或关闭指定凭据的超额能力
 pub async fn set_credential_overage(

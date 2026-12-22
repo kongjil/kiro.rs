@@ -323,7 +323,8 @@ pub fn map_model(model: &str) -> Option<String> {
 
     let normalized = model.to_ascii_lowercase();
     if let Some(base) = normalized.strip_suffix("-thinking")
-        && model_uses_gpt_reasoning_effort(base)
+        && (model_uses_gpt_reasoning_effort(base)
+            || matches!(base, "grok-4.7" | "kimi-k3" | "amazon-ergo"))
     {
         return Some(base.to_string());
     }
@@ -335,8 +336,8 @@ pub fn map_model(model: &str) -> Option<String> {
 ///
 /// 复用 `map_model` 的映射逻辑，确保窗口大小判断与模型映射一致。
 /// Kiro 于 2026-03-24 将 Opus 4.6 和 Sonnet 4.6 升级至 1M 上下文。
-/// Sonnet 5 / Sonnet 5.5 / Opus 4.7 / 4.8 / Opus 5 / 5.5 / Haiku 5.5 同 1M
-/// Kiro 于 2026-11-10 上线 Grok 4.7（Experimental preview），上下文窗口 500K。
+/// Claude 5.x（Sonnet 5/5.5/5.6、Opus 5/5.5/5.6、Haiku 5.5、Fable 5/5.1/5.2、Mythos 5/5.1/5.2）
+/// 与 GPT-5.6 / GPT-6.2 Astra / GPT-6 Luna 同为 1M；Grok 4.7 为 500K。
 ///
 /// 注意：本函数的返回值会在 `Event::ContextUsage` 处被用来把上游只回报的
 /// 百分比换算成 token 数（`pct × window / 100`）。漏配某个 1M 模型不会影响
@@ -351,11 +352,15 @@ pub fn get_context_window_size(model: &str) -> i32 {
     }
 
     match map_model(model) {
-        // Kiro exposes the GPT-5.6 family with a 1M context window.
+        // Kiro exposes the GPT-5.6 and GPT-6 families with a 1M context window.
         Some(mapped)
             if matches!(
                 mapped.as_str(),
-                "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna"
+                "gpt-5.6-sol"
+                    | "gpt-5.6-terra"
+                    | "gpt-5.6-luna"
+                    | "gpt-6.2-astra"
+                    | "gpt-6-luna"
             ) =>
         {
             1_000_000
@@ -367,15 +372,14 @@ pub fn get_context_window_size(model: &str) -> i32 {
         Some(mapped)
             if mapped == "claude-sonnet-4.6"
                 || mapped == "claude-sonnet-4.8"
-                || mapped == "claude-sonnet-5"
-                || mapped == "claude-sonnet-5.5"
                 || mapped == "claude-opus-4.6"
                 || mapped == "claude-opus-4.7"
                 || mapped == "claude-opus-4.8"
-                || mapped == "claude-opus-5"
-                || mapped == "claude-opus-5.5"
-                || mapped == "claude-haiku-5.5"
-                || mapped == "claude-fable-5" =>
+                || mapped.starts_with("claude-sonnet-5")
+                || mapped.starts_with("claude-opus-5")
+                || mapped.starts_with("claude-haiku-5")
+                || mapped.starts_with("claude-fable-5")
+                || mapped.starts_with("claude-mythos-5") =>
         {
             1_000_000
         }
@@ -386,7 +390,7 @@ pub fn get_context_window_size(model: &str) -> i32 {
 fn model_uses_gpt_reasoning_effort(model_id: &str) -> bool {
     matches!(
         model_id.to_ascii_lowercase().as_str(),
-        "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna"
+        "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" | "gpt-6.2-astra" | "gpt-6-luna"
     )
 }
 
@@ -1030,7 +1034,14 @@ pub(crate) fn derive_conversation_id(req: &MessagesRequest) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"kiro-rs.derived-conversation.v1\0");
     for s in req.system.iter().flatten() {
-        hasher.update(s.text.as_bytes());
+        let normalized =
+            super::prompt_cache_stability::normalize_billing_header(s.text.clone());
+        if super::prompt_cache_stability::is_dynamic_hook_injection(&normalized)
+            || super::prompt_cache_stability::is_token_budget_reminder(&normalized)
+        {
+            continue;
+        }
+        hasher.update(normalized.as_bytes());
         hasher.update(b"\0");
     }
     hasher.update(b"\x01");
@@ -1345,7 +1356,13 @@ pub(crate) fn convert_request_with_purpose_and_shield_ex(
     // 优先从 metadata.user_id 中提取 session UUID 作为 conversationId
     // 没有会话 id 时按内容派生稳定 id（系统提示 + 第一条 user 消息），不再每次随机：
     // 随机 id 让按会话固定凭据的粘性路由永远不命中。
-    let conversation_id = resolve_conversation_id(req);
+    let explicit_session_id = req
+        .metadata
+        .as_ref()
+        .and_then(|m| m.user_id.as_ref())
+        .and_then(|user_id| extract_session_id(user_id));
+    let has_explicit_session_id = explicit_session_id.is_some();
+    let conversation_id = explicit_session_id.unwrap_or_else(|| derive_conversation_id(req));
     // agentContinuationId 从 conversationId 确定性派生，让同一会话的请求体在会话 id 之外
     // 完全一致。实测上游 prompt cache 按内容前缀匹配、与会话 id 无关，所以这一步对缓存
     // 没有直接收益；保留确定性只是为了请求可复现、便于排查。
@@ -1444,10 +1461,12 @@ pub(crate) fn convert_request_with_purpose_and_shield_ex(
     // 图片去重集合由历史和当前消息共用：同一张图只在第一次出现时发原图，
     // 每条消息第一次出现时就是最终形态，进了历史以后不再变（上游按内容前缀缓存）。
     let mut image_dedup = ImageDedup::new();
-    let (mut history, mut injected_input_tokens_delta) = build_history(
+    let (mut history, mut injected_input_tokens_delta, diverted_system_prefix) = build_history(
         req,
         effective_messages.as_ref(),
         &model_id,
+        &conversation_id,
+        has_explicit_session_id,
         &mut tool_name_map,
         &builtins,
         purpose,
@@ -1479,6 +1498,15 @@ pub(crate) fn convert_request_with_purpose_and_shield_ex(
         available_tool_names.as_ref(),
         tool_compatibility_mode,
     )?;
+    if let Some(diverted) = diverted_system_prefix
+        && !diverted.trim().is_empty()
+    {
+        if text_content.is_empty() {
+            text_content = diverted;
+        } else {
+            text_content = format!("{diverted}\n\n{text_content}");
+        }
+    }
     if let Some(ref hint) = probe_plan.disambiguation_hint {
         text_content.push_str(hint);
         injected_input_tokens_delta = injected_input_tokens_delta.saturating_add(
@@ -3335,36 +3363,52 @@ fn has_thinking_tags(content: &str) -> bool {
     content.contains("<thinking_mode>") || content.contains("<max_thinking_length>")
 }
 
+/// `gpt-5.6-luna` 开启 thinking 时防止模型在正文中输出原始 `<analysis>`/`<thinking>` 伪标签的提示。
+const GPT_LUNA_ANTI_PSEUDO_TAG_HINT: &str = "Do not wrap your response in <analysis>, <thinking>, or any XML reasoning tags. Output your final response directly.";
+
 /// 拼装发给上游的系统提示词（v3.3 零冲突：全轮一致消融 Claude Code CLI 冲突宣称；探针轮全量消融所有 Claude 宣称；默认 0 身份词注入）。
 ///
-/// 同时返回网关注入的自定义白标文本字节串以便估算注入 Token 偏移量（默认模式为 0）。
+/// 同时执行 `history[0]` 前缀缓存防漂移（`cch=0` 归一化、动态 Hook / `<total_tokens>` 预算提醒与会话中途新增块分流）：
+/// 返回 `(留在 history[0] 的系统文本, 网关注入白标文本字节串, 分流到当前 user 消息开头的动态系统文本)`。
 fn build_system_prompt(
     req: &MessagesRequest,
     model_id: &str,
+    conversation_id: &str,
+    has_explicit_session_id: bool,
     appendix: &str,
-    _purpose: ConversionPurpose,
+    purpose: ConversionPurpose,
     shield: &super::identity_shield::EffectiveIdentityShield,
     ablate_claude_in_system: bool,
     neutralize_claude_code_in_system: bool,
-) -> (String, String) {
-    let raw_client_system = req
+) -> (String, String, Option<String>) {
+    let raw_blocks: Vec<&str> = req
         .system
         .as_ref()
-        .map(|blocks| {
-            blocks
-                .iter()
-                .map(|s| s.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
+        .map(|blocks| blocks.iter().map(|s| s.text.as_str()).collect())
         .unwrap_or_default();
 
-    let client_system = if ablate_claude_in_system && !raw_client_system.trim().is_empty() {
-        super::identity_shield::ablate_claude_identity_in_system(&raw_client_system)
-    } else if neutralize_claude_code_in_system && !raw_client_system.trim().is_empty() {
-        super::identity_shield::neutralize_claude_code_in_system(&raw_client_system).0
+    let partition = super::prompt_cache_stability::partition_system_blocks(
+        conversation_id,
+        &raw_blocks,
+        purpose == ConversionPurpose::Generate && has_explicit_session_id,
+    );
+
+    let transform_system_text = |raw: String| -> String {
+        if ablate_claude_in_system && !raw.trim().is_empty() {
+            super::identity_shield::ablate_claude_identity_in_system(&raw)
+        } else if neutralize_claude_code_in_system && !raw.trim().is_empty() {
+            super::identity_shield::neutralize_claude_code_in_system(&raw).0
+        } else {
+            raw
+        }
+    };
+
+    let client_system = transform_system_text(partition.stable_blocks.join("\n"));
+    let diverted_system = if partition.diverted_blocks.is_empty() {
+        None
     } else {
-        raw_client_system
+        let joined = transform_system_text(partition.diverted_blocks.join("\n\n"));
+        (!joined.trim().is_empty()).then_some(joined)
     };
 
     let mut out = String::new();
@@ -3404,6 +3448,16 @@ fn build_system_prompt(
         out.push_str(&client_system);
     }
 
+    if model_id.eq_ignore_ascii_case("gpt-5.6-luna")
+        && req.thinking.as_ref().is_some_and(|t| t.is_enabled())
+        && !out.contains(GPT_LUNA_ANTI_PSEUDO_TAG_HINT)
+    {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(GPT_LUNA_ANTI_PSEUDO_TAG_HINT);
+    }
+
     if !appendix.is_empty() {
         if !out.is_empty() {
             out.push_str("\n\n");
@@ -3411,7 +3465,7 @@ fn build_system_prompt(
         out.push_str(appendix);
     }
 
-    (out, injected_meta)
+    (out, injected_meta, diverted_system)
 }
 
 /// 从客户端系统提示词的环境段（Claude Code 的 `<env>`）解析工作目录与平台。
@@ -3651,6 +3705,8 @@ fn build_history(
     req: &MessagesRequest,
     messages: &[super::types::Message],
     model_id: &str,
+    conversation_id: &str,
+    has_explicit_session_id: bool,
     tool_name_map: &mut HashMap<String, String>,
     builtins: &ClaudeCodeToolMapping,
     purpose: ConversionPurpose,
@@ -3659,13 +3715,15 @@ fn build_history(
     shield: &super::identity_shield::EffectiveIdentityShield,
     ablate_claude_in_system: bool,
     neutralize_claude_code_in_system: bool,
-) -> Result<(Vec<Message>, i32), ConversionError> {
+) -> Result<(Vec<Message>, i32, Option<String>), ConversionError> {
     let mut history = Vec::new();
 
     // 1. 系统消息：作为 user + assistant 配对（v3.3 默认零注入，若无客户端 system / thinking 前缀 / 工具附录 / 分块策略则不构造空轮次）。
-    let (mut system_prompt, mut injected_meta) = build_system_prompt(
+    let (mut system_prompt, mut injected_meta, diverted_system_prefix) = build_system_prompt(
         req,
         model_id,
+        conversation_id,
+        has_explicit_session_id,
         system_appendix,
         purpose,
         shield,
@@ -3783,7 +3841,7 @@ fn build_history(
         ));
     }
 
-    Ok((history, injected_input_tokens_delta))
+    Ok((history, injected_input_tokens_delta, diverted_system_prefix))
 }
 
 /// 合并多个 user 消息
@@ -7087,9 +7145,11 @@ mod tests {
         req.output_config = None;
 
         // 1. 普通请求（无客户端 system）：v2 默认 0 字节身份注入，不向 history[0] 塞入 Claude 声明制造双提示词冲突
-        let (prompt, injected) = build_system_prompt(
+        let (prompt, injected, _) = build_system_prompt(
             &req,
             "claude-sonnet-4.5",
+            "",
+            false,
             "",
             ConversionPurpose::Generate,
             &shield,
@@ -7171,9 +7231,11 @@ mod tests {
             role: "user".to_string(),
             content: serde_json::json!("Write a fib function in Rust"),
         }];
-        let (wl_prompt, wl_injected) = build_system_prompt(
+        let (wl_prompt, wl_injected, _) = build_system_prompt(
             &req,
             "claude-sonnet-4.5",
+            "",
+            false,
             "",
             ConversionPurpose::Generate,
             &wl_shield,
@@ -8767,5 +8829,145 @@ mod native_history_reasoning_tests {
                 "unexpected error variant: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn dec_2026_models_have_1m_context_window_and_gpt6_reasoning_effort() {
+        for model in [
+            "claude-sonnet-5.6",
+            "claude-sonnet-5-6",
+            "claude-opus-5.6",
+            "claude-opus-5-6",
+            "claude-fable-5.1",
+            "claude-fable-5-1",
+            "claude-fable-5.2",
+            "claude-fable-5-2",
+            "claude-mythos-5.1",
+            "claude-mythos-5.2",
+            "gpt-6.2-astra",
+            "gpt-6-luna",
+        ] {
+            assert_eq!(
+                get_context_window_size(model),
+                1_000_000,
+                "{model} 应为 1M 上下文窗口"
+            );
+        }
+
+        assert_eq!(
+            map_model("gpt-6.2-astra-thinking").as_deref(),
+            Some("gpt-6.2-astra")
+        );
+        assert_eq!(
+            map_model("gpt-6-luna-thinking").as_deref(),
+            Some("gpt-6-luna")
+        );
+        assert_eq!(map_model("kimi-k3-thinking").as_deref(), Some("kimi-k3"));
+        assert_eq!(
+            map_model("amazon-ergo-thinking").as_deref(),
+            Some("amazon-ergo")
+        );
+
+        for model in ["gpt-6.2-astra", "gpt-6-luna"] {
+            assert!(model_supports_native_reasoning(model));
+            let req: MessagesRequest = serde_json::from_value(serde_json::json!({
+                "model": model,
+                "max_tokens": 256,
+                "output_config": {"effort": "xhigh"},
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .unwrap();
+            let fields = convert_request(&req)
+                .unwrap()
+                .additional_model_request_fields
+                .expect("GPT-6 effort should be forwarded via reasoning.effort");
+            assert!(fields.output_config.is_none());
+            assert_eq!(fields.reasoning.unwrap().effort, "xhigh");
+        }
+    }
+
+    #[test]
+    fn gpt_5_6_luna_with_thinking_adds_anti_pseudo_tag_hint() {
+        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model": "gpt-5.6-luna",
+            "max_tokens": 256,
+            "thinking": {"type": "enabled", "budget_tokens": 4096},
+            "system": [{"type": "text", "text": "Be concise."}],
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        let converted = convert_request(&req).unwrap();
+        let first_user = match &converted.conversation_state.history[0] {
+            Message::User(u) => &u.user_input_message.content,
+            other => panic!("expected history[0] user message, got {other:?}"),
+        };
+        assert!(first_user.contains(GPT_LUNA_ANTI_PSEUDO_TAG_HINT));
+    }
+
+    #[test]
+    fn prompt_cache_stability_keeps_history0_identical_across_cch_hooks_and_new_rules() {
+        let session_user_id =
+            r#"{"session_id":"77777777-8888-4999-aaaa-bbbbbbbbbbbb"}"#.to_string();
+        let core_a = format!("core-a: {}", "a".repeat(400));
+        let core_b = format!("core-b: {}", "b".repeat(400));
+
+        let req1: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "metadata": {"user_id": session_user_id},
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1; cch=aaaa1111;"},
+                {"type": "text", "text": core_a},
+                {"type": "text", "text": core_b},
+                {"type": "text", "text": "<system-reminder>\nUserPromptSubmit hook: branch=dev\n</system-reminder>"},
+                {"type": "text", "text": "<system-reminder>\n<total_tokens>1000</total_tokens>\n</system-reminder>"}
+            ],
+            "messages": [{"role": "user", "content": "turn 1"}]
+        }))
+        .unwrap();
+
+        let req2: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "metadata": {"user_id": session_user_id},
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1; cch=ffff9999;"},
+                {"type": "text", "text": core_a},
+                {"type": "text", "text": "Contents of ~/.claude/rules/added.md: extra rule"},
+                {"type": "text", "text": core_b},
+                {"type": "text", "text": "<system-reminder>\nUserPromptSubmit hook: branch=main\n</system-reminder>"},
+                {"type": "text", "text": "<system-reminder>\n<total_tokens>1000</total_tokens>\n</system-reminder>"},
+                {"type": "text", "text": "<system-reminder>\n<total_tokens>3500</total_tokens>\n</system-reminder>"}
+            ],
+            "messages": [{"role": "user", "content": "turn 2"}]
+        }))
+        .unwrap();
+
+        let res1 = convert_request(&req1).unwrap();
+        let res2 = convert_request(&req2).unwrap();
+
+        let h0_1 = match &res1.conversation_state.history[0] {
+            Message::User(u) => &u.user_input_message.content,
+            _ => panic!("expected history[0] user"),
+        };
+        let h0_2 = match &res2.conversation_state.history[0] {
+            Message::User(u) => &u.user_input_message.content,
+            _ => panic!("expected history[0] user"),
+        };
+        assert_eq!(h0_1, h0_2, "history[0] 必须逐轮字节一致以命中上游前缀缓存");
+        assert!(h0_1.contains("cch=0;"));
+        assert!(!h0_1.contains("UserPromptSubmit hook"));
+        assert!(!h0_1.contains("added.md"));
+
+        let cur2 = &res2
+            .conversation_state
+            .current_message
+            .user_input_message
+            .content;
+        assert!(cur2.contains("Contents of ~/.claude/rules/added.md"));
+        assert!(cur2.contains("branch=main"));
+        assert!(cur2.contains("<total_tokens>3500</total_tokens>"));
+        assert!(!cur2.contains("<total_tokens>1000</total_tokens>"));
+        assert!(cur2.ends_with("turn 2"));
     }
 }

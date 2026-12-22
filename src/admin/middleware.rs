@@ -7,11 +7,12 @@ use parking_lot::RwLock;
 use axum::{
     body::Body,
     extract::State,
-    http::{Request, StatusCode},
+    http::{HeaderValue, Request, StatusCode, header::RETRY_AFTER},
     middleware::Next,
     response::{IntoResponse, Json, Response},
 };
 
+use super::auth_throttle::{AdminAuthThrottle, AuthThrottleVerdict, extract_client_ip};
 use super::client_keys::SharedClientKeyManager;
 use super::groups::SharedGroupManager;
 use super::service::AdminService;
@@ -35,6 +36,8 @@ pub struct AdminState {
     pub trace_store: SharedTraceStore,
     /// 账号分组注册表（持久化到 groups.json）
     pub groups: SharedGroupManager,
+    /// Admin API 按来源 IP 防爆破限流器
+    pub auth_throttle: Arc<AdminAuthThrottle>,
 }
 
 impl AdminState {
@@ -53,24 +56,44 @@ impl AdminState {
             usage_aggregator,
             trace_store,
             groups,
+            auth_throttle: Arc::new(AdminAuthThrottle::new()),
         }
     }
 }
 
-/// Admin API 认证中间件 — 校验登录API密钥（adminApiKey）
+/// Admin API 认证中间件 — 校验登录API密钥（adminApiKey）并执行按 IP 防爆破限流
 pub async fn admin_auth_middleware(
     State(state): State<AdminState>,
     request: Request<Body>,
     next: Next,
 ) -> Response {
+    let client_ip = extract_client_ip(&request);
     let api_key = auth::extract_api_key(&request);
-
     let current_key = state.admin_api_key.read().clone();
-    match api_key {
-        Some(key) if auth::constant_time_eq(&key, &current_key) => next.run(request).await,
-        _ => {
+
+    match state
+        .auth_throttle
+        .verify_and_record(client_ip, api_key.as_deref(), |key| {
+            auth::constant_time_eq(key, &current_key)
+        }) {
+        AuthThrottleVerdict::Allowed => next.run(request).await,
+        AuthThrottleVerdict::Unauthorized => {
             let error = AdminErrorResponse::authentication_error();
             (StatusCode::UNAUTHORIZED, Json(error)).into_response()
+        }
+        AuthThrottleVerdict::Locked { retry_after_secs } => {
+            let error = AdminErrorResponse::new(
+                "rate_limit_error",
+                format!(
+                    "认证失败次数过多，来源 IP 已临时锁定，请 {} 秒后重试",
+                    retry_after_secs
+                ),
+            );
+            let mut resp = (StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response();
+            if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+                resp.headers_mut().insert(RETRY_AFTER, val);
+            }
+            resp
         }
     }
 }

@@ -59,7 +59,8 @@ use super::types::{
     CustomModelsConfigResponse, EnableOverageAllResult, ExportedAccount, ExportedCredentials,
     GitHubRateLimitInfo, ImageUpdateResponse, LoadBalancingModeResponse,
     LogGovernanceConfigResponse, ModelApiRetryConfigResponse, ModelSelectionMode,
-    ModelTestRequest, ModelTestResponse, PollIdcLoginResponse, ProxyCheckAllResponse,
+    ModelTestRequest, ModelTestResponse, PollIdcLoginResponse, ProbeSuspendedRequest,
+    ProbeSuspendedResponse, ProxyCheckAllResponse,
     ProxyCheckResponse, ProxyFailoverConfigResponse, ProxyPoolEntry, ProxyPoolResponse,
     ProxyQualityConfigResponse, ProxyQualityRunResponse, ProxyRotationResponse,
     QuotaExceededResult, QuotaResetRecoveryConfigResponse, RefusalFallbackConfigResponse,
@@ -1506,6 +1507,123 @@ impl AdminService {
             updated_count,
             updated_ids,
             banned_ids: banned_vec,
+        })
+    }
+
+    /// 通过零积分上游封号预探针主动筛查封禁凭据，并在真实流量命中前将其隔离为 `Suspended`。
+    ///
+    /// 原理（借鉴 `tanu360/kiro-reverse-api`）：AWS Kiro 对已封禁账号仍放行 `GetUsageLimits` 与
+    /// `ListAvailableModels`，仅对话端点会暴露 `403 TEMPORARILY_SUSPENDED`。使用刻意不存在的
+    /// 探针模型 ID 发起最小化对话探测：
+    /// - 健康账号返回 `400 INVALID_MODEL_ID`（0 积分消耗）；
+    /// - 封禁账号返回 `403 TEMPORARILY_SUSPENDED` → 立即批量标记 `Suspended`；
+    /// - 网络/代理/401/429/5xx 等归类为不确定或认证失败，绝不误封账号。
+    pub async fn probe_suspended_credentials(
+        &self,
+        req: Option<ProbeSuspendedRequest>,
+    ) -> Result<ProbeSuspendedResponse, AdminServiceError> {
+        const MAX_PROBE_CONCURRENCY: usize = 4;
+
+        let provider = self
+            .kiro_provider
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| AdminServiceError::InternalError("Kiro Provider 未配置".to_string()))?;
+
+        let req = req.unwrap_or_default();
+        let include_disabled = req.include_disabled.unwrap_or(false);
+        let dry_run = req.dry_run.unwrap_or(false);
+        let requested_ids = req
+            .credential_ids
+            .filter(|ids| !ids.is_empty())
+            .map(|ids| ids.into_iter().collect::<HashSet<_>>());
+
+        let snapshot = self.token_manager.snapshot();
+        let target_ids: Vec<u64> = snapshot
+            .entries
+            .iter()
+            .filter(|entry| {
+                (include_disabled || !entry.disabled)
+                    && requested_ids
+                        .as_ref()
+                        .is_none_or(|ids| ids.contains(&entry.id))
+            })
+            .map(|entry| entry.id)
+            .collect();
+
+        if target_ids.is_empty() {
+            return Ok(ProbeSuspendedResponse {
+                probed_count: 0,
+                healthy_count: 0,
+                suspended_count: 0,
+                auth_failed_count: 0,
+                inconclusive_count: 0,
+                newly_disabled_count: 0,
+                newly_disabled_ids: Vec::new(),
+                suspended_ids: Vec::new(),
+                results: Vec::new(),
+            });
+        }
+
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_PROBE_CONCURRENCY));
+        let mut futures = Vec::with_capacity(target_ids.len());
+        for cred_id in target_ids {
+            let sem = semaphore.clone();
+            let prov = provider.clone();
+            futures.push(async move {
+                let _permit = sem.acquire_owned().await.ok();
+                prov.probe_credential_suspension(cred_id).await
+            });
+        }
+        let mut results = futures::future::join_all(futures).await;
+        results.sort_by_key(|item| item.credential_id);
+
+        let mut healthy_count = 0usize;
+        let mut auth_failed_count = 0usize;
+        let mut inconclusive_count = 0usize;
+        let mut suspended_ids = Vec::new();
+        for item in &results {
+            match item.status {
+                crate::kiro::provider::SuspensionProbeStatus::Healthy => healthy_count += 1,
+                crate::kiro::provider::SuspensionProbeStatus::Suspended => {
+                    suspended_ids.push(item.credential_id);
+                }
+                crate::kiro::provider::SuspensionProbeStatus::AuthFailed => auth_failed_count += 1,
+                crate::kiro::provider::SuspensionProbeStatus::Inconclusive => {
+                    inconclusive_count += 1
+                }
+            }
+        }
+
+        let newly_disabled_ids = if dry_run || suspended_ids.is_empty() {
+            Vec::new()
+        } else {
+            self.token_manager
+                .batch_mark_suspended(&suspended_ids)
+                .map_err(|e| AdminServiceError::InternalError(e.to_string()))?
+        };
+
+        tracing::info!(
+            probed = results.len(),
+            healthy = healthy_count,
+            suspended = suspended_ids.len(),
+            auth_failed = auth_failed_count,
+            inconclusive = inconclusive_count,
+            newly_disabled = newly_disabled_ids.len(),
+            dry_run,
+            "零积分封号实时预探针完成"
+        );
+
+        Ok(ProbeSuspendedResponse {
+            probed_count: results.len(),
+            healthy_count,
+            suspended_count: suspended_ids.len(),
+            auth_failed_count,
+            inconclusive_count,
+            newly_disabled_count: newly_disabled_ids.len(),
+            newly_disabled_ids,
+            suspended_ids,
+            results,
         })
     }
 

@@ -4452,27 +4452,41 @@ impl MultiTokenManager {
     }
 
     /// 以"额度已用尽"为原因禁用凭据（Admin 一键超额功能）
+    /// 将指定凭据标记为额度耗尽禁用（`QuotaExceeded`）。
     ///
     /// 与手动禁用不同，原因记录为 `QuotaExceeded`，便于自愈逻辑识别。
+    /// 若该凭据已因账号封禁（`Suspended`）处于不可逆终态禁用，则严禁覆写其禁用原因，
+    /// 避免后续月度额度恢复任务把封禁账号错误复活。
     pub fn disable_quota_exceeded(&self, id: u64) -> anyhow::Result<()> {
-        {
+        let should_persist = {
             let mut entries = self.entries.lock();
             let entry = entries
                 .iter_mut()
                 .find(|e| e.id == id)
                 .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
-            let already_quota_exceeded =
-                entry.disabled && entry.disabled_reason == Some(DisabledReason::QuotaExceeded);
-            entry.disabled = true;
-            entry.disabled_reason = Some(DisabledReason::QuotaExceeded);
-            if already_quota_exceeded {
-                entry.quota_exceeded_at.get_or_insert_with(Utc::now);
+            if entry.disabled && entry.disabled_reason == Some(DisabledReason::Suspended) {
+                tracing::debug!(
+                    "凭据 #{} 已处于账号封禁终态（Suspended），拒绝降级覆写为 QuotaExceeded",
+                    id
+                );
+                false
             } else {
-                entry.quota_exceeded_at = Some(Utc::now());
+                let already_quota_exceeded = entry.disabled
+                    && entry.disabled_reason == Some(DisabledReason::QuotaExceeded);
+                entry.disabled = true;
+                entry.disabled_reason = Some(DisabledReason::QuotaExceeded);
+                if already_quota_exceeded {
+                    entry.quota_exceeded_at.get_or_insert_with(Utc::now);
+                } else {
+                    entry.quota_exceeded_at = Some(Utc::now());
+                }
+                entry.clear_self_heal_streak();
+                true
             }
-            entry.clear_self_heal_streak();
+        };
+        if should_persist {
+            self.persist_credentials()?;
         }
-        self.persist_credentials()?;
         Ok(())
     }
 
@@ -4687,6 +4701,91 @@ impl MultiTokenManager {
         tracing::info!("凭据 #{} 已解析并回填真实 profileArn: {}", id, arn);
 
         Ok(Some(arn))
+    }
+
+    /// 为零积分封号预探针获取指定凭据的调用上下文（不占用用户请求并发位，也不扰动调度器状态）。
+    ///
+    /// 若 OAuth Token 已过期或临期，会串行刷新一次并回写内存与磁盘。
+    pub async fn acquire_probe_context_for(&self, id: u64) -> anyhow::Result<CallContext> {
+        let credentials = {
+            let entries = self.entries.lock();
+            entries
+                .iter()
+                .find(|e| e.id == id)
+                .map(|e| e.credentials.clone())
+                .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?
+        };
+
+        let token = if credentials.is_api_key_credential() {
+            credentials
+                .kiro_api_key
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("API Key 凭据缺少 kiroApiKey"))?
+        } else {
+            let needs_refresh =
+                is_token_expired(&credentials) || is_token_expiring_soon(&credentials);
+            if needs_refresh {
+                let _guard = self.refresh_lock.lock().await;
+                let current_creds = {
+                    let entries = self.entries.lock();
+                    entries
+                        .iter()
+                        .find(|e| e.id == id)
+                        .map(|e| e.credentials.clone())
+                        .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?
+                };
+                if is_token_expired(&current_creds) || is_token_expiring_soon(&current_creds) {
+                    let global_proxy = self.proxy.lock().clone();
+                    let effective_proxy = current_creds.effective_proxy(global_proxy.as_ref());
+                    let new_creds = self
+                        .refresh_or_note(id, &current_creds, effective_proxy.as_ref())
+                        .await?;
+                    {
+                        let mut entries = self.entries.lock();
+                        let entry = entries
+                            .iter_mut()
+                            .find(|entry| entry.id == id)
+                            .ok_or_else(|| anyhow::anyhow!("凭据 #{} 不存在", id))?;
+                        merge_refreshed_credentials(
+                            &mut entry.credentials,
+                            &current_creds,
+                            &new_creds,
+                        )?;
+                    }
+                    if let Err(e) = self.persist_credentials() {
+                        tracing::warn!("预探针刷新 Token 后持久化失败（不影响本次探测）: {}", e);
+                    }
+                    new_creds
+                        .access_token
+                        .ok_or_else(|| anyhow::anyhow!("刷新后无 access_token"))?
+                } else {
+                    current_creds
+                        .access_token
+                        .ok_or_else(|| anyhow::anyhow!("凭据无 access_token"))?
+                }
+            } else {
+                credentials
+                    .access_token
+                    .ok_or_else(|| anyhow::anyhow!("凭据无 access_token"))?
+            }
+        };
+
+        let latest_credentials = {
+            let entries = self.entries.lock();
+            entries
+                .iter()
+                .find(|e| e.id == id)
+                .map(|e| e.credentials.clone())
+                .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?
+        };
+
+        Ok(CallContext {
+            id,
+            credentials: latest_credentials,
+            token,
+            permit: None,
+            _in_flight: None,
+        })
     }
 
     /// 获取指定凭据的使用额度（Admin API）
@@ -11379,6 +11478,24 @@ mod tests {
             Some("2099-12-31T23:59:59Z")
         );
         assert_eq!(cloned_ok.profile_arn.as_deref(), Some(new_arn.as_str()));
+    }
+
+    #[test]
+    fn disable_quota_exceeded_never_overwrites_suspended() {
+        let cred = KiroCredentials {
+            id: Some(1),
+            auth_method: Some("api_key".into()),
+            kiro_api_key: Some("ksk_suspended_guard_test".into()),
+            ..Default::default()
+        };
+        let manager = MultiTokenManager::new(Config::default(), vec![cred], None, None, false).unwrap();
+        manager.report_suspended(1);
+
+        // 后续额度耗尽标记绝不能覆写不可逆的 Suspended 终态
+        manager.disable_quota_exceeded(1).unwrap();
+        let snap = manager.snapshot();
+        assert_eq!(snap.entries[0].disabled, true);
+        assert_eq!(snap.entries[0].disabled_reason.as_deref(), Some("Suspended"));
     }
 }
 

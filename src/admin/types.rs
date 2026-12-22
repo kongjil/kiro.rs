@@ -697,6 +697,45 @@ pub struct AuditSuspendedResponse {
     pub banned_ids: Vec<u64>,
 }
 
+/// 零积分封号实时预探针请求
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeSuspendedRequest {
+    /// 指定要探测的凭据 ID 列表（可选；为空时按 includeDisabled 规则选择）
+    #[serde(default)]
+    pub credential_ids: Option<Vec<u64>>,
+    /// 是否包含已禁用的凭据（默认 false，仅探测当前启用的凭据）
+    #[serde(default)]
+    pub include_disabled: Option<bool>,
+    /// 演练模式：true 时只返回探测结果，不写回禁用状态（默认 false，命中即标 Suspended）
+    #[serde(default)]
+    pub dry_run: Option<bool>,
+}
+
+/// 零积分封号实时预探针汇总结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeSuspendedResponse {
+    /// 实际探测的凭据总数
+    pub probed_count: usize,
+    /// 健康账号数（0 积分消耗确认未封号）
+    pub healthy_count: usize,
+    /// 确认已被 AWS 封禁的账号数
+    pub suspended_count: usize,
+    /// 凭据认证失败数（401，不误判封号）
+    pub auth_failed_count: usize,
+    /// 网络/代理/限流等不确定结果数（不误判封号）
+    pub inconclusive_count: usize,
+    /// 本次新标记为 Suspended 的凭据数（dryRun=true 时为 0）
+    pub newly_disabled_count: usize,
+    /// 本次新标记为 Suspended 的凭据 ID 列表
+    pub newly_disabled_ids: Vec<u64>,
+    /// 本次确认封禁的全部凭据 ID 列表
+    pub suspended_ids: Vec<u64>,
+    /// 逐凭据探测明细
+    pub results: Vec<crate::kiro::provider::SuspensionProbeOutcome>,
+}
+
 // ============ 负载均衡配置 ============
 
 /// 负载均衡模式响应

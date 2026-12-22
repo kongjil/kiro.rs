@@ -2503,6 +2503,7 @@ async fn handle_non_stream_request(
         Ok((mut response_body, credential_id, reclaim_name_map, effective_invoke_schemas, effective_model)) => {
             // 先按 H2 捞回末尾 <invoke> 工具块，避免响应词句替换触碰工具参数（如 .kiro/...）
             reclaim_trailing_invoke_text(&mut response_body, &effective_invoke_schemas, &reclaim_name_map);
+            strip_echoed_system_reminders_in_message_json(&mut response_body);
             apply_identity_shield_to_message_json(&mut response_body, &identity_shield);
             if apply_stop_sequences_to_message_json(&mut response_body, stop_sequences.as_deref()) {
                 tracer.set_stop_reason("stop_sequence");
@@ -2521,6 +2522,24 @@ async fn handle_non_stream_request(
         &tracer.header_context(credential_id, group.as_deref()),
     );
     resp
+}
+
+/// 非流式响应：剥离首个可见 `text` 块开头可能由上游模型回声的 `<system-reminder>...</system-reminder>`。
+fn strip_echoed_system_reminders_in_message_json(response_body: &mut serde_json::Value) {
+    let Some(content) = response_body.get_mut("content").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    for block in content.iter_mut() {
+        if block.get("type").and_then(|v| v.as_str()) == Some("text") {
+            if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
+                let cleaned = super::echo_guard::strip_leading_system_reminders(text);
+                if matches!(cleaned, std::borrow::Cow::Owned(_)) {
+                    block["text"] = json!(cleaned.as_ref());
+                }
+            }
+            break;
+        }
+    }
 }
 
 /// 非流式响应：对可见 `text` 块执行渠道防自曝与词句替换，并在严格身份探针轮对 `tool_use.input` 执行深度净化（含 `is_kiro: true -> false`）。

@@ -16,6 +16,7 @@
 //! let admin_router = create_admin_router(admin_state);
 //! ```
 
+pub mod auth_throttle;
 mod error;
 mod handlers;
 mod middleware;
