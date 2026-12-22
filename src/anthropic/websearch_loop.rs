@@ -410,13 +410,16 @@ fn empty_tool_result_disposition(
 /// Buffer-decode one round of the upstream streaming response
 async fn decode_round(
     response: reqwest::Response,
+    wire_format: crate::kiro::parser::decoder::StreamWireFormat,
     cost_meter: Option<crate::admin::costs::CallMeter>,
     model: &str,
     tool_name_map: &std::collections::HashMap<String, String>,
     tracer: &RequestTracer,
 ) -> RoundOutcome {
     let mut body_stream = response.bytes_stream();
-    let mut decoder = EventStreamDecoder::new().with_cost_meter(cost_meter);
+    let mut decoder = EventStreamDecoder::new()
+        .with_wire_format(wire_format)
+        .with_cost_meter(cost_meter);
 
     let mut text = String::new();
     let mut thinking = String::new();
@@ -740,6 +743,7 @@ async fn run_round(
     let _in_flight = call_result._in_flight;
     let mut outcome = decode_round(
         call_result.response,
+        call_result.wire_format,
         call_result.cost_meter,
         &payload.model,
         &conversion.tool_name_map,

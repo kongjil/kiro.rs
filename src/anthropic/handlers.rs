@@ -1933,7 +1933,9 @@ fn create_sse_stream(
     // 然后处理 Kiro 响应流，同时每25秒发送 ping 保活
     let permit = call.permit;
     let body_stream = call.response.bytes_stream().boxed();
-    let decoder = EventStreamDecoder::new().with_cost_meter(call.cost_meter);
+    let decoder = EventStreamDecoder::new()
+        .with_wire_format(call.wire_format)
+        .with_cost_meter(call.cost_meter);
     let mut settlement =
         StreamSettlement::new(hook, call.credential_id, tracer, &ctx, call._in_flight);
     settlement.structured = structured;
@@ -2164,8 +2166,9 @@ impl LiveStream {
                                 let close_events = self.settlement.hold_if_structured(close_events);
                                 self.body_stream = fb_call.response.bytes_stream().boxed();
                                 self.permit = fb_call.permit;
-                                self.decoder =
-                                    EventStreamDecoder::new().with_cost_meter(fb_call.cost_meter);
+                                self.decoder = EventStreamDecoder::new()
+                                    .with_wire_format(fb_call.wire_format)
+                                    .with_cost_meter(fb_call.cost_meter);
                                 self.attempt_bytes = 0;
                                 return sse_bytes(close_events);
                             }
@@ -2215,7 +2218,9 @@ impl LiveStream {
                     self.settlement.update(&self.ctx, self.sent_bytes);
                     self.body_stream = call.response.bytes_stream().boxed();
                     self.permit = call.permit;
-                    self.decoder = EventStreamDecoder::new().with_cost_meter(call.cost_meter);
+                    self.decoder = EventStreamDecoder::new()
+                        .with_wire_format(call.wire_format)
+                        .with_cost_meter(call.cost_meter);
                     self.attempt_bytes = 0;
                     let events = self.settlement.hold_if_structured(events);
                     return sse_bytes(events);
@@ -2911,6 +2916,7 @@ impl NonStreamAttempt {
 /// 由调用方决定如何收尾。
 async fn read_non_stream_attempt(
     response: reqwest::Response,
+    wire_format: crate::kiro::parser::decoder::StreamWireFormat,
     cost_meter: Option<crate::admin::costs::CallMeter>,
     model: &str,
     tool_name_map: &std::collections::HashMap<String, String>,
@@ -2918,7 +2924,9 @@ async fn read_non_stream_attempt(
     let malformed =
         |e: String| (e, StreamFailure::interrupted("malformed event frame from upstream"));
     let mut body_stream = response.bytes_stream();
-    let mut decoder = EventStreamDecoder::new().with_cost_meter(cost_meter);
+    let mut decoder = EventStreamDecoder::new()
+        .with_wire_format(wire_format)
+        .with_cost_meter(cost_meter);
     let mut received_data = false;
     let mut attempt = NonStreamAttempt::new();
     while let Some(chunk) = body_stream.next().await {
@@ -3156,6 +3164,7 @@ async fn execute_non_stream_request_inner(
 
         let first_read = read_non_stream_attempt(
             call_result.response,
+            call_result.wire_format,
             call_result.cost_meter,
             model,
             tool_name_map,
@@ -3250,8 +3259,14 @@ async fn execute_non_stream_request_inner(
             else {
                 break;
             };
-            let read =
-                read_non_stream_attempt(call.response, call.cost_meter, model, tool_name_map).await;
+            let read = read_non_stream_attempt(
+                call.response,
+                call.wire_format,
+                call.cost_meter,
+                model,
+                tool_name_map,
+            )
+            .await;
             drop(call.permit);
             match read {
                 Ok(next) => {

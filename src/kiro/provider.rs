@@ -21,6 +21,8 @@ use crate::kiro::error::{
 };
 use crate::kiro::machine_id;
 use crate::kiro::model::credentials::KiroCredentials;
+use crate::kiro::parser::decoder::StreamWireFormat;
+use crate::kiro::responses_api;
 use crate::kiro::token_manager::{InFlightGuard, MultiTokenManager};
 use crate::model::config::TlsBackend;
 use parking_lot::Mutex;
@@ -199,6 +201,8 @@ pub struct KiroCallResult {
     pub(crate) cost_meter: Option<crate::admin::costs::CallMeter>,
     /// 在途请求守卫，随响应流一起存活，流结束后自动递减并发计数
     pub _in_flight: Option<Arc<InFlightGuard>>,
+    /// 上游响应的线协议格式（`BinaryEventStream` 或 `CreateResponse` 的 `ResponsesSse`）
+    pub wire_format: StreamWireFormat,
 }
 
 /// A successful MCP HTTP response whose trace attempt is finalized after body validation.
@@ -235,6 +239,8 @@ pub struct KiroProvider {
     /// `ListAvailableProfiles`。命中真实 ARN 的账号会把 ARN 持久化进凭据，之后
     /// 通过 `streaming_profile_arn()` 直接命中，不再进入解析路径。
     profile_resolution_attempted: Mutex<HashSet<u64>>,
+    /// 每凭据 `GET /featureConfiguration` 灰度实验缓存（决定是否切走 `POST /v1/responses`）。
+    feature_flags: Arc<responses_api::FeatureConfigCache>,
 }
 
 impl KiroProvider {
@@ -289,7 +295,13 @@ impl KiroProvider {
             endpoints,
             default_endpoint,
             profile_resolution_attempted: Mutex::new(HashSet::new()),
+            feature_flags: Arc::new(responses_api::FeatureConfigCache::new()),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_responses_base_url_override(&self, base_url: impl Into<String>) {
+        self.feature_flags.set_base_url_override(base_url);
     }
 
     /// 根据凭据的代理配置获取（或创建并缓存）对应的 reqwest::Client
@@ -424,6 +436,7 @@ impl KiroProvider {
             permit: None,
             cost_meter: None,
             _in_flight: result.in_flight,
+            wire_format: StreamWireFormat::BinaryEventStream,
         })
     }
 
@@ -991,6 +1004,7 @@ impl KiroProvider {
         let mut overloaded: HashSet<u64> = HashSet::new();
         let mut overload_retries = 0;
         let mut model_refusal_retries = 0;
+        let mut responses_rechecked: HashSet<u64> = HashSet::new();
         let mut cred_invocations: HashMap<u64, (String, usize)> = HashMap::new();
         let api_type = if is_stream { "流式" } else { "非流式" };
         // Keep the canonical body: endpoint-specific transformations must run again
@@ -1111,19 +1125,69 @@ impl KiroProvider {
                 sdk_max_attempts: MAX_RETRIES_PER_CREDENTIAL,
             };
 
-            let url = endpoint.api_url(&rctx);
-            let body = endpoint.transform_api_body(&effective_body, &rctx);
+            let global_proxy = self.token_manager.proxy();
+            let effective_proxy = ctx.credentials.effective_proxy(global_proxy.as_ref());
+            let responses_eligible = endpoint_name == crate::kiro::endpoint::ide::IDE_ENDPOINT_NAME
+                && !ctx.credentials.is_api_key_credential();
+            let want_responses = if responses_eligible {
+                self.feature_flags
+                    .should_use_responses(ctx.id, &rctx, effective_proxy.as_ref())
+                    .await
+            } else {
+                false
+            };
 
-            tracing::debug!("使用端点 [{}] POST {}", endpoint.name(), url);
+            let (use_responses, active_endpoint_name, url, body) = if want_responses {
+                match responses_api::build_responses_request_body(
+                    &effective_body,
+                    ctx.credentials.streaming_profile_arn().as_deref(),
+                ) {
+                    Ok(resp_body) => (
+                        true,
+                        "ide_responses",
+                        responses_api::build_responses_url(
+                            &self.feature_flags.runtime_base_url(&rctx),
+                        ),
+                        resp_body,
+                    ),
+                    Err(err) => {
+                        tracing::warn!(
+                            credential_id = ctx.id,
+                            error = %err,
+                            "构造 CreateResponse 请求体失败，回退至 generateAssistantResponse"
+                        );
+                        (
+                            false,
+                            endpoint_name,
+                            endpoint.api_url(&rctx),
+                            endpoint.transform_api_body(&effective_body, &rctx),
+                        )
+                    }
+                }
+            } else {
+                (
+                    false,
+                    endpoint_name,
+                    endpoint.api_url(&rctx),
+                    endpoint.transform_api_body(&effective_body, &rctx),
+                )
+            };
+
+            tracing::debug!("使用端点 [{}] POST {}", active_endpoint_name, url);
             tracing::debug!("实际发送请求体: {}", body);
 
             // 一次尝试使用同一个 Client；热更新在下一次请求或重试时生效。
             let client = self.client_for(&ctx.credentials)?;
-            let base = client
-                .post(&url)
-                .body(body)
-                .header("content-type", endpoint.content_type());
-            let request = endpoint.decorate_api(base, &rctx);
+            let request = if use_responses {
+                let base = client.post(&url).body(body);
+                responses_api::decorate_responses_request(base, &rctx)
+            } else {
+                let base = client
+                    .post(&url)
+                    .body(body)
+                    .header("content-type", endpoint.content_type());
+                endpoint.decorate_api(base, &rctx)
+            };
 
             // 打印实际发送的请求头（RUST_LOG=debug 时输出，便于排查问题）
             let request = request.build().map_err(|e| anyhow::anyhow!("构建请求失败: {}", e))?;
@@ -1134,7 +1198,7 @@ impl KiroProvider {
             }
             let cost_meter = if let Some(store) = &self.cost_store {
                 let kind = if sink.is_some() { "api" } else { "admin_test" };
-                Some(store.start_call(ctx.id, model.as_deref().unwrap_or(""), endpoint_name,
+                Some(store.start_call(ctx.id, model.as_deref().unwrap_or(""), active_endpoint_name,
                     attempt, kind, sink.and_then(TraceSink::request_id)).await)
             } else {
                 None
@@ -1152,7 +1216,7 @@ impl KiroProvider {
                         e
                     );
                     Self::emit_attempt(
-                        sink, attempt, ctx.id, endpoint_name, None,
+                        sink, attempt, ctx.id, active_endpoint_name, None,
                         outcome::NETWORK_ERROR, Some(&e.to_string()), attempt_start,
                     );
                     if e.is_timeout() {
@@ -1179,14 +1243,14 @@ impl KiroProvider {
                 }
             };
 
-            let status = response.status();
-            let rate_limit_error = (status.as_u16() == 429)
+            let mut status = response.status();
+            let mut rate_limit_error = (status.as_u16() == 429)
                 .then(|| UpstreamRateLimitError::from_headers(response.headers()));
 
             // 成功响应
             if status.is_success() {
                 Self::emit_attempt(
-                    sink, attempt, ctx.id, endpoint_name, Some(status.as_u16()),
+                    sink, attempt, ctx.id, active_endpoint_name, Some(status.as_u16()),
                     outcome::SUCCESS, None, attempt_start,
                 );
                 self.token_manager
@@ -1201,19 +1265,25 @@ impl KiroProvider {
                     permit: ctx.permit.take(),
                     cost_meter,
                     _in_flight: ctx._in_flight.clone(),
+                    wire_format: if use_responses {
+                        StreamWireFormat::ResponsesSse
+                    } else {
+                        StreamWireFormat::BinaryEventStream
+                    },
                 });
             }
 
             if let Some(meter) = cost_meter {
                 meter.finish("http_error").await;
             }
-            let retry_after = UpstreamRateLimitError::from_headers(response.headers());
+            let resp_headers = response.headers().clone();
+            let mut retry_after = UpstreamRateLimitError::from_headers(&resp_headers);
             // 失败响应：读取 body 用于日志/错误信息
-            let body = match response.text().await {
+            let mut body = match response.text().await {
                 Ok(body) => body,
                 Err(error) => {
                     Self::emit_attempt(
-                        sink, attempt, ctx.id, endpoint_name, Some(status.as_u16()),
+                        sink, attempt, ctx.id, active_endpoint_name, Some(status.as_u16()),
                         outcome::NETWORK_ERROR, Some(&error.to_string()), attempt_start,
                     );
                     if error.is_timeout() {
@@ -1222,6 +1292,24 @@ impl KiroProvider {
                     return Err(error.into());
                 }
             };
+
+            if use_responses {
+                let normalized = responses_api::normalize_responses_http_error(
+                    status.as_u16(),
+                    &resp_headers,
+                    &body,
+                );
+                status = reqwest::StatusCode::from_u16(normalized.status).unwrap_or(status);
+                body = normalized.body;
+                if let Some(secs) = normalized.retry_after_secs {
+                    let rl = UpstreamRateLimitError::new(Some(secs.to_string()));
+                    retry_after = rl.clone();
+                    if status.as_u16() == 429 {
+                        rate_limit_error = Some(rl);
+                    }
+                }
+            }
+            let endpoint_name = active_endpoint_name;
 
             // 模型过载（429 / 5xx + MODEL_TEMPORARILY_UNAVAILABLE）：本次请求内换号重试
             // 至多 MAX_OVERLOAD_RETRIES 次，仍失败再返回 529 overloaded_error。
@@ -1476,6 +1564,45 @@ impl KiroProvider {
             }
 
             if status.as_u16() == 429 {
+                // 旧端点收到 USER_REQUEST_RATE_EXCEEDED 时，绕过 TTL 强制复查一次
+                // GET /featureConfiguration：若 AWS 已将该账号迁入 CreateResponse 实验，
+                // 立即在同一请求内切走 POST /v1/responses，不误伤账号进入 429 冷却。
+                if !use_responses
+                    && responses_eligible
+                    && attempt + 1 < max_retries
+                    && !responses_rechecked.contains(&ctx.id)
+                    && responses_api::is_user_request_rate_exceeded(&body)
+                {
+                    responses_rechecked.insert(ctx.id);
+                    if self
+                        .feature_flags
+                        .recheck_use_responses(ctx.id, &rctx, effective_proxy.as_ref())
+                        .await
+                    {
+                        tracing::info!(
+                            credential_id = ctx.id,
+                            "凭据 #{} 在旧端点收到 429 USER_REQUEST_RATE_EXCEEDED，实时复查 /featureConfiguration 已启用 CreateResponse (/v1/responses)，立即切走新协议重试",
+                            ctx.id
+                        );
+                        Self::emit_attempt(
+                            sink,
+                            attempt,
+                            ctx.id,
+                            endpoint_name,
+                            Some(429),
+                            outcome::TRANSIENT,
+                            Some(&body),
+                            attempt_start,
+                        );
+                        last_error = Some(
+                            rate_limit_error
+                                .unwrap_or_else(|| UpstreamRateLimitError::new(None))
+                                .into(),
+                        );
+                        continue;
+                    }
+                }
+
                 let account_rate_limited = endpoint.is_account_rate_limited(&body);
                 match model_api_429_action(
                     account_rate_limited,
@@ -2639,6 +2766,366 @@ mod history_reasoning_retry_tests {
                 .map(|(id, _)| id),
             Some(1)
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn call_api_routes_ide_oauth_to_create_response_when_feature_flag_enabled() {
+        use axum::{Router, body::Bytes, http::StatusCode, routing::{get, post}};
+        use crate::kiro::endpoint::{KiroEndpoint, RequestContext};
+        use crate::kiro::model::events::Event;
+        use crate::kiro::parser::decoder::{EventStreamDecoder, StreamWireFormat};
+
+        struct LocalIdeEndpoint(String);
+        impl KiroEndpoint for LocalIdeEndpoint {
+            fn name(&self) -> &'static str {
+                crate::kiro::endpoint::ide::IDE_ENDPOINT_NAME
+            }
+            fn api_url(&self, _ctx: &RequestContext<'_>) -> String {
+                format!("{}/generateAssistantResponse", self.0)
+            }
+            fn mcp_url(&self, _ctx: &RequestContext<'_>) -> String {
+                format!("{}/mcp", self.0)
+            }
+            fn decorate_api(
+                &self,
+                req: reqwest::RequestBuilder,
+                ctx: &RequestContext<'_>,
+            ) -> reqwest::RequestBuilder {
+                req.header("Authorization", format!("Bearer {}", ctx.token))
+            }
+            fn decorate_mcp(
+                &self,
+                req: reqwest::RequestBuilder,
+                _ctx: &RequestContext<'_>,
+            ) -> reqwest::RequestBuilder {
+                req
+            }
+            fn transform_api_body(&self, body: &str, _ctx: &RequestContext<'_>) -> String {
+                body.to_string()
+            }
+        }
+
+        let captured_headers = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let captured_body = Arc::new(Mutex::new(Option::<Value>::None));
+        let legacy_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let hdrs_srv = captured_headers.clone();
+        let body_srv = captured_body.clone();
+        let legacy_srv = legacy_hits.clone();
+        let flag_key = crate::kiro::responses_api::create_response_feature_key().to_string();
+
+        let app = Router::new()
+            .route(
+                "/featureConfiguration",
+                get(move |headers: axum::http::HeaderMap| {
+                    let flag_key = flag_key.clone();
+                    async move {
+                        assert!(headers.get("x-amzn-kiro-profile-arn").is_some());
+                        (
+                            StatusCode::OK,
+                            json!({"configuration": { flag_key: "create_response" }}).to_string(),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/responses",
+                post(move |headers: axum::http::HeaderMap, raw: Bytes| {
+                    let hdrs_srv = hdrs_srv.clone();
+                    let body_srv = body_srv.clone();
+                    async move {
+                        let pairs: Vec<(String, String)> = headers
+                            .iter()
+                            .filter_map(|(k, v)| {
+                                Some((k.as_str().to_string(), v.to_str().ok()?.to_string()))
+                            })
+                            .collect();
+                        *hdrs_srv.lock() = pairs;
+                        *body_srv.lock() = Some(serde_json::from_slice(&raw).unwrap());
+                        let sse = concat!(
+                            "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"reasoning\",\"id\":\"r1\"}}\n",
+                            "data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"thinking...\"}\n",
+                            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"r1\",\"encrypted_content\":\"{\\\"reasoningText\\\":{\\\"text\\\":\\\"thinking...\\\",\\\"signature\\\":\\\"sig-cr\\\"}}\"}}\n",
+                            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"m1\",\"content_index\":0,\"delta\":\"hello from responses\"}\n",
+                            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"kiro:context_usage_percentage\":18.0,\"kiro:credits\":{\"value\":0.04}}}}\n\n",
+                        );
+                        (
+                            StatusCode::OK,
+                            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                            sse,
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/generateAssistantResponse",
+                post(move || {
+                    let legacy_srv = legacy_srv.clone();
+                    async move {
+                        legacy_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        (StatusCode::INTERNAL_SERVER_ERROR, "legacy should not be called")
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let expires = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        let cred = KiroCredentials {
+            id: Some(1),
+            access_token: Some("tok-cr".into()),
+            expires_at: Some(expires),
+            profile_arn: Some("arn:aws:codewhisperer:us-east-1:111:profile/CR".into()),
+            ..Default::default()
+        };
+        let manager = Arc::new(
+            MultiTokenManager::new(
+                crate::model::config::Config::default(),
+                vec![cred],
+                None,
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        let endpoints = HashMap::from([(
+            "ide".to_string(),
+            Arc::new(LocalIdeEndpoint(base_url.clone())) as Arc<dyn KiroEndpoint>,
+        )]);
+        let provider = KiroProvider::new(manager, endpoints, "ide".into());
+        provider.set_responses_base_url_override(base_url);
+
+        let req_body = json!({
+            "conversationState": {
+                "conversationId": "conv-cr",
+                "agentContinuationId": "cont-cr",
+                "agentTaskType": "vibe",
+                "currentMessage": {
+                    "userInputMessage": {
+                        "content": "ping",
+                        "modelId": "claude-opus-4.6",
+                        "origin": "AI_EDITOR",
+                        "userInputMessageContext": {}
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let mut call = provider
+            .call_api_with_retry(&req_body, true, None, None)
+            .await
+            .expect("命中 create_response 灰度后应直接走 /v1/responses 并成功");
+        assert_eq!(call.wire_format, StreamWireFormat::ResponsesSse);
+        assert_eq!(legacy_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 校验 KAS 原生请求头（x-amzn-kiro-profile 而非 x-amzn-kiro-profile-arn，无 amz-sdk-* 头）
+        let hdrs = captured_headers.lock().clone();
+        let hdr = |name: &str| {
+            hdrs.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        };
+        assert!(hdr("user-agent").unwrap().contains("KAS/0.66.102-hotfix.1 acp-client/kiro-ide"));
+        assert_eq!(hdr("x-amzn-kiro-origin"), Some("AI_EDITOR"));
+        assert_eq!(hdr("x-amzn-kiro-attempt"), Some("1;max=3"));
+        assert_eq!(
+            hdr("x-amzn-kiro-profile"),
+            Some("arn:aws:codewhisperer:us-east-1:111:profile/CR")
+        );
+        assert!(hdr("amz-sdk-invocation-id").is_none());
+
+        // 校验请求体已转换为 OpenAI Responses 结构
+        let sent = captured_body.lock().clone().unwrap();
+        assert_eq!(sent["model"], "claude-opus-4.6");
+        assert_eq!(sent["stream"], true);
+        assert_eq!(sent["input"][0]["content"], "ping");
+
+        // 校验 EventStreamDecoder 透明解码为标准 Event 序列
+        let mut decoder = EventStreamDecoder::new().with_wire_format(call.wire_format);
+        let mut events = Vec::new();
+        while let Some(chunk) = call.response.chunk().await.unwrap() {
+            decoder.feed(&chunk).unwrap();
+            for frame in decoder.decode_iter() {
+                events.push(Event::from_frame(frame.unwrap()).unwrap());
+            }
+        }
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::ReasoningContent(r) if r.signature.as_deref() == Some("sig-cr")
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::AssistantResponse(a) if a.content == "hello from responses"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Metering(m) if m.unit == "credit" && (m.usage - 0.04).abs() < 1e-9
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::ContextUsage(c) if (c.context_usage_percentage - 18.0).abs() < 1e-6
+        )));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn call_api_429_user_request_rate_exceeded_rechecks_and_switches_to_responses() {
+        use axum::{Router, http::StatusCode, routing::{get, post}};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use crate::kiro::endpoint::{KiroEndpoint, RequestContext};
+        use crate::kiro::parser::decoder::StreamWireFormat;
+
+        struct LocalIdeEndpoint(String);
+        impl KiroEndpoint for LocalIdeEndpoint {
+            fn name(&self) -> &'static str {
+                crate::kiro::endpoint::ide::IDE_ENDPOINT_NAME
+            }
+            fn api_url(&self, _ctx: &RequestContext<'_>) -> String {
+                format!("{}/generateAssistantResponse", self.0)
+            }
+            fn mcp_url(&self, _ctx: &RequestContext<'_>) -> String {
+                format!("{}/mcp", self.0)
+            }
+            fn decorate_api(
+                &self,
+                req: reqwest::RequestBuilder,
+                ctx: &RequestContext<'_>,
+            ) -> reqwest::RequestBuilder {
+                req.header("Authorization", format!("Bearer {}", ctx.token))
+            }
+            fn decorate_mcp(
+                &self,
+                req: reqwest::RequestBuilder,
+                _ctx: &RequestContext<'_>,
+            ) -> reqwest::RequestBuilder {
+                req
+            }
+            fn transform_api_body(&self, body: &str, _ctx: &RequestContext<'_>) -> String {
+                body.to_string()
+            }
+        }
+
+        let migrated = Arc::new(AtomicBool::new(false));
+        let flag_hits = Arc::new(AtomicUsize::new(0));
+        let responses_hits = Arc::new(AtomicUsize::new(0));
+
+        let migrated_flag = migrated.clone();
+        let flag_hits_srv = flag_hits.clone();
+        let migrated_legacy = migrated.clone();
+        let resp_hits_srv = responses_hits.clone();
+        let flag_key = crate::kiro::responses_api::create_response_feature_key().to_string();
+
+        let app = Router::new()
+            .route(
+                "/featureConfiguration",
+                get(move || {
+                    let migrated_flag = migrated_flag.clone();
+                    let flag_hits_srv = flag_hits_srv.clone();
+                    let flag_key = flag_key.clone();
+                    async move {
+                        flag_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        if migrated_flag.load(Ordering::SeqCst) {
+                            (
+                                StatusCode::OK,
+                                json!({"configuration": { flag_key: "create_response" }}).to_string(),
+                            )
+                        } else {
+                            (StatusCode::OK, json!({"configuration": {}}).to_string())
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/generateAssistantResponse",
+                post(move || {
+                    let migrated_legacy = migrated_legacy.clone();
+                    async move {
+                        // 模拟请求发出期间 AWS 将该账号切入 CreateResponse 实验并对旧接口返 429
+                        migrated_legacy.store(true, Ordering::SeqCst);
+                        (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            r#"{"reason":"USER_REQUEST_RATE_EXCEEDED","message":"Too many requests"}"#,
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/responses",
+                post(move || {
+                    let resp_hits_srv = resp_hits_srv.clone();
+                    async move {
+                        resp_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::OK,
+                            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"m1\",\"content_index\":0,\"delta\":\"switched\"}\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+                        )
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let expires = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        let cred = KiroCredentials {
+            id: Some(1),
+            access_token: Some("tok-mig".into()),
+            expires_at: Some(expires),
+            profile_arn: Some("arn:aws:codewhisperer:us-east-1:111:profile/MIG".into()),
+            ..Default::default()
+        };
+        let manager = Arc::new(
+            MultiTokenManager::new(
+                crate::model::config::Config::default(),
+                vec![cred],
+                None,
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        let endpoints = HashMap::from([(
+            "ide".to_string(),
+            Arc::new(LocalIdeEndpoint(base_url.clone())) as Arc<dyn KiroEndpoint>,
+        )]);
+        let provider = KiroProvider::new(manager.clone(), endpoints, "ide".into());
+        provider.set_responses_base_url_override(base_url);
+
+        let req_body = json!({
+            "conversationState": {
+                "conversationId": "conv-mig",
+                "currentMessage": {
+                    "userInputMessage": {
+                        "content": "hello",
+                        "modelId": "claude-opus-4.6",
+                        "origin": "AI_EDITOR",
+                        "userInputMessageContext": {}
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let call = provider
+            .call_api_with_retry(&req_body, true, None, None)
+            .await
+            .expect("旧接口 429 后应复查 featureConfiguration 并无缝切到 /v1/responses 成功");
+        assert_eq!(call.wire_format, StreamWireFormat::ResponsesSse);
+        assert_eq!(flag_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(responses_hits.load(Ordering::SeqCst), 1);
+        assert!(!manager.clone_credential(1).unwrap().disabled);
 
         server.abort();
     }

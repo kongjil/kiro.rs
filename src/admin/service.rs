@@ -1986,7 +1986,9 @@ impl AdminService {
             tokio::time::timeout(std::time::Duration::from_secs(90), async {
                 let mut call = provider.call_api(&body, None, None).await
                     .map_err(|error| AdminServiceError::UpstreamError(error.to_string()))?;
-                let mut decoder = EventStreamDecoder::new().with_cost_meter(call.cost_meter.take());
+                let mut decoder = EventStreamDecoder::new()
+                    .with_wire_format(call.wire_format)
+                    .with_cost_meter(call.cost_meter.take());
                 let mut text = String::new();
                 let mut credits = 0.0;
                 let mut unit = None;

@@ -43,6 +43,16 @@ pub const DEFAULT_MAX_ERRORS: usize = 5;
 /// 默认初始缓冲区容量
 pub const DEFAULT_BUFFER_CAPACITY: usize = 8192;
 
+/// 上游流式响应的线协议格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StreamWireFormat {
+    /// AWS Event Stream 二进制帧（`generateAssistantResponse` / `SendMessageStreaming`）。
+    #[default]
+    BinaryEventStream,
+    /// OpenAI Responses 风格 SSE 文本流（Kiro IDE 新版 `POST /v1/responses`）。
+    ResponsesSse,
+}
+
 /// 解码器状态
 ///
 /// 采用四态模型，参考 kiro-kt 的设计：
@@ -85,8 +95,10 @@ pub enum DecoderState {
 /// }
 /// ```
 pub struct EventStreamDecoder {
-    /// 内部缓冲区
+    /// 内部缓冲区（BinaryEventStream 模式使用）
     buffer: BytesMut,
+    /// CreateResponse SSE 适配器（ResponsesSse 模式使用）
+    sse_adapter: Option<crate::kiro::responses_api::ResponsesSseAdapter>,
     cost_meter: Option<crate::admin::costs::CallMeter>,
     /// 当前状态
     state: DecoderState,
@@ -114,6 +126,17 @@ impl EventStreamDecoder {
         self
     }
 
+    /// 配置流式响应线协议（默认 `BinaryEventStream`；`POST /v1/responses` 使用 `ResponsesSse`）。
+    pub fn with_wire_format(mut self, format: StreamWireFormat) -> Self {
+        self.sse_adapter = match format {
+            StreamWireFormat::BinaryEventStream => None,
+            StreamWireFormat::ResponsesSse => {
+                Some(crate::kiro::responses_api::ResponsesSseAdapter::new())
+            }
+        };
+        self
+    }
+
     pub(crate) async fn finish_cost(&mut self, complete: bool) {
         if let Some(meter) = self.cost_meter.take() {
             let status = if complete && !self.has_pending_data() { "complete" } else { "partial" };
@@ -123,7 +146,11 @@ impl EventStreamDecoder {
 
     /// EOF with pending bytes means an event frame was truncated.
     pub fn has_pending_data(&self) -> bool {
-        !self.buffer.is_empty()
+        if let Some(adapter) = &self.sse_adapter {
+            adapter.has_pending_data()
+        } else {
+            !self.buffer.is_empty()
+        }
     }
 
     /// 创建新的解码器
@@ -135,6 +162,7 @@ impl EventStreamDecoder {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             buffer: BytesMut::with_capacity(capacity),
+            sse_adapter: None,
             cost_meter: None,
             state: DecoderState::Ready,
             frames_decoded: 0,
@@ -151,6 +179,19 @@ impl EventStreamDecoder {
     /// - `Ok(())` - 数据已添加到缓冲区
     /// - `Err(BufferOverflow)` - 缓冲区已满
     pub fn feed(&mut self, data: &[u8]) -> ParseResult<()> {
+        if let Some(adapter) = &mut self.sse_adapter {
+            let res = adapter.feed(data);
+            if res.is_err() {
+                if let Some(meter) = &mut self.cost_meter {
+                    meter.mark_incomplete();
+                }
+            }
+            if self.state == DecoderState::Recovering {
+                self.state = DecoderState::Ready;
+            }
+            return res;
+        }
+
         // 检查缓冲区大小限制
         let new_size = self.buffer.len() + data.len();
         if new_size > self.max_buffer_size {
@@ -183,6 +224,24 @@ impl EventStreamDecoder {
                 count: self.error_count,
                 last_error: "解码器已停止".to_string(),
             });
+        }
+
+        if let Some(adapter) = &mut self.sse_adapter {
+            return match adapter.pop_frame() {
+                Some(frame) => {
+                    self.state = DecoderState::Ready;
+                    self.frames_decoded += 1;
+                    self.error_count = 0;
+                    if let Some(meter) = &mut self.cost_meter {
+                        meter.observe(&frame);
+                    }
+                    Ok(Some(frame))
+                }
+                None => {
+                    self.state = DecoderState::Ready;
+                    Ok(None)
+                }
+            };
         }
 
         // 缓冲区为空，保持 Ready 状态
@@ -400,5 +459,25 @@ mod tests {
         assert_eq!(results[2].as_ref().unwrap().payload, br#"{"seq":2}"#);
         assert!(!decoder.has_pending_data());
         assert_eq!(decoder.state, DecoderState::Ready);
+    }
+
+    #[test]
+    fn test_decoder_responses_sse_wire_format_emits_standard_frames() {
+        let mut decoder = EventStreamDecoder::new().with_wire_format(StreamWireFormat::ResponsesSse);
+        decoder
+            .feed(
+                concat!(
+                    "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"m1\",\"content_index\":0,\"delta\":\"ok\"}\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"kiro:credits\":{\"value\":0.05}}}}\n\n",
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let frames: Vec<Frame> = decoder.decode_iter().map(Result::unwrap).collect();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0].event_type(), Some("assistantResponseEvent"));
+        assert_eq!(frames[1].event_type(), Some("metadataEvent"));
+        assert_eq!(frames[2].event_type(), Some("meteringEvent"));
+        assert!(!decoder.has_pending_data());
     }
 }
