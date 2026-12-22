@@ -419,6 +419,42 @@ export async function auditSuspendedCredentials(
   return data
 }
 
+// 零积分 AWS 封号实时预探针
+export type SuspensionProbeStatus = 'healthy' | 'suspended' | 'auth_failed' | 'inconclusive'
+
+export interface SuspensionProbeOutcome {
+  credentialId: number
+  status: SuspensionProbeStatus
+  httpStatus?: number
+  detail?: string
+  latencyMs: number
+}
+
+export interface ProbeSuspendedRequest {
+  credentialIds?: number[]
+  includeDisabled?: boolean
+  dryRun?: boolean
+}
+
+export interface ProbeSuspendedResult {
+  probedCount: number
+  healthyCount: number
+  suspendedCount: number
+  authFailedCount: number
+  inconclusiveCount: number
+  newlyDisabledCount: number
+  newlyDisabledIds: number[]
+  suspendedIds: number[]
+  results: SuspensionProbeOutcome[]
+}
+
+export async function probeSuspendedCredentials(
+  req?: ProbeSuspendedRequest
+): Promise<ProbeSuspendedResult> {
+  const { data } = await api.post<ProbeSuspendedResult>('/credentials/probe-suspended', req || {})
+  return data
+}
+
 // 设置单个凭据的超额开关
 export async function setCredentialOverage(id: number, enabled: boolean): Promise<SuccessResponse> {
   const { data } = await api.post<SuccessResponse>(`/credentials/${id}/overage`, { enabled })

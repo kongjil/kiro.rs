@@ -42,6 +42,7 @@ import {
   ShieldAlert,
   ShieldX,
   ShieldCheck,
+  Radar,
   SlidersHorizontal,
   ExternalLink,
   Info,
@@ -105,6 +106,7 @@ import {
   BanRulesTable,
   navigateToBanSettings,
 } from "@/components/audit-suspended-dialog";
+import { ProbeSuspendedDialog } from "@/components/probe-suspended-dialog";
 import { useConfirm } from "@/components/ui/confirm-dialog";
 import {
   useCredentials,
@@ -297,6 +299,8 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
   const [adminKeyDialogOpen, setAdminKeyDialogOpen] = useState(false);
   const [auditDialogOpen, setAuditDialogOpen] = useState(false);
   const [auditTargetIds, setAuditTargetIds] = useState<number[] | undefined>(undefined);
+  const [probeDialogOpen, setProbeDialogOpen] = useState(false);
+  const [probeTargetIds, setProbeTargetIds] = useState<number[] | undefined>(undefined);
   const [showBanRules, setShowBanRules] = useState(false);
   const { data: selfHealConfig } = useSelfHealConfig();
   const banCustomKeywords = selfHealConfig?.suspendedBanKeywords ?? [];
@@ -1375,6 +1379,12 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
     setAuditDialogOpen(true);
   };
 
+  // 零积分 AWS 封号实时预探针弹窗入口
+  const handleProbeSuspended = (targetIds?: number[]) => {
+    setProbeTargetIds(targetIds && targetIds.length > 0 ? targetIds : undefined);
+    setProbeDialogOpen(true);
+  };
+
   // 一键开启超额：调用上游 setUserPreference 把所有"可开启且未开启"的凭据开启
   const [enablingOverage, setEnablingOverage] = useState(false);
   const handleEnableOverageAll = async () => {
@@ -2210,11 +2220,20 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
                   <DropdownMenuItem
                     onSelect={(e) => {
                       e.preventDefault();
+                      handleProbeSuspended();
+                    }}
+                  >
+                    <Radar className="text-rose-500" />
+                    零积分封号预探针
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onSelect={(e) => {
+                      e.preventDefault();
                       handleAuditSuspended();
                     }}
                   >
                     <ShieldAlert className="text-rose-500" />
-                    排查封禁账号
+                    排查封禁账号（历史日志）
                   </DropdownMenuItem>
                   <DropdownMenuItem
                     destructive
@@ -2229,6 +2248,19 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
                   </DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
+
+              {/* 一键触发：零积分实时封号预探针 */}
+              <Button
+                onClick={() => handleProbeSuspended()}
+                size="sm"
+                variant="outline"
+                disabled={(data?.total ?? 0) === 0}
+                title="0 积分实时探测凭据是否已被 AWS 封禁并在流量命中前自动隔离"
+                className="w-full sm:w-auto gap-1.5 border-rose-500/30 text-rose-600 hover:bg-rose-500/10 hover:text-rose-700 dark:text-rose-400 dark:hover:text-rose-300"
+              >
+                <Radar className="h-3.5 w-3.5" />
+                <span>封号预探针</span>
+              </Button>
 
               {/* 主操作：添加凭据 */}
               <Button
@@ -2379,10 +2411,19 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
                   <Button
                     size="sm"
                     className="bg-rose-600 hover:bg-rose-700 text-white font-medium gap-1.5 shadow-xs cursor-pointer"
+                    onClick={() => handleProbeSuspended()}
+                  >
+                    <Radar className="h-3.5 w-3.5" />
+                    0 积分封号预探针
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="border-rose-500/30 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 font-medium gap-1.5 cursor-pointer"
                     onClick={() => handleAuditSuspended()}
                   >
                     <ShieldX className="h-3.5 w-3.5" />
-                    立即排查封禁账号
+                    历史日志排查
                   </Button>
                   <Button
                     size="sm"
@@ -2472,10 +2513,19 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
                     <Button
                       size="sm"
                       className="h-8 px-3 text-xs gap-1.5 bg-rose-600 hover:bg-rose-700 text-white font-medium shadow-xs cursor-pointer"
+                      onClick={() => handleProbeSuspended()}
+                    >
+                      <Radar className="h-3.5 w-3.5" />
+                      0 积分预探针
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-8 px-3 text-xs gap-1.5 border-rose-500/30 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 font-medium cursor-pointer"
                       onClick={() => handleAuditSuspended()}
                     >
                       <ShieldX className="h-3.5 w-3.5" />
-                      排查封禁账号
+                      日志排查
                     </Button>
                   </div>
                 </div>
@@ -2615,6 +2665,16 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
                 恢复异常
               </Button>
               <Button
+                onClick={() => handleProbeSuspended(Array.from(selectedIds))}
+                size="sm"
+                variant="ghost"
+                className="h-7 px-2.5 text-xs gap-1 rounded hover:bg-accent text-rose-500 hover:text-rose-600 dark:hover:text-rose-400"
+                title="0 积分实时探测选中的凭据是否已被 AWS 封禁"
+              >
+                <Radar className="h-3.5 w-3.5" />
+                封号预探针
+              </Button>
+              <Button
                 onClick={() => handleAuditSuspended(Array.from(selectedIds))}
                 size="sm"
                 variant="ghost"
@@ -2622,7 +2682,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
                 title="通过历史请求日志排查选中的凭据是否被封号"
               >
                 <ShieldX className="h-3.5 w-3.5" />
-                排查封禁
+                日志排查
               </Button>
               <Button
                 onClick={handleBatchDelete}
@@ -2789,6 +2849,22 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
           open={auditDialogOpen}
           onOpenChange={setAuditDialogOpen}
           targetIds={auditTargetIds}
+          stateCounts={stateCounts}
+          credentials={allCredentials}
+          onSuccess={() => {
+            queryClient.invalidateQueries({ queryKey: ["credentials"] });
+          }}
+          onViewSuspended={() => {
+            setStateFilter("suspended");
+          }}
+        />
+      )}
+
+      {probeDialogOpen && (
+        <ProbeSuspendedDialog
+          open={probeDialogOpen}
+          onOpenChange={setProbeDialogOpen}
+          targetIds={probeTargetIds}
           stateCounts={stateCounts}
           credentials={allCredentials}
           onSuccess={() => {
