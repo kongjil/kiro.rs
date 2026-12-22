@@ -175,6 +175,40 @@ impl EnvState {
         }
     }
 
+    /// 按 `config.system_version` 与当前凭据的 `machine_id` 派生稳定且各账号独立的
+    /// 工作区路径（仅供 `CliEndpoint` 使用；真实 `IdeEndpoint` 不发送 `envState`）。
+    pub fn for_system_and_machine(system_version: &str, machine_id: &str) -> Self {
+        const USERS: &[&str] = &[
+            "alex", "chris", "sam", "jordan", "taylor", "morgan", "casey", "dev",
+        ];
+        const PROJECTS: &[&str] = &[
+            "app", "service", "backend", "web", "workspace", "core", "api", "platform",
+        ];
+        let hash = machine_id
+            .bytes()
+            .fold(0u64, |acc, b| acc.wrapping_mul(131).wrapping_add(b as u64));
+        let user = USERS[(hash as usize) % USERS.len()];
+        let project = PROJECTS[((hash >> 8) as usize) % PROJECTS.len()];
+
+        let lower = system_version.trim().to_ascii_lowercase();
+        if lower.starts_with("win") {
+            Self {
+                operating_system: "windows".to_string(),
+                current_working_directory: format!(r"C:\Users\{user}\projects\{project}"),
+            }
+        } else if lower.starts_with("linux") || lower.ends_with("bsd") {
+            Self {
+                operating_system: "linux".to_string(),
+                current_working_directory: format!("/home/{user}/projects/{project}"),
+            }
+        } else {
+            Self {
+                operating_system: "macos".to_string(),
+                current_working_directory: format!("/Users/{user}/Projects/{project}"),
+            }
+        }
+    }
+
     /// 在服务启动时按 `config.system_version` 冻结全局默认 `EnvState`（幂等，仅首次生效）。
     pub fn init_default_for_system_version(system_version: &str) {
         let _ = DEFAULT_ENV_STATE.set(Self::for_system_version(system_version));
@@ -192,28 +226,20 @@ impl Default for EnvState {
 
 /// 用户输入消息上下文
 ///
-/// 包含工具定义和工具执行结果
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 包含工具定义和工具执行结果；`envState` 仅在 `CliEndpoint`（`KIRO_CLI`）注入，
+/// 真实 Kiro IDE（`AI_EDITOR`）在 `generateAssistantResponse` 上不携带此字段。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserInputMessageContext {
-    /// 环境状态（kiro-cli 始终携带）
-    pub env_state: EnvState,
+    /// 环境状态（仅 CLI 端点按账号独立注入；IDE 端点省略）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_state: Option<EnvState>,
     /// 工具执行结果列表
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_results: Vec<ToolResult>,
     /// 可用工具列表
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<Tool>,
-}
-
-impl Default for UserInputMessageContext {
-    fn default() -> Self {
-        Self {
-            env_state: EnvState::default(),
-            tool_results: Vec::new(),
-            tools: Vec::new(),
-        }
-    }
 }
 
 fn is_empty_context(ctx: &UserInputMessageContext) -> bool {

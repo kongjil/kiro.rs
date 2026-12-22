@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration as StdDuration, Instant};
 
-use crate::http_client::{ProxyConfig, build_client};
+use crate::http_client::{ProxyConfig, shared_management_client};
 use crate::kiro::concurrency::{ConcurrencyPermit, SharedPermit};
 use crate::kiro::error::{NoAvailableCredentialsError, UpstreamRateLimitError};
 use crate::kiro::kiro_version::USAGE_API_KIRO_VERSION;
@@ -208,7 +208,7 @@ async fn refresh_social_token(
     let machine_id = machine_id::generate_from_credentials(credentials, config);
     let kiro_version = crate::kiro::kiro_version::effective(&config.kiro_version);
 
-    let client = build_client(proxy, 60, config.tls_backend)?;
+    let client = shared_management_client(proxy, config.tls_backend)?;
     let body = RefreshRequest {
         refresh_token: refresh_token.to_string(),
     };
@@ -221,9 +221,7 @@ async fn refresh_social_token(
             "User-Agent",
             format!("KiroIDE-{}-{}", kiro_version, machine_id),
         )
-        .header("Accept-Encoding", "gzip, compress, deflate, br")
         .header("host", &refresh_domain)
-        .header("Connection", "close")
         .json(&body)
         .send()
         .await?;
@@ -310,7 +308,7 @@ async fn refresh_idc_token(
         os_name, node_version
     );
 
-    let client = build_client(proxy, 60, config.tls_backend)?;
+    let client = shared_management_client(proxy, config.tls_backend)?;
     let body = IdcRefreshRequest {
         client_id: client_id.to_string(),
         client_secret: client_secret.to_string(),
@@ -326,7 +324,6 @@ async fn refresh_idc_token(
         .header("host", format!("oidc.{}.amazonaws.com", region))
         .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
         .header("amz-sdk-request", "attempt=1; max=4")
-        .header("Connection", "close")
         .json(&body)
         .send()
         .await?;
@@ -413,7 +410,7 @@ async fn refresh_external_idp_token(
     crate::kiro::model::credentials::validate_external_idp_endpoint(token_endpoint)
         .map_err(|e| anyhow::anyhow!("External IdP tokenEndpoint 被拒绝: {}", e))?;
 
-    let client = build_client(proxy, 60, config.tls_backend)?;
+    let client = shared_management_client(proxy, config.tls_backend)?;
 
     // 表单编码 refresh_token grant；scope 中的 offline_access 是拿到（轮换后）
     // refresh_token 的前提。reqwest 的 .form() 会自动设 Content-Type。
@@ -672,7 +669,8 @@ async fn get_usage_limits_with_version(
     );
     let amz_user_agent = format!("aws-sdk-js/1.0.0 KiroIDE-{}-{}", kiro_version, machine_id);
 
-    let client = build_client(proxy, 60, config.tls_backend).map_err(|e| (false, e))?;
+    let client =
+        shared_management_client(proxy, config.tls_backend).map_err(|e| (false, e))?;
 
     let attempts = usage_api_attempts(credentials, &candidates);
 
@@ -688,8 +686,7 @@ async fn get_usage_limits_with_version(
             .header("host", &host)
             .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
             .header("amz-sdk-request", "attempt=1; max=1")
-            .header("Authorization", format!("Bearer {}", token))
-            .header("Connection", "close");
+            .header("Authorization", format!("Bearer {}", token));
 
         if let Some(token_type) = credentials.token_type_header() {
             request = request.header("tokentype", token_type);
@@ -801,7 +798,7 @@ pub(crate) async fn get_available_models(
     );
     let amz_user_agent = format!("aws-sdk-js/1.0.0 KiroIDE-{}-{}", kiro_version, machine_id);
 
-    let client = build_client(proxy, 60, config.tls_backend)?;
+    let client = shared_management_client(proxy, config.tls_backend)?;
 
     let attempts = usage_api_attempts(credentials, &candidates);
 
@@ -817,8 +814,7 @@ pub(crate) async fn get_available_models(
             .header("host", &host)
             .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
             .header("amz-sdk-request", "attempt=1; max=1")
-            .header("Authorization", format!("Bearer {}", token))
-            .header("Connection", "close");
+            .header("Authorization", format!("Bearer {}", token));
 
         if let Some(token_type) = credentials.token_type_header() {
             request = request.header("tokentype", token_type);
@@ -918,7 +914,7 @@ pub(crate) async fn list_available_profiles(
     );
     let amz_user_agent = format!("aws-sdk-js/1.0.0 KiroIDE-{}-{}", kiro_version, machine_id);
 
-    let client = build_client(proxy, 60, config.tls_backend)?;
+    let client = shared_management_client(proxy, config.tls_backend)?;
 
     let mut last_error: Option<String> = None;
     let mut empty_seen = false;
@@ -939,7 +935,6 @@ pub(crate) async fn list_available_profiles(
             .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
             .header("amz-sdk-request", "attempt=1; max=1")
             .header("Authorization", format!("Bearer {}", token))
-            .header("Connection", "close")
             .body(r#"{"maxResults":10}"#);
 
         if let Some(token_type) = credentials.token_type_header() {
@@ -1016,7 +1011,7 @@ pub(crate) async fn set_user_preference(
     );
     let amz_user_agent = format!("aws-sdk-js/1.0.0 KiroIDE-{}-{}", kiro_version, machine_id);
 
-    let client = build_client(proxy, 60, config.tls_backend)?;
+    let client = shared_management_client(proxy, config.tls_backend)?;
 
     // 构建 body：仅发送真实 profileArn，跳过 BuilderID 占位符
     let body = set_user_preference_body(credentials, overage_status);
@@ -1035,7 +1030,6 @@ pub(crate) async fn set_user_preference(
             .header("amz-sdk-request", "attempt=1; max=1")
             .header("Authorization", format!("Bearer {}", token))
             .header("content-type", "application/json")
-            .header("Connection", "close")
             .json(&body);
 
         if let Some(token_type) = credentials.token_type_header() {

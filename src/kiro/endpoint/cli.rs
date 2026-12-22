@@ -9,9 +9,9 @@
 //! 适用于使用 `ksk_` 前缀 API Key 的凭据。
 
 use reqwest::RequestBuilder;
-use uuid::Uuid;
 
 use super::{KiroEndpoint, RequestContext};
+use crate::kiro::model::requests::conversation::EnvState;
 
 pub const CLI_ENDPOINT_NAME: &str = "cli";
 
@@ -75,8 +75,11 @@ impl KiroEndpoint for CliEndpoint {
             .header("x-amz-user-agent", self.x_amz_user_agent(ctx))
             .header("user-agent", self.user_agent(ctx))
             .header("host", self.host(ctx))
-            .header("amz-sdk-invocation-id", Uuid::new_v4().to_string())
-            .header("amz-sdk-request", "attempt=1; max=3")
+            .header("amz-sdk-invocation-id", ctx.invocation_id)
+            .header(
+                "amz-sdk-request",
+                format!("attempt={}; max={}", ctx.sdk_attempt.max(1), ctx.sdk_max_attempts.max(1)),
+            )
             .header("Authorization", format!("Bearer {}", ctx.token));
 
         if let Some(token_type) = ctx.credentials.token_type_header() {
@@ -90,8 +93,11 @@ impl KiroEndpoint for CliEndpoint {
             .header("x-amz-user-agent", self.x_amz_user_agent(ctx))
             .header("user-agent", self.user_agent(ctx))
             .header("host", self.host(ctx))
-            .header("amz-sdk-invocation-id", Uuid::new_v4().to_string())
-            .header("amz-sdk-request", "attempt=1; max=3")
+            .header("amz-sdk-invocation-id", ctx.invocation_id)
+            .header(
+                "amz-sdk-request",
+                format!("attempt={}; max={}", ctx.sdk_attempt.max(1), ctx.sdk_max_attempts.max(1)),
+            )
             .header("Authorization", format!("Bearer {}", ctx.token));
 
         // 上游 MCP 同样强制要求 profileArn（缺失 → 400 profileArn is required），
@@ -106,9 +112,11 @@ impl KiroEndpoint for CliEndpoint {
     }
 
     fn transform_api_body(&self, body: &str, ctx: &RequestContext<'_>) -> String {
-        // OAuth 凭据走 CLI 协议时上游要求 profileArn；API Key 凭据 streaming_profile_arn() 为 None，不注入
+        // OAuth 凭据走 CLI 协议时上游要求 profileArn；API Key 凭据 streaming_profile_arn() 为 None，不注入。
+        // CLI 端点按当前凭据 machineId 注入独立稳定的 envState（IDE 端点不携带该字段）。
+        let env = EnvState::for_system_and_machine(&ctx.config.system_version, ctx.machine_id);
         super::ide::inject_profile_arn(
-            &set_origin_kiro_cli(body),
+            &set_origin_kiro_cli_with_env(body, Some(&env)),
             ctx.credentials.streaming_profile_arn().as_deref(),
         )
     }
@@ -118,15 +126,32 @@ impl KiroEndpoint for CliEndpoint {
 /// 1. 所有 "AI_EDITOR" origin 替换为 "KIRO_CLI"
 /// 2. 移除 conversationState.agentContinuationId（Kiro CLI 不发送此字段）
 /// 3. 移除 history 中用户消息的 modelId（Kiro CLI 不在历史消息里发送此字段）
-fn set_origin_kiro_cli(body: &str) -> String {
+/// 4. 若提供 `env`，为 currentMessage 与 history 用户消息注入 CLI 必填的 envState
+fn set_origin_kiro_cli_with_env(body: &str, env: Option<&EnvState>) -> String {
     let body = body.replace("\"origin\":\"AI_EDITOR\"", "\"origin\":\"KIRO_CLI\"");
 
     let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&body) else {
         return body;
     };
 
+    let env_val = env.and_then(|e| serde_json::to_value(e).ok());
+
     if let Some(state) = json.get_mut("conversationState").and_then(|v| v.as_object_mut()) {
         state.remove("agentContinuationId");
+
+        if let Some(ref ev) = env_val
+            && let Some(user_input) = state
+                .get_mut("currentMessage")
+                .and_then(|v| v.get_mut("userInputMessage"))
+                .and_then(|v| v.as_object_mut())
+        {
+            let ctx_obj = user_input
+                .entry("userInputMessageContext")
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(ctx_map) = ctx_obj.as_object_mut() {
+                ctx_map.insert("envState".to_string(), ev.clone());
+            }
+        }
 
         if let Some(history) = state.get_mut("history").and_then(|v| v.as_array_mut()) {
             for msg in history.iter_mut() {
@@ -135,12 +160,25 @@ fn set_origin_kiro_cli(body: &str) -> String {
                     .and_then(|v| v.as_object_mut())
                 {
                     user_input.remove("modelId");
+                    if let Some(ref ev) = env_val {
+                        let ctx_obj = user_input
+                            .entry("userInputMessageContext")
+                            .or_insert_with(|| serde_json::json!({}));
+                        if let Some(ctx_map) = ctx_obj.as_object_mut() {
+                            ctx_map.insert("envState".to_string(), ev.clone());
+                        }
+                    }
                 }
             }
         }
     }
 
     serde_json::to_string(&json).unwrap_or(body)
+}
+
+#[cfg(test)]
+fn set_origin_kiro_cli(body: &str) -> String {
+    set_origin_kiro_cli_with_env(body, None)
 }
 
 #[cfg(test)]
@@ -167,5 +205,28 @@ mod tests {
     fn test_set_origin_kiro_cli_no_origin() {
         let body = r#"{"conversationState":{}}"#;
         assert_eq!(set_origin_kiro_cli(body), r#"{"conversationState":{}}"#);
+    }
+
+    #[test]
+    fn test_cli_injects_per_machine_env_state() {
+        let body = r#"{"conversationState":{"currentMessage":{"userInputMessage":{"content":"hi","origin":"AI_EDITOR","userInputMessageContext":{}}},"history":[{"userInputMessage":{"content":"sys","origin":"AI_EDITOR","userInputMessageContext":{}}}]}}"#;
+        let env_a = EnvState::for_system_and_machine("macos", "aaaa1111aaaa1111");
+        let env_b = EnvState::for_system_and_machine("macos", "bbbb9999cccc7777");
+        let res_a = set_origin_kiro_cli_with_env(body, Some(&env_a));
+        let parsed: serde_json::Value = serde_json::from_str(&res_a).unwrap();
+        assert_eq!(
+            parsed["conversationState"]["currentMessage"]["userInputMessage"]
+                ["userInputMessageContext"]["envState"]["operatingSystem"],
+            "macos"
+        );
+        assert_eq!(
+            parsed["conversationState"]["history"][0]["userInputMessage"]
+                ["userInputMessageContext"]["envState"]["currentWorkingDirectory"],
+            env_a.current_working_directory
+        );
+        assert_ne!(
+            env_a.current_working_directory,
+            env_b.current_working_directory
+        );
     }
 }

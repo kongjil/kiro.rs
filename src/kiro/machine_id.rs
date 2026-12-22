@@ -20,7 +20,8 @@ static FALLBACK_MACHINE_IDS: OnceLock<Mutex<HashMap<Option<u64>, String>>> = Onc
 ///
 /// 支持以下格式：
 /// - 64 字符十六进制字符串（直接返回）
-/// - UUID 格式（如 "2582956e-cc88-4669-b546-07adbffcb894"，移除连字符后补齐到 64 字符）
+/// - UUID 格式（如 "2582956e-cc88-4669-b546-07adbffcb894"，经 SHA-256 哈希为 64 位高熵十六进制，
+///   避免旧版把 32 位十六进制重复拼接两遍产生的 `s[..32] == s[32..]` 回文指纹）
 fn normalize_machine_id(machine_id: &str) -> Option<String> {
     let trimmed = machine_id.trim();
 
@@ -32,10 +33,9 @@ fn normalize_machine_id(machine_id: &str) -> Option<String> {
     // 尝试解析 UUID 格式（移除连字符）
     let without_dashes: String = trimmed.chars().filter(|c| *c != '-').collect();
 
-    // UUID 去掉连字符后是 32 字符
+    // UUID 去掉连字符后是 32 字符：做确定性 SHA-256 摘要，产出与真 Kiro IDE 同分布的 64 位高熵 hex
     if without_dashes.len() == 32 && without_dashes.chars().all(|c| c.is_ascii_hexdigit()) {
-        // 补齐到 64 字符（重复一次）
-        return Some(format!("{}{}", without_dashes, without_dashes));
+        return Some(sha256_hex(&trimmed.to_ascii_lowercase()));
     }
 
     // 无法识别的格式
@@ -240,17 +240,17 @@ mod tests {
 
     #[test]
     fn test_normalize_uuid_format() {
-        // UUID 格式应该被转换为 64 字符
+        // UUID 格式应经 SHA-256 哈希为 64 字符高熵十六进制（非前后重复回文）
         let uuid = "2582956e-cc88-4669-b546-07adbffcb894";
         let result = normalize_machine_id(uuid);
         assert!(result.is_some());
         let normalized = result.unwrap();
         assert_eq!(normalized.len(), 64);
-        // UUID 去掉连字符后重复一次
-        assert_eq!(
-            normalized,
-            "2582956ecc884669b54607adbffcb8942582956ecc884669b54607adbffcb894"
-        );
+        assert!(normalized.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(&normalized[..32], &normalized[32..]);
+        assert_eq!(normalized, sha256_hex(uuid));
+        // 大小写不敏感且确定性一致
+        assert_eq!(normalize_machine_id(&uuid.to_uppercase()), Some(normalized));
     }
 
     #[test]

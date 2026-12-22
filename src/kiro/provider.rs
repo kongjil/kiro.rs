@@ -504,6 +504,7 @@ impl KiroProvider {
         let max_retries = (total_credentials * MAX_RETRIES_PER_CREDENTIAL).min(MAX_TOTAL_RETRIES);
         let mut last_error: Option<anyhow::Error> = None;
         let mut force_refreshed: HashSet<u64> = HashSet::new();
+        let mut cred_invocations: HashMap<u64, (String, usize)> = HashMap::new();
 
         for attempt in 0..max_retries {
             let attempt_start = Instant::now();
@@ -593,12 +594,23 @@ impl KiroProvider {
             };
             let endpoint_name = endpoint.name();
 
+            let (invocation_id, sdk_attempt) = {
+                let entry = cred_invocations
+                    .entry(ctx.id)
+                    .or_insert_with(|| (uuid::Uuid::new_v4().to_string(), 0));
+                entry.1 = entry.1.saturating_add(1).min(MAX_RETRIES_PER_CREDENTIAL);
+                (entry.0.clone(), entry.1)
+            };
+
             let rctx = RequestContext {
                 credentials: &ctx.credentials,
                 token: &ctx.token,
                 machine_id: &machine_id,
                 config,
                 api_domain: self.token_manager.api_domain(),
+                invocation_id: &invocation_id,
+                sdk_attempt,
+                sdk_max_attempts: MAX_RETRIES_PER_CREDENTIAL,
             };
 
             let url = endpoint.mcp_url(&rctx);
@@ -979,6 +991,7 @@ impl KiroProvider {
         let mut overloaded: HashSet<u64> = HashSet::new();
         let mut overload_retries = 0;
         let mut model_refusal_retries = 0;
+        let mut cred_invocations: HashMap<u64, (String, usize)> = HashMap::new();
         let api_type = if is_stream { "流式" } else { "非流式" };
         // Keep the canonical body: endpoint-specific transformations must run again
         // after stripping history, especially if a later attempt selects another endpoint.
@@ -1079,12 +1092,23 @@ impl KiroProvider {
             };
             let endpoint_name = endpoint.name();
 
+            let (invocation_id, sdk_attempt) = {
+                let entry = cred_invocations
+                    .entry(ctx.id)
+                    .or_insert_with(|| (uuid::Uuid::new_v4().to_string(), 0));
+                entry.1 = entry.1.saturating_add(1).min(MAX_RETRIES_PER_CREDENTIAL);
+                (entry.0.clone(), entry.1)
+            };
+
             let rctx = RequestContext {
                 credentials: &ctx.credentials,
                 token: &ctx.token,
                 machine_id: &machine_id,
                 config,
                 api_domain: self.token_manager.api_domain(),
+                invocation_id: &invocation_id,
+                sdk_attempt,
+                sdk_max_attempts: MAX_RETRIES_PER_CREDENTIAL,
             };
 
             let url = endpoint.api_url(&rctx);
@@ -1788,12 +1812,16 @@ impl KiroProvider {
 
             let config = self.token_manager.config();
             let machine_id = machine_id::generate_from_credentials(&ctx.credentials, config);
+            let invocation_id = uuid::Uuid::new_v4().to_string();
             let rctx = RequestContext {
                 credentials: &ctx.credentials,
                 token: &ctx.token,
                 machine_id: &machine_id,
                 config,
                 api_domain: self.token_manager.api_domain(),
+                invocation_id: &invocation_id,
+                sdk_attempt: 1,
+                sdk_max_attempts: 1,
             };
             let url = endpoint.api_url(&rctx);
             let body = endpoint.transform_api_body(&raw_body, &rctx);

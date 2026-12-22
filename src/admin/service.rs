@@ -443,6 +443,24 @@ fn is_permanent_like_quota_probe_error(err: &AdminServiceError) -> bool {
     }
 }
 
+/// 空闲启用态凭据（自上次余额查询以来 0 业务请求）跳过上游高频轮询的最大复用窗口（30 分钟）。
+const IDLE_BALANCE_REFRESH_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// 为后台定时器施加 ±25% 随机抖动，消除 24×7 整点固定周期机械心跳特征。
+fn jittered_refresh_interval(interval: std::time::Duration) -> std::time::Duration {
+    if interval < std::time::Duration::from_secs(10) {
+        return interval;
+    }
+    let base_ms = interval.as_millis().min(u64::MAX as u128) as u64;
+    let low_ms = base_ms.saturating_mul(75) / 100;
+    let high_ms = base_ms.saturating_mul(125) / 100;
+    if high_ms <= low_ms {
+        return interval;
+    }
+    let chosen_ms = fastrand::u64(low_ms..=high_ms);
+    std::time::Duration::from_millis(chosen_ms)
+}
+
 /// Admin 服务
 ///
 /// 封装所有 Admin API 的业务逻辑
@@ -451,6 +469,8 @@ pub struct AdminService {
     kiro_provider: Option<Arc<KiroProvider>>,
     balance_cache: Mutex<HashMap<u64, CachedBalance>>,
     quota_exceeded_probe_backoff: Mutex<HashMap<u64, QuotaProbeBackoff>>,
+    /// 启用态凭据最近一次成功刷新余额时的 `(累计请求计数, 刷新时刻)`，用于空闲期复用缓存、降低机械轮询。
+    enabled_balance_activity: Mutex<HashMap<u64, (u64, std::time::Instant)>>,
     cache_path: Option<PathBuf>,
     /// 已注册的端点名称集合（用于 add_credential 校验）
     known_endpoints: HashSet<String>,
@@ -844,6 +864,7 @@ impl AdminService {
             kiro_provider: None,
             balance_cache: Mutex::new(balance_cache),
             quota_exceeded_probe_backoff: Mutex::new(HashMap::new()),
+            enabled_balance_activity: Mutex::new(HashMap::new()),
             cache_path,
             known_endpoints: known_endpoints.into_iter().collect(),
             proxy_pool: Arc::new(ProxyPoolManager::new(
@@ -2320,9 +2341,41 @@ impl AdminService {
 
             self.quota_exceeded_probe_backoff.lock().remove(&entry.id);
 
+            // 空闲期保活降噪：若该启用态凭据自上次成功查询余额以来没有任何业务请求，
+            // 且缓存仍在空闲复用窗口内（30 分钟）且未跨过试用/计费重置时间点，则直接复用缓存，
+            // 避免凌晨 0 流量时仍每 5 分钟机械打一遍 getUsageLimits。
+            let activity_count = entry
+                .success_count
+                .saturating_add(entry.total_failure_count);
+            if let Some(cached) = cache_snapshot.get(&entry.id)
+                && let Some(&(last_activity, last_checked)) =
+                    self.enabled_balance_activity.lock().get(&entry.id)
+                && last_activity == activity_count
+                && last_checked.elapsed() < IDLE_BALANCE_REFRESH_MAX_AGE
+                && cached
+                    .valid_until
+                    .is_none_or(|expiry| expiry.is_finite() && expiry > now_ts)
+                && !quota_reset_is_due(valid_reset_timestamp(cached.data.next_reset_at), now_ts)
+            {
+                alert_round.balances.insert(
+                    entry.id,
+                    BalanceSample {
+                        queried_at: cached.cached_at as i64,
+                        balance: Some(cached.data.clone()),
+                        valid_until: cached.valid_until,
+                        invalid_quota: false,
+                        confirmed_quota_exceeded_at: None,
+                    },
+                );
+                continue;
+            }
+
             match self.fetch_balance(entry.id).await {
                 Ok((balance, valid_until)) => {
                     let queried_i64 = Utc::now().timestamp();
+                    self.enabled_balance_activity
+                        .lock()
+                        .insert(entry.id, (activity_count, std::time::Instant::now()));
                     alert_round.balances.insert(
                         entry.id,
                         BalanceSample {
@@ -2405,7 +2458,7 @@ impl AdminService {
                     err,
                     started.elapsed().as_secs_f32()
                 );
-                tokio::time::sleep(interval).await;
+                tokio::time::sleep(jittered_refresh_interval(interval)).await;
             }
         });
     }

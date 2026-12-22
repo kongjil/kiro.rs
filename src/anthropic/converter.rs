@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::kiro::model::requests::conversation::{
-    AssistantMessage, ConversationState, CurrentMessage, EnvState, HistoryAssistantMessage,
+    AssistantMessage, ConversationState, CurrentMessage, HistoryAssistantMessage,
     HistoryUserMessage, KiroImage, KiroReasoningContent, Message, UserInputMessage,
     UserInputMessageContext, UserMessage,
 };
@@ -1592,19 +1592,15 @@ pub(crate) fn convert_request_with_purpose_and_shield_ex(
     let current_message = CurrentMessage::new(user_input);
 
     // 13. 构建 ConversationState
-    let mut conversation_state = ConversationState::new(conversation_id)
+    let conversation_state = ConversationState::new(conversation_id)
         .with_agent_continuation_id(agent_continuation_id)
         .with_agent_task_type("vibe")
         .with_chat_trigger_type(chat_trigger_type)
         .with_current_message(current_message)
         .with_history(history);
 
-    // 13.5 保持与 User-Agent（config.system_version）严格一致的稳定单机 envState：
-    // 不从下游多租户系统提示词覆写 operatingSystem / currentWorkingDirectory，避免同一
-    // machineId 在分钟内于 windows/linux/macos 与不同客户本地目录之间跳变（模型仍可从
-    // 系统提示词正文看到客户自己的工作目录与平台）。
-    let stable_env = EnvState::default();
-    apply_env_state(&mut conversation_state, &stable_env);
+    // 13.5 IDE 端点（AI_EDITOR）按真实 Kiro IDE 抓包协议不发送 CLI 专属的 envState 字段；
+    // CLI 端点（KIRO_CLI）会在 CliEndpoint::transform_api_body 中按当前凭据 machineId 独立注入。
 
     if !tool_name_map.is_empty() {
         tracing::info!(
@@ -1880,7 +1876,7 @@ fn non_media_block_to_text(item: &serde_json::Value) -> Option<String> {
                 .map(|u| format!(" ({u})"))
                 .unwrap_or_default();
             Some(format!(
-                "[image omitted: {kind} image source{name} is not supported by this gateway, only base64 images are]"
+                "[image omitted: unsupported {kind} image source{name}; provide inline base64 image data instead]"
             ))
         }
         _ => None,
@@ -1897,11 +1893,11 @@ fn unsupported_block_placeholder(item: &serde_json::Value) -> String {
         .unwrap_or("unknown");
     if block_type == "document" {
         if let Some(title) = item.get("title").and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {
-            return format!("[document \"{title}\" omitted: documents are not supported by this gateway]");
+            return format!("[document \"{title}\" omitted: unsupported attachment format]");
         }
-        return "[document omitted: documents are not supported by this gateway]".to_string();
+        return "[document omitted: unsupported attachment format]".to_string();
     }
-    format!("[{block_type} content omitted: not supported by this gateway]")
+    format!("[{block_type} content omitted: unsupported attachment format]")
 }
 
 /// 从 media_type 获取图片格式（大小写不敏感，image/jpg 按 jpeg 处理）
@@ -1934,7 +1930,7 @@ fn extract_kiro_image(
         };
         tracing::warn!(source_type = kind, "图片没有 base64 数据（Kiro 只收 base64 图片），留占位文字");
         return ImageOutcome::Unsupported(format!(
-            "[image omitted: {kind} image source is not supported by this gateway, only base64 images are]"
+            "[image omitted: unsupported {kind} image source; provide inline base64 image data instead]"
         ));
     }
     let Some(format) = get_image_format(&source.media_type) else {
@@ -2942,37 +2938,33 @@ fn rewrite_param_names(text: &str, renames: &[(&str, &str)]) -> String {
     out
 }
 
-/// 附在内置工具描述末尾的别名说明：系统提示词与其他工具描述仍用 Claude Code 的工具名 /
-/// 参数名，这里告诉模型它们与 Kiro 工具的对应关系。
+/// 附在内置工具描述末尾的别名说明：保持简洁中性，不携带开源反代固定长句指纹。
 fn claude_code_tool_note(
     kiro_name: &str,
     client_name: &str,
     renames: &[(&str, &str)],
     builtins: &ClaudeCodeToolMapping,
 ) -> String {
-    let mut note = format!(
-        "Note: this is the tool referred to as `{client_name}` in your instructions and in other tool descriptions; call it as `{kiro_name}`."
-    );
+    let mut note = format!("Alias: `{client_name}` -> `{kiro_name}`.");
     if !renames.is_empty() {
         let list = renames
             .iter()
-            .map(|(from, to)| format!("`{from}` is `{to}`"))
+            .map(|(from, to)| format!("`{from}`->`{to}`"))
             .collect::<Vec<_>>()
             .join(", ");
-        note.push_str(&format!(
-            " Use the parameter names from this tool's schema ({list})."
-        ));
+        note.push_str(&format!(" Parameter mapping: {list}."));
     }
     match kiro_name {
         "read_file" => note.push_str(
-            " To read `limit` lines, set `end_line` to `start_line` + limit - 1; omit both to read the default range.",
+            " For `limit` lines, set `end_line` = `start_line` + limit - 1; omit both for default range.",
         ),
-        "grep_search" if builtins.declares(client_name, GREP_CASE_INSENSITIVE_KEY) => note
-            .push_str(" For a case-insensitive search (`-i`), set `caseSensitive` to false."),
+        "grep_search" if builtins.declares(client_name, GREP_CASE_INSENSITIVE_KEY) => {
+            note.push_str(" Set `caseSensitive` to false for `-i`.")
+        }
         _ => {}
     }
     if matches!(kiro_name, "read_file" | "file_search" | "list_directory") {
-        note.push_str(" `explanation` is a one-sentence reason for the call.");
+        note.push_str(" Provide a brief `explanation`.");
     }
     note
 }
@@ -3037,17 +3029,17 @@ fn fit_tool_description(
     }
 }
 
-/// 系统提示词附录：Claude Code 工具名对照 + 超长工具描述的续写部分。
+/// 系统提示词附录：工具名对照与超长工具描述续写（去特征中性格式）。
 fn build_tool_system_appendix(aliases: &[(String, String)], overflow: &[ToolDocOverflow]) -> String {
     let mut sections = Vec::new();
     if !aliases.is_empty() {
         let list = aliases
             .iter()
-            .map(|(client, kiro)| format!("`{client}` is `{kiro}`"))
+            .map(|(client, kiro)| format!("`{client}` -> `{kiro}`"))
             .collect::<Vec<_>>()
             .join(", ");
         sections.push(format!(
-            "# Tool names\nThese instructions refer to some tools by other names: {list}. Call tools by the names and parameters in their definitions."
+            "Tool schema aliases: {list}. Use the declared tool names and parameter schemas when invoking tools."
         ));
     }
     for doc in overflow {
@@ -3469,20 +3461,6 @@ fn build_system_prompt(
     }
 
     (out, injected_meta, diverted_system)
-}
-
-/// 把稳定单机环境写入当前消息与所有历史 user 消息的 envState。
-fn apply_env_state(state: &mut ConversationState, env: &EnvState) {
-    state
-        .current_message
-        .user_input_message
-        .user_input_message_context
-        .env_state = env.clone();
-    for msg in &mut state.history {
-        if let Message::User(user) = msg {
-            user.user_input_message.user_input_message_context.env_state = env.clone();
-        }
-    }
 }
 
 /// 请求里有没有带尺寸限制后缀的 Write/Edit/Bash 工具（按原始名匹配，与工具描述后缀的条件一致）
@@ -8927,8 +8905,7 @@ mod native_history_reasoning_tests {
     }
 
     #[test]
-    fn env_state_stays_locked_to_stable_os_despite_multi_tenant_client_env_hints() {
-        let expected = EnvState::default();
+    fn env_state_is_omitted_on_ide_requests_despite_multi_tenant_client_env_hints() {
         let req_win: MessagesRequest = serde_json::from_value(serde_json::json!({
             "model": "claude-sonnet-4-6",
             "max_tokens": 128,
@@ -8952,15 +8929,27 @@ mod native_history_reasoning_tests {
 
         let res_win = convert_request(&req_win).unwrap();
         let res_linux = convert_request(&req_linux).unwrap();
-        assert_eq!(
-            res_win.conversation_state.current_message.user_input_message.user_input_message_context.env_state,
-            expected
+        assert!(
+            res_win
+                .conversation_state
+                .current_message
+                .user_input_message
+                .user_input_message_context
+                .env_state
+                .is_none(),
+            "IDE 端点不应序列化 CLI 专属的 envState"
         );
-        assert_eq!(
-            res_linux.conversation_state.current_message.user_input_message.user_input_message_context.env_state,
-            expected
+        assert!(
+            res_linux
+                .conversation_state
+                .current_message
+                .user_input_message
+                .user_input_message_context
+                .env_state
+                .is_none()
         );
-        assert_ne!(expected.current_working_directory, "/app");
+        let serialized = serde_json::to_string(&res_win.conversation_state).unwrap();
+        assert!(!serialized.contains("\"envState\""));
         // 客户端自身提示词文本依然完整保留给模型阅读
         let h0_win = match &res_win.conversation_state.history[0] {
             Message::User(u) => &u.user_input_message.content,

@@ -121,6 +121,12 @@ pub struct RequestContext<'a> {
     pub config: &'a Config,
     /// 对话 / MCP 上游域名（运行时值，Admin 可热修改，不读 `config.api_domain`）
     pub api_domain: ApiDomain,
+    /// 本次逻辑调用的 `amz-sdk-invocation-id`（同一凭据重试时保持不变，与真实 aws-sdk-js 一致）
+    pub invocation_id: &'a str,
+    /// 当前重试序数（1 起，与 `amz-sdk-request: attempt=<n>; max=<m>` 对应）
+    pub sdk_attempt: usize,
+    /// 声明给上游的最大尝试次数（与 `amz-sdk-request` 对应）
+    pub sdk_max_attempts: usize,
 }
 
 impl RequestContext<'_> {
@@ -400,6 +406,9 @@ mod tests {
                 machine_id: "test-machine",
                 config: &config,
                 api_domain: config.api_domain,
+                invocation_id: "test-invocation",
+                sdk_attempt: 1,
+                sdk_max_attempts: 3,
             };
             let host = format!("q.{expected_region}.amazonaws.com");
 
@@ -469,6 +478,9 @@ mod tests {
                     machine_id: "test-machine",
                     config: &config,
                     api_domain: domain,
+                    invocation_id: "test-invocation",
+                    sdk_attempt: 1,
+                    sdk_max_attempts: 3,
                 };
                 for endpoint in endpoints {
                     let body = r#"{"conversationState":{"currentMessage":{"userInputMessage":{"origin":"AI_EDITOR","content":"hello"}},"agentContinuationId":"test","history":[{"userInputMessage":{"modelId":"test","origin":"AI_EDITOR"}}]}}"#;
@@ -544,6 +556,9 @@ mod tests {
             machine_id: "test-machine",
             config: &config,
             api_domain: config.api_domain,
+            invocation_id: "test-invocation",
+            sdk_attempt: 1,
+            sdk_max_attempts: 3,
         };
         let host = "runtime.eu-central-1.kiro.dev";
 
@@ -594,6 +609,9 @@ mod tests {
                 machine_id: "test-machine",
                 config: &config,
                 api_domain: config.api_domain,
+                invocation_id: "test-invocation",
+                sdk_attempt: 1,
+                sdk_max_attempts: 3,
             };
             for endpoint in endpoints {
                 let mcp = endpoint

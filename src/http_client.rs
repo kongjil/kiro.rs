@@ -2,10 +2,59 @@
 //!
 //! 提供统一的 HTTP Client 构建功能，支持代理配置
 
+use parking_lot::Mutex;
 use reqwest::{Client, Proxy};
+use std::collections::{HashMap, VecDeque};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::model::config::TlsBackend;
+
+/// 管理接口（Token 刷新 / 余额 / 模型列表 / 特性配置）持久 HTTP Client 池容量上限。
+const MANAGEMENT_CLIENT_CACHE_CAP: usize = 64;
+
+struct ManagementClientPool {
+    map: HashMap<(Option<ProxyConfig>, TlsBackend), Client>,
+    order: VecDeque<(Option<ProxyConfig>, TlsBackend)>,
+}
+
+static MANAGEMENT_CLIENTS: OnceLock<Mutex<ManagementClientPool>> = OnceLock::new();
+
+/// 按 `(有效代理, TLS 后端)` 复用持久化的管理接口 HTTP Client（60 秒超时）。
+///
+/// 避免每次 `refreshToken` / `getUsageLimits` / `ListAvailableModels` / `featureConfiguration`
+/// 新建并立刻销毁 Client，导致每次都重新 TCP+SOCKS5+TLS 握手并在 HTTP/2 上发 `GOAWAY(NO_ERROR)`。
+pub fn shared_management_client(
+    proxy: Option<&ProxyConfig>,
+    tls_backend: TlsBackend,
+) -> anyhow::Result<Client> {
+    let key = (proxy.cloned(), tls_backend);
+    let pool = MANAGEMENT_CLIENTS.get_or_init(|| {
+        Mutex::new(ManagementClientPool {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        })
+    });
+    if let Some(client) = pool.lock().map.get(&key).cloned() {
+        return Ok(client);
+    }
+
+    let client = build_client(proxy, 60, tls_backend)?;
+    let mut guard = pool.lock();
+    if let Some(existing) = guard.map.get(&key).cloned() {
+        return Ok(existing);
+    }
+    while guard.order.len() >= MANAGEMENT_CLIENT_CACHE_CAP {
+        if let Some(evict) = guard.order.pop_front() {
+            guard.map.remove(&evict);
+        } else {
+            break;
+        }
+    }
+    guard.order.push_back(key.clone());
+    guard.map.insert(key, client.clone());
+    Ok(client)
+}
 
 /// 代理配置
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
@@ -115,16 +164,13 @@ fn client_builder(
     proxy: Option<&ProxyConfig>,
     tls_backend: TlsBackend,
 ) -> anyhow::Result<reqwest::ClientBuilder> {
-    // Keep warm HTTP/2 + TCP tunnels alive across the 5-minute AWS prompt-cache
-    // window so follow-up turns skip repeated SOCKS5 + TLS handshakes.
+    // 保持温和的 TCP/TLS 连接池复用（对齐真实 Node.js/Electron 代理行为），
+    // 不启用 20 秒机械空闲 HTTP/2 PING 心跳（Node.js aws-sdk-js 无此类固定空闲 PING）。
     let mut builder = Client::builder()
         .tcp_nodelay(true)
         .tcp_keepalive(Some(Duration::from_secs(30)))
-        .pool_idle_timeout(Some(Duration::from_secs(300)))
+        .pool_idle_timeout(Some(Duration::from_secs(90)))
         .pool_max_idle_per_host(8)
-        .http2_keep_alive_interval(Some(Duration::from_secs(20)))
-        .http2_keep_alive_timeout(Duration::from_secs(10))
-        .http2_keep_alive_while_idle(true)
         .http2_adaptive_window(true);
 
     match tls_backend {
