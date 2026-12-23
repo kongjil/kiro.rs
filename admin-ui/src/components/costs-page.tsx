@@ -128,6 +128,15 @@ function purchaseId() {
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-')
 }
 
+function parseLocalDateIso(raw: string, label: string): string {
+  const trimmed = raw.trim()
+  const parsed = new Date(trimmed)
+  if (!trimmed || Number.isNaN(parsed.getTime())) {
+    throw new Error(`${label}格式无效，请重新选择有效日期时间`)
+  }
+  return parsed.toISOString()
+}
+
 function PurchaseForm({ credentialId }: { credentialId: number }) {
   const client = useQueryClient()
   const [open, setOpen] = useState(false)
@@ -135,13 +144,13 @@ function PurchaseForm({ credentialId }: { credentialId: number }) {
   const [id, setId] = useState(purchaseId)
   const save = useMutation({
     mutationFn: async (form: FormData) => {
-      const effectiveAt = new Date(String(form.get('effectiveAt'))).toISOString()
-      const expiry = String(form.get('expiresAt'))
-      const paid = String(form.get('paidAt') ?? '')
+      const effectiveAt = parseLocalDateIso(String(form.get('effectiveAt') ?? ''), '开始使用时间')
+      const expiry = String(form.get('expiresAt') ?? '').trim()
+      const paid = String(form.get('paidAt') ?? '').trim()
       await api.post('/costs/purchases', {
         id, credentialId, effectiveAt,
-        expiresAt: expiry ? new Date(expiry).toISOString() : null,
-        paidAt: opening ? null : new Date(paid).toISOString(),
+        expiresAt: expiry ? parseLocalDateIso(expiry, '到期时间') : null,
+        paidAt: opening ? null : parseLocalDateIso(paid, '付款时间'),
         amount: String(form.get('amount')).trim(),
         credits: String(form.get('credits')).trim(),
         kind: form.get('kind'),

@@ -42,7 +42,7 @@ import {
   rollbackImageUpdate,
   setUpdateConfig,
 } from '@/api/credentials'
-import { extractErrorMessage } from '@/lib/utils'
+import { extractErrorMessage, isSafeHttpUrl } from '@/lib/utils'
 import type { GitHubRateLimitInfo } from '@/types/api'
 import { Markdown } from '@/components/markdown'
 
@@ -332,12 +332,12 @@ export function ImageUpdateDialog({ open, onOpenChange }: ImageUpdateDialogProps
               />
             )}
 
-            {!updateCheck?.releaseNotes && updateCheck?.releaseUrl && (
+            {!updateCheck?.releaseNotes && isSafeHttpUrl(updateCheck?.releaseUrl) && (
               <div className="mt-2 text-xs">
                 <a
-                  href={updateCheck.releaseUrl}
+                  href={updateCheck!.releaseUrl}
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
                   className="underline hover:no-underline"
                 >
                   查看 Release Notes
@@ -582,12 +582,12 @@ function ReleaseNotesPanel({ version, title, notes, href }: ReleaseNotesPanelPro
           <div className="max-h-72 overflow-auto pr-1 text-muted-foreground">
             <Markdown text={notes} />
           </div>
-          {href && (
+          {isSafeHttpUrl(href) && (
             <div className="mt-2">
               <a
                 href={href}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 className="inline-flex items-center gap-1 text-xs underline hover:no-underline"
               >
                 <ExternalLink className="h-3 w-3" />

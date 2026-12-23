@@ -130,11 +130,17 @@ pub struct UsageTotals {
 
 impl UsageTotals {
     fn add(&mut self, other: &UsageTotals) {
-        self.input_tokens += other.input_tokens;
-        self.output_tokens += other.output_tokens;
-        self.cache_creation_tokens += other.cache_creation_tokens;
-        self.cache_read_tokens += other.cache_read_tokens;
-        self.credits += other.credits;
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.cache_creation_tokens = self
+            .cache_creation_tokens
+            .saturating_add(other.cache_creation_tokens);
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(other.cache_read_tokens);
+        if other.credits.is_finite() {
+            self.credits += other.credits;
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -217,10 +223,14 @@ impl UsageRecorder {
         if let Some(w) = state.writer.as_mut() {
             if let Err(e) = writeln!(w, "{}", line) {
                 tracing::warn!("写入 usage_log 失败: {}", e);
+                state.writer = None;
                 return;
             }
-            // 立即 flush，保证崩溃时不丢失最近一条
-            let _ = w.flush();
+            // 立即 flush，保证崩溃时不丢失最近一条；失败时丢弃损坏句柄便于下次重开
+            if let Err(e) = w.flush() {
+                tracing::warn!("刷新 usage_log 失败: {}", e);
+                state.writer = None;
+            }
         }
     }
 
@@ -279,11 +289,15 @@ impl BucketStats {
     fn add(&mut self, rec: &UsageRecord) {
         self.billed.add(&rec.billed_totals());
         self.raw.add(&rec.raw_totals());
-        self.account_cost += rec.account_cost;
-        self.sell_consumption += rec.sell_consumption;
-        self.calls += 1;
+        if rec.account_cost.is_finite() {
+            self.account_cost += rec.account_cost;
+        }
+        if rec.sell_consumption.is_finite() {
+            self.sell_consumption += rec.sell_consumption;
+        }
+        self.calls = self.calls.saturating_add(1);
         if rec.status != "success" {
-            self.errors += 1;
+            self.errors = self.errors.saturating_add(1);
         }
     }
 
@@ -291,10 +305,14 @@ impl BucketStats {
     fn add_stats(&mut self, other: &BucketStats) {
         self.billed.add(&other.billed);
         self.raw.add(&other.raw);
-        self.account_cost += other.account_cost;
-        self.sell_consumption += other.sell_consumption;
-        self.calls += other.calls;
-        self.errors += other.errors;
+        if other.account_cost.is_finite() {
+            self.account_cost += other.account_cost;
+        }
+        if other.sell_consumption.is_finite() {
+            self.sell_consumption += other.sell_consumption;
+        }
+        self.calls = self.calls.saturating_add(other.calls);
+        self.errors = self.errors.saturating_add(other.errors);
     }
 
     pub fn totals(&self, view: StatsView) -> &UsageTotals {
@@ -504,7 +522,8 @@ impl UsageAggregator {
             }
         };
         let cutoff = Local::now().date_naive() - Duration::days(RETENTION_DAYS);
-        let mut count = 0u64;
+        // 先收集并按日期升序排列日志文件，避免文件系统遍历乱序导致旧桶插入与容量淘汰抖动
+        let mut files: Vec<(NaiveDate, PathBuf)> = Vec::new();
         for entry in entries.flatten() {
             let name = match entry.file_name().into_string() {
                 Ok(s) => s,
@@ -516,7 +535,13 @@ impl UsageAggregator {
             if date < cutoff {
                 continue;
             }
-            let file = match File::open(entry.path()) {
+            files.push((date, entry.path()));
+        }
+        files.sort_by_key(|(date, _)| *date);
+
+        let mut count = 0u64;
+        for (_, path) in files {
+            let file = match File::open(&path) {
                 Ok(f) => f,
                 Err(_) => continue,
             };
@@ -838,21 +863,31 @@ impl Default for UsageAggregator {
     }
 }
 
-/// 把记录写入对应桶；不存在则插入并按时间排序，超过容量时移除最旧的
+/// 把记录写入对应桶；保持 `buckets` 按 `ts` 升序排列，超过容量时移除最旧的。
 fn upsert_bucket(buckets: &mut Vec<BucketEntry>, ts: i64, rec: &UsageRecord, max: usize) {
-    if let Some(b) = buckets.iter_mut().find(|b| b.ts == ts) {
-        add_record_to_bucket(b, rec);
-        return;
+    // 实时写入 99% 命中最新桶，O(1) 快路径
+    if let Some(last) = buckets.last_mut() {
+        if last.ts == ts {
+            add_record_to_bucket(last, rec);
+            return;
+        }
     }
-    let mut entry = BucketEntry {
-        ts,
-        ..Default::default()
-    };
-    add_record_to_bucket(&mut entry, rec);
-    buckets.push(entry);
-    buckets.sort_by_key(|b| b.ts);
-    while buckets.len() > max {
-        buckets.remove(0);
+    match buckets.binary_search_by_key(&ts, |b| b.ts) {
+        Ok(idx) => {
+            add_record_to_bucket(&mut buckets[idx], rec);
+        }
+        Err(pos) => {
+            let mut entry = BucketEntry {
+                ts,
+                ..Default::default()
+            };
+            add_record_to_bucket(&mut entry, rec);
+            buckets.insert(pos, entry);
+            if buckets.len() > max {
+                let excess = buckets.len() - max;
+                buckets.drain(..excess);
+            }
+        }
     }
 }
 
@@ -1583,5 +1618,51 @@ mod tests {
         assert_eq!(h1, DateTime::parse_from_rfc3339("2026-11-01T01:00:00-04:00").unwrap().timestamp());
         assert_eq!(h2, DateTime::parse_from_rfc3339("2026-11-01T01:00:00-05:00").unwrap().timestamp());
         assert_eq!(h2 - h1, 3600);
+    }
+
+    #[test]
+    fn non_finite_floats_do_not_poison_bucket_totals() {
+        let agg = UsageAggregator::new();
+        let now = Utc::now().to_rfc3339();
+        agg.ingest(&UsageRecord {
+            ts: now.clone(),
+            key_id: 1,
+            credential_id: 1,
+            model: "claude-opus-4-7".to_string(),
+            credits: 1.5,
+            account_cost: 0.5,
+            sell_consumption: 2.0,
+            status: "success".to_string(),
+            ..Default::default()
+        });
+        agg.ingest(&UsageRecord {
+            ts: now,
+            key_id: 1,
+            credential_id: 1,
+            model: "claude-opus-4-7".to_string(),
+            credits: f64::NAN,
+            account_cost: f64::INFINITY,
+            sell_consumption: f64::NEG_INFINITY,
+            status: "success".to_string(),
+            ..Default::default()
+        });
+        let ov = agg.overview(StatsView::Billed);
+        assert_eq!(ov.today_calls, 2);
+        assert!((ov.today_credits - 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn upsert_bucket_maintains_sorted_order_and_evicts_oldest() {
+        let mut buckets = Vec::new();
+        let rec = UsageRecord {
+            status: "success".to_string(),
+            ..Default::default()
+        };
+        upsert_bucket(&mut buckets, 300, &rec, 3);
+        upsert_bucket(&mut buckets, 100, &rec, 3);
+        upsert_bucket(&mut buckets, 200, &rec, 3);
+        upsert_bucket(&mut buckets, 400, &rec, 3);
+        let ts_list: Vec<i64> = buckets.iter().map(|b| b.ts).collect();
+        assert_eq!(ts_list, vec![200, 300, 400]);
     }
 }

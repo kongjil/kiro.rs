@@ -306,14 +306,19 @@ impl KiroProvider {
 
     /// 根据凭据的代理配置获取（或创建并缓存）对应的 reqwest::Client
     fn client_for(&self, credentials: &KiroCredentials) -> anyhow::Result<Client> {
-        let mut cache = self.client_cache.lock();
-        // 在缓存锁内读取最新代理，避免并发请求用旧快照将缓存切回旧全局代理。
-        let global_proxy = self.token_manager.proxy();
-        cache.set_global_proxy(global_proxy.clone());
-        let effective = credentials.effective_proxy(global_proxy.as_ref());
-        if let Some(client) = cache.get(&effective) {
-            return Ok(client);
-        }
+        // 仅在查表/写表时短持 client_cache 锁，避免在持锁期间构造 TLS 客户端阻塞其他凭据的并发请求。
+        let (global_proxy, effective) = {
+            let mut cache = self.client_cache.lock();
+            // 在缓存锁内读取最新代理，避免并发请求用旧快照将缓存切回旧全局代理。
+            let global_proxy = self.token_manager.proxy();
+            cache.set_global_proxy(global_proxy.clone());
+            let effective = credentials.effective_proxy(global_proxy.as_ref());
+            if let Some(client) = cache.get(&effective) {
+                return Ok(client);
+            }
+            (global_proxy, effective)
+        };
+
         let config = self.token_manager.config();
         let client = build_client_with_timeouts(
             effective.as_ref(),
@@ -322,7 +327,16 @@ impl KiroProvider {
             config.upstream_connect_timeout_secs,
             config.upstream_read_timeout_secs,
         )?;
-        cache.insert(effective, client.clone());
+
+        let mut cache = self.client_cache.lock();
+        let latest_global = self.token_manager.proxy();
+        cache.set_global_proxy(latest_global.clone());
+        if latest_global == global_proxy {
+            if let Some(existing) = cache.get(&effective) {
+                return Ok(existing);
+            }
+            cache.insert(effective, client.clone());
+        }
         Ok(client)
     }
 
@@ -1177,7 +1191,50 @@ impl KiroProvider {
             tracing::debug!("实际发送请求体: {}", body);
 
             // 一次尝试使用同一个 Client；热更新在下一次请求或重试时生效。
-            let client = self.client_for(&ctx.credentials)?;
+            let client = match self.client_for(&ctx.credentials) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(
+                        "凭据 #{} 构建 HTTP 客户端失败（尝试 {}/{}）: {}",
+                        ctx.id,
+                        attempt + 1,
+                        max_retries,
+                        e
+                    );
+                    Self::emit_attempt(
+                        sink,
+                        attempt,
+                        ctx.id,
+                        active_endpoint_name,
+                        None,
+                        outcome::NETWORK_ERROR,
+                        Some(&e.to_string()),
+                        attempt_start,
+                    );
+                    let has_own_proxy = ctx
+                        .credentials
+                        .proxy_url
+                        .as_deref()
+                        .is_some_and(|u| !u.trim().is_empty());
+                    if has_own_proxy {
+                        let has_available = self.token_manager.report_failure_for_request(
+                            ctx.id,
+                            model.as_deref(),
+                            group,
+                        );
+                        if !has_available {
+                            return Err(NoAvailableCredentialsError::new(format!(
+                                "{} API 请求失败（所有凭据已用尽）: {}",
+                                api_type, e
+                            ))
+                            .into());
+                        }
+                        last_error = Some(e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            };
             let request = if use_responses {
                 let base = client.post(&url).body(body);
                 responses_api::decorate_responses_request(base, &rctx)
@@ -1189,11 +1246,19 @@ impl KiroProvider {
                 endpoint.decorate_api(base, &rctx)
             };
 
-            // 打印实际发送的请求头（RUST_LOG=debug 时输出，便于排查问题）
+            // 打印实际发送的请求头（RUST_LOG=debug 时输出，便于排查问题；敏感认证头必须脱敏）
             let request = request.build().map_err(|e| anyhow::anyhow!("构建请求失败: {}", e))?;
             if tracing::enabled!(tracing::Level::DEBUG) {
                 for (k, v) in request.headers() {
-                    tracing::debug!("  header {}: {}", k, v.to_str().unwrap_or("<binary>"));
+                    let name = k.as_str();
+                    if name.eq_ignore_ascii_case("authorization")
+                        || name.eq_ignore_ascii_case("proxy-authorization")
+                        || name.eq_ignore_ascii_case("x-api-key")
+                    {
+                        tracing::debug!("  header {}: [REDACTED]", k);
+                    } else {
+                        tracing::debug!("  header {}: {}", k, v.to_str().unwrap_or("<binary>"));
+                    }
                 }
             }
             let cost_meter = if let Some(store) = &self.cost_store {
@@ -1530,8 +1595,13 @@ impl KiroProvider {
                     outcome::AUTH_FAILED, Some(&body), attempt_start,
                 );
 
-                // token 被上游失效：先尝试 force-refresh，每凭据仅一次机会
-                if endpoint.is_bearer_token_invalid(&body) && !force_refreshed.contains(&ctx.id) {
+                // token 被上游失效：先尝试 force-refresh，每凭据仅一次机会；
+                // CreateResponse (/v1/responses) 的 401 文案可能与旧端点不同，同样允许一次强制刷新。
+                let bearer_invalid = endpoint.is_bearer_token_invalid(&body)
+                    || (use_responses
+                        && status.as_u16() == 401
+                        && !ctx.credentials.is_api_key_credential());
+                if bearer_invalid && !force_refreshed.contains(&ctx.id) {
                     force_refreshed.insert(ctx.id);
                     tracing::info!("凭据 #{} token 疑似被上游失效，尝试强制刷新", ctx.id);
                     if Self::handle_force_refresh_result(
@@ -1864,6 +1934,7 @@ impl KiroProvider {
         };
 
         let mut retried_refresh = false;
+        let mut retried_responses_recheck = false;
         loop {
             let mut ctx = match self.token_manager.acquire_probe_context_for(id).await {
                 Ok(ctx) => ctx,
@@ -1950,15 +2021,50 @@ impl KiroProvider {
                 sdk_attempt: 1,
                 sdk_max_attempts: 1,
             };
-            let url = endpoint.api_url(&rctx);
-            let body = endpoint.transform_api_body(&raw_body, &rctx);
-            let req_builder = endpoint.decorate_api(
-                client
-                    .post(&url)
-                    .body(body)
-                    .header("content-type", endpoint.content_type()),
-                &rctx,
-            );
+            let responses_eligible =
+                endpoint.name() == crate::kiro::endpoint::ide::IDE_ENDPOINT_NAME
+                    && !ctx.credentials.is_api_key_credential();
+            let global_proxy = self.token_manager.proxy();
+            let effective_proxy = ctx.credentials.effective_proxy(global_proxy.as_ref());
+            let want_responses = responses_eligible
+                && self
+                    .feature_flags
+                    .should_use_responses(id, &rctx, effective_proxy.as_ref())
+                    .await;
+            let (use_responses, url, body) = if want_responses {
+                match responses_api::build_responses_request_body(
+                    &raw_body,
+                    ctx.credentials.streaming_profile_arn().as_deref(),
+                ) {
+                    Ok(converted) => (
+                        true,
+                        format!("{}/v1/responses", self.feature_flags.runtime_base_url(&rctx)),
+                        converted,
+                    ),
+                    Err(_) => (
+                        false,
+                        endpoint.api_url(&rctx),
+                        endpoint.transform_api_body(&raw_body, &rctx),
+                    ),
+                }
+            } else {
+                (
+                    false,
+                    endpoint.api_url(&rctx),
+                    endpoint.transform_api_body(&raw_body, &rctx),
+                )
+            };
+            let req_builder = if use_responses {
+                responses_api::decorate_responses_request(client.post(&url).body(body), &rctx)
+            } else {
+                endpoint.decorate_api(
+                    client
+                        .post(&url)
+                        .body(body)
+                        .header("content-type", endpoint.content_type()),
+                    &rctx,
+                )
+            };
             let request = match req_builder.build() {
                 Ok(r) => r,
                 Err(err) => {
@@ -1988,8 +2094,9 @@ impl KiroProvider {
                 }
             };
 
-            let status_code = response.status().as_u16();
-            let resp_body = match tokio::time::timeout(PROBE_TIMEOUT, response.text()).await {
+            let mut status_code = response.status().as_u16();
+            let resp_headers = response.headers().clone();
+            let mut resp_body = match tokio::time::timeout(PROBE_TIMEOUT, response.text()).await {
                 Ok(Ok(text)) => text,
                 Ok(Err(err)) => {
                     return make_outcome(
@@ -2007,11 +2114,39 @@ impl KiroProvider {
                 }
             };
 
+            if use_responses && !(200..300).contains(&status_code) {
+                let normalized = responses_api::normalize_responses_http_error(
+                    status_code,
+                    &resp_headers,
+                    &resp_body,
+                );
+                status_code = normalized.status;
+                resp_body = normalized.body;
+            }
+
+            // 已迁入 CreateResponse 的账号在旧端点会返回 429 USER_REQUEST_RATE_EXCEEDED，
+            // 实时复查 /featureConfiguration 后切至 /v1/responses 重探一次，避免误判为 Inconclusive。
+            if !use_responses
+                && status_code == 429
+                && responses_eligible
+                && !retried_responses_recheck
+                && responses_api::is_user_request_rate_exceeded(&resp_body)
+            {
+                retried_responses_recheck = true;
+                if self
+                    .feature_flags
+                    .recheck_use_responses(id, &rctx, effective_proxy.as_ref())
+                    .await
+                {
+                    continue;
+                }
+            }
+
             // 若 401 且为 OAuth token 失效，尝试强制刷新一次再探，避免过期 token 掩盖真实封禁状态
             if status_code == 401
                 && !retried_refresh
                 && !ctx.credentials.is_api_key_credential()
-                && endpoint.is_bearer_token_invalid(&resp_body)
+                && (use_responses || endpoint.is_bearer_token_invalid(&resp_body))
             {
                 retried_refresh = true;
                 if self.token_manager.force_refresh_token_for(id).await.is_ok() {
@@ -3126,6 +3261,152 @@ mod history_reasoning_retry_tests {
         assert_eq!(flag_hits.load(Ordering::SeqCst), 2);
         assert_eq!(responses_hits.load(Ordering::SeqCst), 1);
         assert!(!manager.clone_credential(1).unwrap().disabled);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_credential_suspension_supports_create_response_migrated_accounts() {
+        use axum::{Router, http::StatusCode, routing::{get, post}};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use crate::kiro::endpoint::{KiroEndpoint, RequestContext};
+
+        struct LocalIdeEndpoint(String);
+        impl KiroEndpoint for LocalIdeEndpoint {
+            fn name(&self) -> &'static str {
+                "ide"
+            }
+            fn api_url(&self, _ctx: &RequestContext<'_>) -> String {
+                format!("{}/generateAssistantResponse", self.0)
+            }
+            fn mcp_url(&self, _ctx: &RequestContext<'_>) -> String {
+                format!("{}/mcp", self.0)
+            }
+            fn decorate_api(
+                &self,
+                req: reqwest::RequestBuilder,
+                ctx: &RequestContext<'_>,
+            ) -> reqwest::RequestBuilder {
+                req.header("Authorization", format!("Bearer {}", ctx.token))
+            }
+            fn decorate_mcp(
+                &self,
+                req: reqwest::RequestBuilder,
+                _ctx: &RequestContext<'_>,
+            ) -> reqwest::RequestBuilder {
+                req
+            }
+            fn transform_api_body(&self, body: &str, _ctx: &RequestContext<'_>) -> String {
+                body.to_string()
+            }
+        }
+
+        let migrated = Arc::new(AtomicBool::new(false));
+        let suspended_mode = Arc::new(AtomicBool::new(false));
+        let responses_hits = Arc::new(AtomicUsize::new(0));
+        let flag_key = crate::kiro::responses_api::create_response_feature_key().to_string();
+
+        let migrated_flag = migrated.clone();
+        let migrated_legacy = migrated.clone();
+        let resp_hits_srv = responses_hits.clone();
+        let susp_srv = suspended_mode.clone();
+
+        let app = Router::new()
+            .route(
+                "/featureConfiguration",
+                get(move || {
+                    let migrated_flag = migrated_flag.clone();
+                    let flag_key = flag_key.clone();
+                    async move {
+                        if migrated_flag.load(Ordering::SeqCst) {
+                            (
+                                StatusCode::OK,
+                                json!({"configuration": { flag_key: "create_response" }}).to_string(),
+                            )
+                        } else {
+                            (StatusCode::OK, json!({"configuration": {}}).to_string())
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/generateAssistantResponse",
+                post(move || {
+                    let migrated_legacy = migrated_legacy.clone();
+                    async move {
+                        migrated_legacy.store(true, Ordering::SeqCst);
+                        (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            r#"{"reason":"USER_REQUEST_RATE_EXCEEDED","message":"Too many requests"}"#,
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/responses",
+                post(move || {
+                    let resp_hits_srv = resp_hits_srv.clone();
+                    let susp_srv = susp_srv.clone();
+                    async move {
+                        resp_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        if susp_srv.load(Ordering::SeqCst) {
+                            (
+                                StatusCode::FORBIDDEN,
+                                r#"{"error":{"code":"temporarily_suspended","message":"Account suspended"}}"#,
+                            )
+                        } else {
+                            (
+                                StatusCode::NOT_FOUND,
+                                r#"{"error":{"type":"not_found","code":"model_not_found","message":"unknown probe model"}}"#,
+                            )
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let expires = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        let cred = KiroCredentials {
+            id: Some(11),
+            access_token: Some("tok-probe-cr".into()),
+            expires_at: Some(expires),
+            profile_arn: Some("arn:aws:codewhisperer:us-east-1:111:profile/PROBE".into()),
+            ..Default::default()
+        };
+        let manager = Arc::new(
+            MultiTokenManager::new(
+                crate::model::config::Config::default(),
+                vec![cred],
+                None,
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        let endpoints = HashMap::from([(
+            "ide".to_string(),
+            Arc::new(LocalIdeEndpoint(base_url.clone())) as Arc<dyn KiroEndpoint>,
+        )]);
+        let provider = KiroProvider::new(manager, endpoints, "ide".into());
+        provider.set_responses_base_url_override(base_url);
+
+        // 1) 首次旧端点 429 USER_REQUEST_RATE_EXCEEDED → 复查 featureConfiguration → 切至 /v1/responses → 404 model_not_found 判定 Healthy
+        let healthy = provider.probe_credential_suspension(11).await;
+        assert_eq!(healthy.status, SuspensionProbeStatus::Healthy);
+        assert_eq!(healthy.http_status, Some(400));
+        assert_eq!(responses_hits.load(Ordering::SeqCst), 1);
+
+        // 2) 后续已缓存走 /v1/responses，返回 403 temporarily_suspended 判定 Suspended
+        suspended_mode.store(true, Ordering::SeqCst);
+        let suspended = provider.probe_credential_suspension(11).await;
+        assert_eq!(suspended.status, SuspensionProbeStatus::Suspended);
+        assert_eq!(suspended.http_status, Some(403));
+        assert_eq!(responses_hits.load(Ordering::SeqCst), 2);
 
         server.abort();
     }

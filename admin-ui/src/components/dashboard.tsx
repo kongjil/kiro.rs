@@ -585,7 +585,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
     }
     if (tierFilter.size > 0) {
       out = out.filter((c) =>
-        tierFilter.has(detectTier(c.balance?.subscriptionTitle)),
+        tierFilter.has(detectTier(c.balance?.subscriptionTitle ?? c.subscriptionTitle)),
       );
     }
     const q = deferredSearchQuery.trim().toLowerCase();
@@ -593,7 +593,10 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
       out = out.filter(
         (c) =>
           (c.sourceChannel ?? "").toLowerCase().includes(q) ||
-          (c.email ?? "").toLowerCase().includes(q),
+          (c.email ?? "").toLowerCase().includes(q) ||
+          (c.maskedApiKey ?? "").toLowerCase().includes(q) ||
+          String(c.id).includes(q) ||
+          (c.endpoint ?? "").toLowerCase().includes(q),
       );
     }
     // 状态筛选：点状态账条某一段时只留该状态的凭据
@@ -791,7 +794,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
         queryClient.invalidateQueries({ queryKey: ["credentials"] });
       })
       .catch((err) => {
-        toast.error("更新优先级失败: " + (err as Error).message);
+        toast.error("更新优先级失败: " + extractErrorMessage(err));
         setPageOrder(null);
       });
   };
@@ -812,7 +815,9 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
     },
   });
   const disabledCredentialCount =
-    data?.credentials.filter((c) => c.disabled).length || 0;
+    data?.total != null && data?.available != null
+      ? Math.max(0, data.total - data.available)
+      : data?.credentials.filter((c) => c.disabled).length || 0;
 
   // 已超额且尚未禁用的数量（用于一键超额按钮）
   const quotaExceededCount = (data?.credentials || []).filter((c) => {
@@ -1203,7 +1208,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
       });
       toast.success("余额已刷新");
     } catch (err) {
-      toast.error("刷新余额失败: " + (err as Error).message);
+      toast.error("刷新余额失败: " + extractErrorMessage(err));
     } finally {
       setLoadingBalanceIds((prev) => {
         const n = new Set(prev);
@@ -2159,7 +2164,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
                       resetAllSuccess.mutate(undefined, {
                         onSuccess: (res) => toast.success(res.message),
                         onError: (err) =>
-                          toast.error("重置失败: " + (err as Error).message),
+                          toast.error("重置失败: " + extractErrorMessage(err)),
                       });
                     }}
                   >

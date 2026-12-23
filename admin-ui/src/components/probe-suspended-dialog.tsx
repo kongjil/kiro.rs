@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Dialog,
   DialogContent,
@@ -99,6 +99,16 @@ export function ProbeSuspendedDialog({
   const [resultFilter, setResultFilter] = useState<ResultFilter>("all");
   const [ranAsDryRun, setRanAsDryRun] = useState(false);
 
+  // 每次打开弹窗时重置历史结果并根据最新 targetIds 同步默认范围
+  useEffect(() => {
+    if (open) {
+      setScope(isTargeted ? "selected" : "enabled");
+      setResult(null);
+      setResultFilter("all");
+      setRanAsDryRun(false);
+    }
+  }, [open, isTargeted]);
+
   const findLabel = (id: number) => {
     const found = credentials.find((c) => c.id === id);
     return found?.email || found?.sourceChannel || `凭据 #${id}`;
@@ -156,11 +166,6 @@ export function ProbeSuspendedDialog({
   const handleClose = () => {
     if (probing) return;
     onOpenChange(false);
-    setTimeout(() => {
-      setResult(null);
-      setProbing(false);
-      setResultFilter("all");
-    }, 200);
   };
 
   const filteredResults = useMemo(() => {

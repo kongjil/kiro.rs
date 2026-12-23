@@ -92,6 +92,8 @@ enum Mode {
     RefusalFallbackBio,
     /// `claude-opus-5.5` 已输出可见正文后才拒答（流式不可回退）。
     RefusalFallbackAfterText,
+    /// `claude-opus-5.5` 返回思考后 CYBER 拒答；回退到 `claude-opus-4.8` 时上游返回空流（HTTP 200 0 字节）。
+    RefusalFallbackThenEmpty,
     /// 上游按给定片段依次返回 assistantResponseEvent，随后 metadataEvent（用量 13/17）。
     Reply(&'static [&'static str]),
     ReplyWithCredits(&'static [&'static str]),
@@ -598,7 +600,13 @@ async fn fixture_with_credentials(mode: Mode, config: Config, credential_count: 
                 };
                 return Response::new(Body::from(parts.concat()));
             }
-            if matches!(mode, Mode::RefusalFallbackCyber | Mode::RefusalFallbackBio | Mode::RefusalFallbackAfterText) {
+            if matches!(
+                mode,
+                Mode::RefusalFallbackCyber
+                    | Mode::RefusalFallbackBio
+                    | Mode::RefusalFallbackAfterText
+                    | Mode::RefusalFallbackThenEmpty
+            ) {
                 let model_id = parsed_body
                     .as_ref()
                     .and_then(|v| v.pointer("/conversationState/currentMessage/userInputMessage/modelId"))
@@ -606,6 +614,9 @@ async fn fixture_with_credentials(mode: Mode, config: Config, credential_count: 
                     .unwrap_or("");
                 let mut bytes = Vec::new();
                 if model_id == "claude-opus-4.8" {
+                    if matches!(mode, Mode::RefusalFallbackThenEmpty) {
+                        return Response::new(Body::empty());
+                    }
                     for part in [
                         frame("reasoningContentEvent", json!({"text":"Thinking on 4.8..."})),
                         frame("assistantResponseEvent", json!({"content":"Fallback answer from 4.8"})),
@@ -4851,4 +4862,117 @@ async fn v33_scheme_b_probe_router_admin_hot_reload_cross_turn_signatures_and_fa
     pure_server.abort();
     admin_server.abort();
     api_server.abort();
+}
+
+#[tokio::test]
+async fn gateway_non_stream_stop_sequence_persists_stop_reason_in_trace() {
+    let f = fixture(Mode::ReplyWithCredits(&["Result: 42", "<STOP>", " ignored tail"])).await;
+    let store = Arc::new(TraceStore::open_in_memory().unwrap());
+    let state = f.state.clone().with_trace_store(Some(store.clone()));
+
+    let resp = post_messages(
+        axum::extract::State(state),
+        Extension(key()),
+        Json(
+            serde_json::from_value(json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 256,
+                "stream": false,
+                "stop_sequences": ["<STOP>"],
+                "messages": [{"role": "user", "content": "Compute"}]
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(body["stop_reason"], "stop_sequence");
+    assert_eq!(body["stop_sequence"], "<STOP>");
+
+    let mut records = Vec::new();
+    for _ in 0..50 {
+        records = store
+            .query_paged(&TraceQuery {
+                limit: 10,
+                ..Default::default()
+            })
+            .0;
+        if !records.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].stop_reason.as_deref(),
+        Some("stop_sequence"),
+        "non-stream trace must record post-processed stop_sequence before finalize"
+    );
+}
+
+#[tokio::test]
+async fn gateway_refusal_fallback_empty_fallback_stream_reports_error_not_max_tokens() {
+    use crate::model::refusal_fallback::{RefusalFallbackConfig, RefusalFallbackManager};
+
+    let f = fixture(Mode::RefusalFallbackThenEmpty).await;
+    let store = Arc::new(TraceStore::open_in_memory().unwrap());
+    let mgr = RefusalFallbackManager::new(RefusalFallbackConfig {
+        enabled: true,
+        session_ttl_secs: 0,
+        ..Default::default()
+    });
+    let state = f
+        .state
+        .clone()
+        .with_trace_store(Some(store.clone()))
+        .with_refusal_fallback(Some(mgr));
+
+    let resp = post_messages(
+        axum::extract::State(state),
+        Extension(key()),
+        Json(
+            serde_json::from_value(json!({
+                "model": "claude-opus-5.5",
+                "max_tokens": 1024,
+                "stream": true,
+                "thinking": { "type": "adaptive" },
+                "output_config": { "effort": "high" },
+                "messages": [{ "role": "user", "content": "test fallback empty stream" }]
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let events = parse_sse(&body_string(resp).await);
+    assert_eq!(
+        events.last().map(|(ev, _)| ev.as_str()),
+        Some("error"),
+        "empty refusal fallback stream must terminate with SSE error, not max_tokens: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|(ev, _)| ev == "message_stop"),
+        "empty refusal fallback stream must not emit message_stop: {events:?}"
+    );
+
+    let mut records = Vec::new();
+    for _ in 0..50 {
+        records = store
+            .query_paged(&TraceQuery {
+                limit: 10,
+                ..Default::default()
+            })
+            .0;
+        if !records.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].final_status, "interrupted",
+        "trace must record interrupted rather than success: {:?}",
+        records[0]
+    );
 }

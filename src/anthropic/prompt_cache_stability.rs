@@ -196,9 +196,12 @@ fn detect_mid_session_new_blocks(session_id: &str, blocks: &[String]) -> Vec<boo
 
     let map = SESSION_BASELINES.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
-    let entry = map
-        .entry(session_id.to_string())
-        .or_insert_with(|| CacheEntry::new(Vec::new()));
+    let entry = if let Some(existing) = map.get_mut(session_id) {
+        existing
+    } else {
+        map.entry(session_id.to_string())
+            .or_insert_with(|| CacheEntry::new(Vec::new()))
+    };
     entry.last_used = now;
 
     // 多个基线均匹配时取字节数最大的（分流最少）

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { toast } from 'sonner'
 import { useQuery } from '@tanstack/react-query'
 import { Tags, Settings2, Gauge } from 'lucide-react'
@@ -113,9 +113,17 @@ export function EditCredentialDialog({
     enabled: open,
   })
 
-  // 每次打开时重置表单为当前凭据值
+  // 仅在弹窗从关闭→打开或切换不同凭据 ID 时初始化表单，避免 30s 后台轮询刷新 credentials 时清空用户未保存编辑
+  const wasOpenRef = useRef(false)
+  const lastCredIdRef = useRef<number | null>(null)
   useEffect(() => {
-    if (open) {
+    if (!open) {
+      wasOpenRef.current = false
+      return
+    }
+    if (!wasOpenRef.current || lastCredIdRef.current !== credential.id) {
+      wasOpenRef.current = true
+      lastCredIdRef.current = credential.id
       setActiveTab('general')
       setEmail(credential.email ?? '')
       setProxyUrl(credential.proxyUrl ?? '')

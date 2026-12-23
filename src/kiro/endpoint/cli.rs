@@ -114,42 +114,64 @@ impl KiroEndpoint for CliEndpoint {
     fn transform_api_body(&self, body: &str, ctx: &RequestContext<'_>) -> String {
         // OAuth 凭据走 CLI 协议时上游要求 profileArn；API Key 凭据 streaming_profile_arn() 为 None，不注入。
         // CLI 端点按当前凭据 machineId 注入独立稳定的 envState（IDE 端点不携带该字段）。
+        // 合并为单次 JSON 解析与序列化，避免全局字符串替换误改用户提示词或工具参数正文。
         let env = EnvState::for_system_and_machine(&ctx.config.system_version, ctx.machine_id);
-        super::ide::inject_profile_arn(
-            &set_origin_kiro_cli_with_env(body, Some(&env)),
+        set_origin_kiro_cli_with_env_and_profile(
+            body,
+            Some(&env),
             ctx.credentials.streaming_profile_arn().as_deref(),
         )
     }
 }
 
-/// 将请求体转换为 KIRO_CLI 格式：
-/// 1. 所有 "AI_EDITOR" origin 替换为 "KIRO_CLI"
-/// 2. 移除 conversationState.agentContinuationId（Kiro CLI 不发送此字段）
-/// 3. 移除 history 中用户消息的 modelId（Kiro CLI 不在历史消息里发送此字段）
-/// 4. 若提供 `env`，为 currentMessage 与 history 用户消息注入 CLI 必填的 envState
-fn set_origin_kiro_cli_with_env(body: &str, env: Option<&EnvState>) -> String {
-    let body = body.replace("\"origin\":\"AI_EDITOR\"", "\"origin\":\"KIRO_CLI\"");
-
-    let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&body) else {
-        return body;
+/// 将请求体转换为 KIRO_CLI 格式（结构化 JSON 修改，绝不误伤用户消息/工具参数中的同名文本）：
+/// 1. 仅在 `currentMessage.userInputMessage.origin` 与 `history[*].userInputMessage.origin`
+///    处将 `"AI_EDITOR"` 替换为 `"KIRO_CLI"`
+/// 2. 移除 `conversationState.agentContinuationId`（Kiro CLI 不发送此字段）
+/// 3. 移除 `history` 中用户消息的 `modelId`（Kiro CLI 不在历史消息里发送此字段）
+/// 4. 若提供 `env`，为 `currentMessage` 与 `history` 用户消息注入 CLI 必填的 `envState`
+/// 5. 若提供 `profile_arn`（非空），写入顶层 `profileArn`
+fn set_origin_kiro_cli_with_env_and_profile(
+    body: &str,
+    env: Option<&EnvState>,
+    profile_arn: Option<&str>,
+) -> String {
+    let Ok(mut json) = serde_json::from_str::<serde_json::Value>(body) else {
+        return body.to_string();
     };
 
     let env_val = env.and_then(|e| serde_json::to_value(e).ok());
 
+    if let Some(arn) = profile_arn.filter(|s| !s.is_empty())
+        && let Some(root) = json.as_object_mut()
+    {
+        root.insert(
+            "profileArn".to_string(),
+            serde_json::Value::String(arn.to_string()),
+        );
+    }
+
     if let Some(state) = json.get_mut("conversationState").and_then(|v| v.as_object_mut()) {
         state.remove("agentContinuationId");
 
-        if let Some(ref ev) = env_val
-            && let Some(user_input) = state
-                .get_mut("currentMessage")
-                .and_then(|v| v.get_mut("userInputMessage"))
-                .and_then(|v| v.as_object_mut())
+        if let Some(user_input) = state
+            .get_mut("currentMessage")
+            .and_then(|v| v.get_mut("userInputMessage"))
+            .and_then(|v| v.as_object_mut())
         {
-            let ctx_obj = user_input
-                .entry("userInputMessageContext")
-                .or_insert_with(|| serde_json::json!({}));
-            if let Some(ctx_map) = ctx_obj.as_object_mut() {
-                ctx_map.insert("envState".to_string(), ev.clone());
+            if user_input.get("origin").and_then(|v| v.as_str()) == Some("AI_EDITOR") {
+                user_input.insert(
+                    "origin".to_string(),
+                    serde_json::Value::String("KIRO_CLI".to_string()),
+                );
+            }
+            if let Some(ref ev) = env_val {
+                let ctx_obj = user_input
+                    .entry("userInputMessageContext")
+                    .or_insert_with(|| serde_json::json!({}));
+                if let Some(ctx_map) = ctx_obj.as_object_mut() {
+                    ctx_map.insert("envState".to_string(), ev.clone());
+                }
             }
         }
 
@@ -159,6 +181,12 @@ fn set_origin_kiro_cli_with_env(body: &str, env: Option<&EnvState>) -> String {
                     .get_mut("userInputMessage")
                     .and_then(|v| v.as_object_mut())
                 {
+                    if user_input.get("origin").and_then(|v| v.as_str()) == Some("AI_EDITOR") {
+                        user_input.insert(
+                            "origin".to_string(),
+                            serde_json::Value::String("KIRO_CLI".to_string()),
+                        );
+                    }
                     user_input.remove("modelId");
                     if let Some(ref ev) = env_val {
                         let ctx_obj = user_input
@@ -173,7 +201,12 @@ fn set_origin_kiro_cli_with_env(body: &str, env: Option<&EnvState>) -> String {
         }
     }
 
-    serde_json::to_string(&json).unwrap_or(body)
+    serde_json::to_string(&json).unwrap_or_else(|_| body.to_string())
+}
+
+#[cfg(test)]
+fn set_origin_kiro_cli_with_env(body: &str, env: Option<&EnvState>) -> String {
+    set_origin_kiro_cli_with_env_and_profile(body, env, None)
 }
 
 #[cfg(test)]
@@ -227,6 +260,62 @@ mod tests {
         assert_ne!(
             env_a.current_working_directory,
             env_b.current_working_directory
+        );
+    }
+
+    #[test]
+    fn test_set_origin_kiro_cli_does_not_corrupt_prompt_or_tool_text() {
+        let prompt_literal = r#"keep literal {"origin":"AI_EDITOR"} intact"#;
+        let body = serde_json::json!({
+            "conversationState": {
+                "agentContinuationId": "cont-1",
+                "history": [{
+                    "userInputMessage": {
+                        "content": prompt_literal,
+                        "origin": "AI_EDITOR",
+                        "modelId": "claude-sonnet-4.5"
+                    }
+                }],
+                "currentMessage": {
+                    "userInputMessage": {
+                        "content": prompt_literal,
+                        "origin": "AI_EDITOR"
+                    }
+                }
+            }
+        })
+        .to_string();
+        let result = set_origin_kiro_cli_with_env_and_profile(
+            &body,
+            None,
+            Some("arn:aws:codewhisperer:us-east-1:123:profile/test"),
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(
+            parsed["profileArn"],
+            "arn:aws:codewhisperer:us-east-1:123:profile/test"
+        );
+        assert!(parsed["conversationState"].get("agentContinuationId").is_none());
+        assert_eq!(
+            parsed["conversationState"]["currentMessage"]["userInputMessage"]["origin"],
+            "KIRO_CLI"
+        );
+        assert_eq!(
+            parsed["conversationState"]["currentMessage"]["userInputMessage"]["content"],
+            prompt_literal
+        );
+        assert_eq!(
+            parsed["conversationState"]["history"][0]["userInputMessage"]["origin"],
+            "KIRO_CLI"
+        );
+        assert_eq!(
+            parsed["conversationState"]["history"][0]["userInputMessage"]["content"],
+            prompt_literal
+        );
+        assert!(
+            parsed["conversationState"]["history"][0]["userInputMessage"]
+                .get("modelId")
+                .is_none()
         );
     }
 }

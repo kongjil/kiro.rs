@@ -318,18 +318,19 @@ fn parse_bfrange_triples(body: &str) -> Vec<(u32, String)> {
             break;
         };
         if array_start.starts_with('[') {
-            // 展开数组，逐个对应 low..=high
+            // 展开数组，逐个对应 low..=high（标准 PDF CMap 中最后一个元素通常与 `]` 紧连，如 `<0042>]`）
             let mut code = low;
             while let Some(item) = tokens.next() {
-                let item = item.trim_start_matches('[');
-                if item.is_empty() {
-                    continue;
-                }
-                if let Some(text) = hex_string_text(item) {
+                let ends_array = item.ends_with(']');
+                let cleaned = item.trim_start_matches('[').trim_end_matches(']');
+                if !cleaned.is_empty()
+                    && code <= high
+                    && let Some(text) = hex_string_text(cleaned)
+                {
                     out.push((code, text));
                     code = code.saturating_add(1);
                 }
-                if item.ends_with(']') {
+                if ends_array {
                     break;
                 }
             }
@@ -409,15 +410,14 @@ fn hex_bytes(inner: &str) -> Option<Vec<u8>> {
 }
 
 fn utf16_or_latin1(bytes: &[u8]) -> String {
+    // PDF ToUnicode CMap（ISO 32000-1 §9.10.3）中的偶数长度目标串恒为 UTF-16BE
+    //（如 `<0041>` 为 `'A'`，`<00660069>` 为 `"fi"`，`<4F60>` 为 `'你'`）；仅单字节等非标准简写回退 Latin-1。
     if bytes.len() >= 2 && bytes.len().is_multiple_of(2) {
         let units = bytes
             .chunks(2)
             .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
             .collect::<Vec<_>>();
-        // 纯 Latin-1 范围的高字节恒为 0；出现明确非零高位时按 UTF-16BE
-        if units.iter().any(|u| *u > 0xFF) {
-            return String::from_utf16_lossy(&units);
-        }
+        return String::from_utf16_lossy(&units);
     }
     bytes.iter().map(|b| *b as char).collect()
 }
@@ -947,5 +947,24 @@ mod tests {
 
         let text = extract_pdf_text(&pdf).expect("CMap bfrange text should be extracted");
         assert_eq!(text, "\u{00FE}\u{00FF}\u{0100}\u{0101}");
+    }
+
+    #[test]
+    fn bfrange_array_preserves_final_entry_attached_to_closing_bracket() {
+        let triples = parse_bfrange_triples("<0001> <0003> [<0041> <0042> <0043>]");
+        assert_eq!(
+            triples,
+            vec![
+                (1, "A".to_string()),
+                (2, "B".to_string()),
+                (3, "C".to_string()),
+            ]
+        );
+
+        let single = parse_bfrange_triples("<0010> <0010> [<005A>]");
+        assert_eq!(single, vec![(0x10, "Z".to_string())]);
+
+        let bfchar = parse_bfchar_pairs("<01> <0048>\n<02> <00660069>");
+        assert_eq!(bfchar, vec![(1, "H".to_string()), (2, "fi".to_string())]);
     }
 }

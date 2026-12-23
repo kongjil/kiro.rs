@@ -385,6 +385,11 @@ function CredentialCardImpl({
   const [priorityValue, setPriorityValue] = useState(
     String(credential.priority),
   );
+  useEffect(() => {
+    if (!editingPriority) {
+      setPriorityValue(String(credential.priority));
+    }
+  }, [credential.priority, editingPriority]);
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
   const [showEditDialog, setShowEditDialog] = useState(false);
   const [showUpdateTokenDialog, setShowUpdateTokenDialog] = useState(false);
@@ -423,10 +428,14 @@ function CredentialCardImpl({
     enabled: Boolean(credential.hasProxy && credential.proxyUrl),
   });
 
-  /** 凭据专属代理在代理池中的健康信息（仅当 proxyUrl 匹配到池内条目时有效） */
+  /** 凭据专属代理在代理池中的健康信息（兼容 autoDetected 条目去认证后的 URL 匹配） */
   const proxyEntry: ProxyPoolEntry | undefined = (() => {
     if (!credential.proxyUrl || !proxyPool?.proxies) return undefined;
-    return proxyPool.proxies.find((p) => p.url === credential.proxyUrl);
+    const stripAuth = (raw: string) => raw.replace(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^@/]+@/, "$1");
+    const exact = proxyPool.proxies.find((p) => p.url === credential.proxyUrl);
+    if (exact) return exact;
+    const normalized = stripAuth(credential.proxyUrl);
+    return proxyPool.proxies.find((p) => stripAuth(p.url) === normalized);
   })();
 
   const proxyUnhealthy = proxyEntry && (proxyEntry.health === 'unhealthy' || proxyEntry.autoDisabled);
@@ -452,13 +461,14 @@ function CredentialCardImpl({
   useEffect(() => {
     setThrottleRemaining(credential.throttledRemainingSecs ?? 0);
   }, [credential.throttledRemainingSecs]);
+  const hasThrottle = throttleRemaining > 0;
   useEffect(() => {
-    if (throttleRemaining <= 0) return;
+    if (!hasThrottle) return;
     const t = window.setInterval(() => {
       setThrottleRemaining((v) => (v > 0 ? v - 1 : 0));
     }, 1000);
     return () => window.clearInterval(t);
-  }, [throttleRemaining]);
+  }, [hasThrottle]);
 
   const handleClearThrottle = useCallback(() => {
     clearThrottle.mutate(credential.id, {
@@ -505,7 +515,7 @@ function CredentialCardImpl({
           toast.success(res.message);
           if (willEnable) onRefreshBalance(credential.id);
         },
-        onError: (err) => toast.error("操作失败: " + (err as Error).message),
+        onError: (err) => toast.error("操作失败: " + extractErrorMessage(err)),
       },
     );
   };
@@ -527,7 +537,7 @@ function CredentialCardImpl({
           toast.success(res.message);
           setEditingPriority(false);
         },
-        onError: (err) => toast.error("操作失败: " + (err as Error).message),
+        onError: (err) => toast.error("操作失败: " + extractErrorMessage(err)),
       },
     );
   };
@@ -535,7 +545,7 @@ function CredentialCardImpl({
   const handleReset = () =>
     resetFailure.mutate(credential.id, {
       onSuccess: (res) => toast.success(res.message),
-      onError: (err) => toast.error("操作失败: " + (err as Error).message),
+      onError: (err) => toast.error("操作失败: " + extractErrorMessage(err)),
     });
 
   const handleForceRefresh = () =>
@@ -547,7 +557,7 @@ function CredentialCardImpl({
   const handleResetSuccess = () =>
     resetSuccess.mutate(credential.id, {
       onSuccess: (res) => toast.success(res.message),
-      onError: (err) => toast.error("重置失败: " + (err as Error).message),
+      onError: (err) => toast.error("重置失败: " + extractErrorMessage(err)),
     });
 
   const handleDelete = () => {
@@ -556,7 +566,7 @@ function CredentialCardImpl({
         toast.success(res.message);
         setShowDeleteDialog(false);
       },
-      onError: (err) => toast.error("删除失败: " + (err as Error).message),
+      onError: (err) => toast.error("删除失败: " + extractErrorMessage(err)),
     });
   };
 

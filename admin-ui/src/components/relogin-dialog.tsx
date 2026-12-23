@@ -119,7 +119,16 @@ export function ReloginDialog({ open, onOpenChange, credential }: ReloginDialogP
   const [manualLog, setManualLog] = useState<string[]>([])
 
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pollGenRef = useRef(0)
   const isRemote = isRemoteAccess()
+
+  const stopPolling = () => {
+    pollGenRef.current += 1
+    if (pollTimerRef.current) {
+      clearTimeout(pollTimerRef.current)
+      pollTimerRef.current = null
+    }
+  }
 
   const queryClient = useQueryClient()
   const updateRefreshToken = useUpdateRefreshToken()
@@ -127,15 +136,22 @@ export function ReloginDialog({ open, onOpenChange, credential }: ReloginDialogP
   const resetFailure = useResetFailure()
 
   useEffect(() => {
+    if (open) {
+      setIdcRegion(credential.region?.trim() || 'us-east-1')
+      setIdcStartUrl(credential.startUrl?.trim() || '')
+    }
+  }, [open, credential.id, credential.region, credential.startUrl])
+
+  useEffect(() => {
     return () => {
-      if (pollTimerRef.current) clearTimeout(pollTimerRef.current)
+      stopPolling()
     }
   }, [])
 
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ['credentials'] })
 
   const handleClose = () => {
-    if (pollTimerRef.current) clearTimeout(pollTimerRef.current)
+    stopPolling()
     setStep('select')
     setSocialSession(null)
     setIdcSession(null)
@@ -163,7 +179,10 @@ export function ReloginDialog({ open, onOpenChange, credential }: ReloginDialogP
         window.open(resp.portalUrl, '_blank')
       }
       // 本地访问：本地回调服务器投递，自动轮询完成。远程访问靠下方手动粘贴回调 URL 完成。
-      if (!isRemote) scheduleSocialPoll(resp.sessionId)
+      if (!isRemote) {
+        stopPolling()
+        scheduleSocialPoll(resp.sessionId, pollGenRef.current)
+      }
     } catch (e) {
       loginWindow?.close()
       toast.error('发起登录失败：' + extractErrorMessage(e))
@@ -172,12 +191,14 @@ export function ReloginDialog({ open, onOpenChange, credential }: ReloginDialogP
     }
   }
 
-  const scheduleSocialPoll = (sessionId: string) => {
+  const scheduleSocialPoll = (sessionId: string, gen: number) => {
     pollTimerRef.current = setTimeout(async () => {
+      if (pollGenRef.current !== gen) return
       try {
         const result = await pollSocialRelogin(credential.id, sessionId)
+        if (pollGenRef.current !== gen) return
         if (result.status === 'pending') {
-          scheduleSocialPoll(sessionId)
+          scheduleSocialPoll(sessionId, gen)
         } else if (result.status === 'success') {
           setStep('done')
           invalidate()
@@ -188,8 +209,9 @@ export function ReloginDialog({ open, onOpenChange, credential }: ReloginDialogP
           setSocialSession(null)
         }
       } catch (e) {
+        if (pollGenRef.current !== gen) return
         toast.error('轮询失败：' + extractErrorMessage(e))
-        scheduleSocialPoll(sessionId)
+        scheduleSocialPoll(sessionId, gen)
       }
     }, POLL_INTERVAL_MS)
   }
@@ -250,7 +272,8 @@ export function ReloginDialog({ open, onOpenChange, credential }: ReloginDialogP
       })
       setIdcSession(resp)
       setStep('waiting')
-      scheduleIdcPoll(resp.sessionId, resp.pollInterval)
+      stopPolling()
+      scheduleIdcPoll(resp.sessionId, resp.pollInterval, pollGenRef.current)
     } catch (e) {
       toast.error('发起登录失败：' + extractErrorMessage(e))
     } finally {
@@ -258,12 +281,14 @@ export function ReloginDialog({ open, onOpenChange, credential }: ReloginDialogP
     }
   }
 
-  const scheduleIdcPoll = (sessionId: string, interval: number) => {
+  const scheduleIdcPoll = (sessionId: string, interval: number, gen: number) => {
     pollTimerRef.current = setTimeout(async () => {
+      if (pollGenRef.current !== gen) return
       try {
         const result = await pollIdcRelogin(credential.id, sessionId)
+        if (pollGenRef.current !== gen) return
         if (result.status === 'pending') {
-          scheduleIdcPoll(sessionId, interval)
+          scheduleIdcPoll(sessionId, interval, gen)
         } else if (result.status === 'success') {
           setStep('done')
           invalidate()
@@ -274,8 +299,9 @@ export function ReloginDialog({ open, onOpenChange, credential }: ReloginDialogP
           setIdcSession(null)
         }
       } catch (e) {
+        if (pollGenRef.current !== gen) return
         toast.error('轮询失败：' + extractErrorMessage(e))
-        scheduleIdcPoll(sessionId, interval)
+        scheduleIdcPoll(sessionId, interval, gen)
       }
     }, interval * 1000)
   }
@@ -344,7 +370,13 @@ export function ReloginDialog({ open, onOpenChange, credential }: ReloginDialogP
   const authMethod = credential.authMethod
 
   return (
-    <Dialog open={open} onOpenChange={handleClose}>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) handleClose()
+        else onOpenChange(true)
+      }}
+    >
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>重新登录 — {displayName}</DialogTitle>

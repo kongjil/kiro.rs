@@ -110,6 +110,13 @@ pub fn parse_frame(buffer: &[u8]) -> ParseResult<Option<(Frame, usize)>> {
     let total_length = total_length as usize;
     let header_length = header_length as usize;
 
+    // 在等待完整帧前尽早校验 header_length 合法性（防止伪造超大 header_length 触发溢出或无谓缓冲）
+    let headers_start = PRELUDE_SIZE;
+    let headers_end = headers_start
+        .checked_add(header_length)
+        .filter(|&end| end <= total_length - 4)
+        .ok_or_else(|| ParseError::HeaderParseFailed("头部长度超出消息边界".to_string()))?;
+
     // 检查是否有完整的消息
     if buffer.len() < total_length {
         return Ok(None);
@@ -133,16 +140,6 @@ pub fn parse_frame(buffer: &[u8]) -> ParseResult<Option<(Frame, usize)>> {
     }
 
     // 解析头部
-    let headers_start = PRELUDE_SIZE;
-    let headers_end = headers_start + header_length;
-
-    // 验证头部边界
-    if headers_end > total_length - 4 {
-        return Err(ParseError::HeaderParseFailed(
-            "头部长度超出消息边界".to_string(),
-        ));
-    }
-
     let headers = parse_headers(&buffer[headers_start..headers_end], header_length)?;
 
     // 提取 payload (去除最后4字节的 message_crc)
@@ -190,5 +187,19 @@ mod tests {
             result,
             Err(ParseError::PreludeCrcMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn test_frame_header_length_exceeds_total_length_fails_fast() {
+        // 仅提供 12 字节合法 prelude，但 header_length 超过 total_length - 16：
+        // 应立刻返回 HeaderParseFailed，而非返回 Ok(None) 等待完整帧。
+        let mut buffer = vec![0u8; PRELUDE_SIZE];
+        buffer[0..4].copy_from_slice(&128u32.to_be_bytes());
+        buffer[4..8].copy_from_slice(&120u32.to_be_bytes()); // 12 + 120 > 128 - 4
+        let prelude_crc = crc32(&buffer[0..8]);
+        buffer[8..12].copy_from_slice(&prelude_crc.to_be_bytes());
+
+        let result = parse_frame(&buffer);
+        assert!(matches!(result, Err(ParseError::HeaderParseFailed(_))));
     }
 }

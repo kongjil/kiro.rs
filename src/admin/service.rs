@@ -478,6 +478,8 @@ pub struct AdminService {
     proxy_pool: Arc<ProxyPoolManager>,
     /// 在线镜像更新运行时配置
     update_config: Mutex<RuntimeUpdateConfig>,
+    /// 串行化在线更新的拉取/应用/回退操作，防止并发覆盖 staged 文件或重复替换可执行文件
+    update_op_lock: tokio::sync::Mutex<()>,
     /// 凭据 metadata schema；设置页修改后即时生效。
     credential_metadata_schema: Mutex<serde_json::Value>,
     /// 最近一次"检查更新"结果（带 TTL，用于减少 GitHub API 调用）
@@ -630,16 +632,54 @@ fn parse_semver_core(value: &str) -> [u32; 3] {
 /// docker restart policy 接管重启"的方案。
 const BUILD_TYPE: &str = "binary";
 
-/// 暂存路径：下载到 `<exe>.staged`，原子替换前再 mv 到 `<exe>`。
 /// 暂存路径：下载到 `<exe>.staged-<version>`，原子替换前再 mv 到 `<exe>`。
 /// 文件名中带版本号，便于 apply 复用 pull 已下载的二进制（命中时跳过重新下载）。
-fn staged_binary_path(exe: &std::path::Path, version: &str) -> std::path::PathBuf {
+fn staged_binary_path(
+    exe: &std::path::Path,
+    version: &str,
+) -> Result<std::path::PathBuf, AdminServiceError> {
+    let clean = super::binary_update::sanitize_release_version(version)?;
     let mut s = exe.as_os_str().to_os_string();
-    s.push(format!(
-        ".staged-{}",
-        version.trim().trim_start_matches('v')
-    ));
-    std::path::PathBuf::from(s)
+    s.push(format!(".staged-{}", clean));
+    Ok(std::path::PathBuf::from(s))
+}
+
+/// 校验 Social 登录 `authEndpoint` 仅允许官方 Kiro HTTPS 认证域，阻断 OAuth 授权码外泄与 SSRF。
+fn validate_kiro_auth_endpoint(raw: &str) -> Result<String, AdminServiceError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok(social::KIRO_AUTH_ENDPOINT.to_string());
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| {
+        AdminServiceError::InvalidCredential("authEndpoint 不是有效的 HTTPS URL".to_string())
+    })?;
+    if parsed.scheme() != "https" {
+        return Err(AdminServiceError::InvalidCredential(
+            "authEndpoint 必须使用 https 协议".to_string(),
+        ));
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(AdminServiceError::InvalidCredential(
+            "authEndpoint 不允许包含认证信息、自定义端口、查询串或片段".to_string(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .map(|h| h.to_ascii_lowercase())
+        .unwrap_or_default();
+    let allowed = host == "auth.desktop.kiro.dev" || host.ends_with(".auth.desktop.kiro.dev");
+    if !allowed {
+        return Err(AdminServiceError::InvalidCredential(format!(
+            "authEndpoint 主机不受信任（仅允许 *.auth.desktop.kiro.dev）: {}",
+            host
+        )));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// 清理目标版本之外的所有 staged 文件，避免之前下载的旧版本残留干扰。
@@ -872,6 +912,7 @@ impl AdminService {
                 token_manager_tls_backend,
             )),
             update_config: Mutex::new(update_config),
+            update_op_lock: tokio::sync::Mutex::new(()),
             credential_metadata_schema: Mutex::new(credential_metadata_schema),
             update_check_cache: Mutex::new(None),
             idc_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -1294,77 +1335,80 @@ impl AdminService {
             filtered.sort_by_key(|credential| (priority_key(credential.priority, invert), credential.id));
         } else {
             filtered.sort_by(|a, b| {
-                let cmp = match sort_field {
-                    "priority" => a.priority.cmp(&b.priority),
-                    "successCount" | "success_count" => a.success_count.cmp(&b.success_count),
-                    "totalFailureCount" | "total_failure_count" => {
-                        a.total_failure_count.cmp(&b.total_failure_count)
-                    }
-                    "id" => a.id.cmp(&b.id),
-                    "name" => {
-                        let na = a
-                            .email
-                            .as_deref()
-                            .or(a.source_channel.as_deref())
-                            .unwrap_or("");
-                        let nb = b
-                            .email
-                            .as_deref()
-                            .or(b.source_channel.as_deref())
-                            .unwrap_or("");
-                        na.to_lowercase().cmp(&nb.to_lowercase())
-                    }
-                    "status" => {
-                        let rank = |c: &CredentialStatusItem| -> u8 {
-                            if c.disabled {
-                                3
-                            } else if c.throttled_remaining_secs.unwrap_or(0) > 0 {
-                                2
-                            } else if c.is_current {
-                                0
-                            } else {
-                                1
-                            }
-                        };
-                        rank(a).cmp(&rank(b))
-                    }
+                let ordered_cmp = match sort_field {
+                    // 缺失值（None）在升降序下均固定排在末尾，避免降序时把未使用/无余额凭据顶到首页
                     "lastUsedAt" | "last_used_at" => match (&a.last_used_at, &b.last_used_at) {
                         (None, None) => std::cmp::Ordering::Equal,
                         (None, Some(_)) => std::cmp::Ordering::Greater,
                         (Some(_), None) => std::cmp::Ordering::Less,
-                        (Some(ta), Some(tb)) => ta.cmp(tb),
+                        (Some(ta), Some(tb)) => {
+                            let cmp = ta.cmp(tb);
+                            if sort_dir_asc { cmp } else { cmp.reverse() }
+                        }
                     },
                     "createdAt" | "created_at" => match (&a.created_at, &b.created_at) {
                         (None, None) => std::cmp::Ordering::Equal,
                         (None, Some(_)) => std::cmp::Ordering::Greater,
                         (Some(_), None) => std::cmp::Ordering::Less,
-                        (Some(ta), Some(tb)) => ta.cmp(tb),
+                        (Some(ta), Some(tb)) => {
+                            let cmp = ta.cmp(tb);
+                            if sort_dir_asc { cmp } else { cmp.reverse() }
+                        }
                     },
                     "balance" => {
                         let rem_a = a.balance.as_ref().map(|b| b.remaining);
                         let rem_b = b.balance.as_ref().map(|b| b.remaining);
                         match (rem_a, rem_b) {
-                            (Some(ra), Some(rb)) => {
-                                ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
-                            }
-                            (Some(_), None) => std::cmp::Ordering::Less,
+                            (None, None) => std::cmp::Ordering::Equal,
                             (None, Some(_)) => std::cmp::Ordering::Greater,
-                            (None, None) => {
-                                let pct_a = a.balance.as_ref().map(|b| b.usage_percentage);
-                                let pct_b = b.balance.as_ref().map(|b| b.usage_percentage);
-                                match (pct_a, pct_b) {
-                                    (Some(pa), Some(pb)) => {
-                                        pb.partial_cmp(&pa).unwrap_or(std::cmp::Ordering::Equal)
-                                    }
-                                    _ => std::cmp::Ordering::Equal,
-                                }
+                            (Some(_), None) => std::cmp::Ordering::Less,
+                            (Some(ra), Some(rb)) => {
+                                let cmp = ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal);
+                                if sort_dir_asc { cmp } else { cmp.reverse() }
                             }
                         }
                     }
-                    _ => a.priority.cmp(&b.priority),
+                    _ => {
+                        let cmp = match sort_field {
+                            "priority" => a.priority.cmp(&b.priority),
+                            "successCount" | "success_count" => a.success_count.cmp(&b.success_count),
+                            "totalFailureCount" | "total_failure_count" => {
+                                a.total_failure_count.cmp(&b.total_failure_count)
+                            }
+                            "id" => a.id.cmp(&b.id),
+                            "name" => {
+                                let na = a
+                                    .email
+                                    .as_deref()
+                                    .or(a.source_channel.as_deref())
+                                    .unwrap_or("");
+                                let nb = b
+                                    .email
+                                    .as_deref()
+                                    .or(b.source_channel.as_deref())
+                                    .unwrap_or("");
+                                na.to_lowercase().cmp(&nb.to_lowercase())
+                            }
+                            "status" => {
+                                let rank = |c: &CredentialStatusItem| -> u8 {
+                                    if c.disabled {
+                                        3
+                                    } else if c.throttled_remaining_secs.unwrap_or(0) > 0 {
+                                        2
+                                    } else if c.is_current {
+                                        0
+                                    } else {
+                                        1
+                                    }
+                                };
+                                rank(a).cmp(&rank(b))
+                            }
+                            _ => a.priority.cmp(&b.priority),
+                        };
+                        if sort_dir_asc { cmp } else { cmp.reverse() }
+                    }
                 };
 
-                let ordered_cmp = if sort_dir_asc { cmp } else { cmp.reverse() };
                 if ordered_cmp == std::cmp::Ordering::Equal {
                     a.id.cmp(&b.id)
                 } else {
@@ -2899,7 +2943,12 @@ impl AdminService {
                     "accountCostCny 必须是非负有限数".to_string(),
                 ));
             }
-            let metadata_ref = metadata.get_or_insert_with(CredentialMetadata::default);
+            let metadata_ref = metadata.get_or_insert_with(|| {
+                self.token_manager
+                    .clone_credential(id)
+                    .map(|c| c.metadata)
+                    .unwrap_or_default()
+            });
             metadata_ref.extra.insert(
                 "_billing_account_cost_cny".to_string(),
                 serde_json::json!(value),
@@ -2911,7 +2960,12 @@ impl AdminService {
                     "costMultiplier 必须是非负有限数".to_string(),
                 ));
             }
-            let metadata_ref = metadata.get_or_insert_with(CredentialMetadata::default);
+            let metadata_ref = metadata.get_or_insert_with(|| {
+                self.token_manager
+                    .clone_credential(id)
+                    .map(|c| c.metadata)
+                    .unwrap_or_default()
+            });
             metadata_ref.extra.insert(
                 "_billing_cost_multiplier".to_string(),
                 serde_json::json!(value),
@@ -2963,8 +3017,10 @@ impl AdminService {
             .delete_credential(id)
             .map_err(|e| self.classify_delete_error(e, id))?;
 
-        // 清理已删除凭据的余额缓存
+        // 清理已删除凭据的余额缓存与退避/活跃状态，避免内存残留
         self.invalidate_balance_cache(id);
+        self.quota_exceeded_probe_backoff.lock().remove(&id);
+        self.enabled_balance_activity.lock().remove(&id);
 
         if let Some(trace_store) = &self.trace_store {
             trace_store.delete_for_credential(id);
@@ -3382,6 +3438,9 @@ impl AdminService {
     /// 不替换当前可执行文件，便于用户在正式应用前先确认下载成功。
     /// 下载产物保存到 `<exe>.staged-<version>`，下次 apply 命中同版本时复用。
     pub async fn pull_update_image(&self) -> Result<ImageUpdateResponse, AdminServiceError> {
+        let _guard = self.update_op_lock.try_lock().map_err(|_| {
+            AdminServiceError::InvalidCredential("已有更新操作正在进行，请稍后重试".to_string())
+        })?;
         let (proxy, token) = {
             let runtime = self.update_config.lock();
             (
@@ -3392,7 +3451,7 @@ impl AdminService {
         let exe = super::binary_update::current_executable()?;
 
         let version = self.resolve_target_version(false).await?;
-        let staged = staged_binary_path(&exe, &version);
+        let staged = staged_binary_path(&exe, &version)?;
 
         // 已经下载过同版本时直接复用，避免重复网络请求
         let reused = staged.exists();
@@ -3430,6 +3489,9 @@ impl AdminService {
     /// `restart: unless-stopped` 接管重启（对应前端「更新并重启」按钮）。
     /// 若 pull 已经把目标版本下载到 `<exe>.staged-<version>`，跳过重复下载。
     pub async fn apply_image_update(&self) -> Result<ImageUpdateResponse, AdminServiceError> {
+        let _guard = self.update_op_lock.try_lock().map_err(|_| {
+            AdminServiceError::InvalidCredential("已有更新操作正在进行，请稍后重试".to_string())
+        })?;
         let (proxy, token) = {
             let runtime = self.update_config.lock();
             (
@@ -3440,7 +3502,7 @@ impl AdminService {
         let exe = super::binary_update::current_executable()?;
 
         let version = self.resolve_target_version(true).await?;
-        let staged = staged_binary_path(&exe, &version);
+        let staged = staged_binary_path(&exe, &version)?;
 
         let reused = staged.exists();
         if !reused {
@@ -3493,6 +3555,9 @@ impl AdminService {
 
     /// 把可执行文件回退到 `<exe>.backup`，再重启进程。
     pub async fn rollback_image_update(&self) -> Result<ImageUpdateResponse, AdminServiceError> {
+        let _guard = self.update_op_lock.try_lock().map_err(|_| {
+            AdminServiceError::InvalidCredential("已有更新操作正在进行，请稍后重试".to_string())
+        })?;
         let previous_label = self
             .update_config
             .lock()
@@ -4540,7 +4605,7 @@ impl AdminService {
 
         match serde_json::to_string_pretty(&map) {
             Ok(json) => {
-                if let Err(e) = std::fs::write(path, json) {
+                if let Err(e) = crate::model::config::atomic_write_file(path, json.as_bytes()) {
                     tracing::warn!("保存余额缓存失败: {}", e);
                 }
             }
@@ -4882,43 +4947,59 @@ impl AdminService {
         }
         let mut used_urls: HashSet<String> = target_credentials.iter()
             .filter_map(|entry| entry.proxy_url.clone()).collect();
-        let mut summary = proxy_pool.quality_check_urls(Some(&used_urls)).await;
+        // 跨三阶段共享已观测的干净出口 IP 集合：后续仅检查新增备用/生成代理，不重复探测在用代理，同时严格保留跨阶段出口 IP 去重
+        let mut observed_ips: HashSet<String> = HashSet::new();
+        let mut summary = proxy_pool
+            .quality_check_urls_with_known_ips(Some(&used_urls), &mut observed_ips)
+            .await;
         let required_credentials = target_credentials.len();
         let required = required_credentials.max(proxy_pool.quality_config().precheck_min_ips);
         let mut clean = proxy_pool.clean_entries();
         clean.retain(|entry| entry.last_quality_checked_at.as_deref().is_some_and(|checked_at| checked_at >= run_started.as_str()));
         if proxy_pool.quality_config().auto_assign && clean.len() < required {
             // 先检查池中已有的备用链接，只有备用链接不足时才生成新的 sid。
-            let standby_urls = proxy_pool.candidate_urls(&used_urls, required - clean.len());
-            used_urls.extend(standby_urls);
-            let standby_summary = proxy_pool.quality_check_urls(Some(&used_urls)).await;
-            summary.checked += standby_summary.checked;
-            summary.clean += standby_summary.clean;
-            summary.dirty += standby_summary.dirty;
-            summary.errors += standby_summary.errors;
-            summary.disabled += standby_summary.disabled;
-            clean = proxy_pool.clean_entries();
-            clean.retain(|entry| entry.last_quality_checked_at.as_deref().is_some_and(|checked_at| checked_at >= run_started.as_str()));
+            let standby_urls: HashSet<String> = proxy_pool
+                .candidate_urls(&used_urls, required - clean.len())
+                .into_iter()
+                .collect();
+            if !standby_urls.is_empty() {
+                used_urls.extend(standby_urls.iter().cloned());
+                let standby_summary = proxy_pool
+                    .quality_check_urls_with_known_ips(Some(&standby_urls), &mut observed_ips)
+                    .await;
+                summary.checked += standby_summary.checked;
+                summary.clean += standby_summary.clean;
+                summary.dirty += standby_summary.dirty;
+                summary.errors += standby_summary.errors;
+                summary.disabled += standby_summary.disabled;
+                clean = proxy_pool.clean_entries();
+                clean.retain(|entry| entry.last_quality_checked_at.as_deref().is_some_and(|checked_at| checked_at >= run_started.as_str()));
+            }
         }
         if proxy_pool.quality_config().auto_assign && clean.len() < required {
             let needed = required - clean.len();
-            let before: HashSet<String> = proxy_pool.list().into_iter().map(|entry| entry.url).collect();
-            let generated = proxy_pool.generate_candidates(needed);
-            let generated_urls: HashSet<String> = proxy_pool.list().into_iter()
-                .filter(|entry| !before.contains(&entry.url))
-                .map(|entry| entry.url).collect();
-            used_urls.extend(generated_urls.iter().cloned());
-            let generated_summary = proxy_pool.quality_check_urls(Some(&used_urls)).await;
-            summary.checked += generated_summary.checked;
-            summary.clean += generated_summary.clean;
-            summary.dirty += generated_summary.dirty;
-            summary.errors += generated_summary.errors;
-            summary.disabled += generated_summary.disabled;
-            summary.generated = generated;
-            clean = proxy_pool.clean_entries();
-            clean.retain(|entry| entry.last_quality_checked_at.as_deref().is_some_and(|checked_at| checked_at >= run_started.as_str()));
+            let generated_urls: HashSet<String> = proxy_pool
+                .generate_candidates_urls(needed)
+                .into_iter()
+                .collect();
+            summary.generated = generated_urls.len();
+            if !generated_urls.is_empty() {
+                used_urls.extend(generated_urls.iter().cloned());
+                let generated_summary = proxy_pool
+                    .quality_check_urls_with_known_ips(Some(&generated_urls), &mut observed_ips)
+                    .await;
+                summary.checked += generated_summary.checked;
+                summary.clean += generated_summary.clean;
+                summary.dirty += generated_summary.dirty;
+                summary.errors += generated_summary.errors;
+                summary.disabled += generated_summary.disabled;
+                clean = proxy_pool.clean_entries();
+                clean.retain(|entry| entry.last_quality_checked_at.as_deref().is_some_and(|checked_at| checked_at >= run_started.as_str()));
+            }
         }
 
+        // 外部纯净度/IP 回显服务完全异常（零干净 IP、零脏 IP、全为检查错误）时，避免误清空所有账号现有代理导致直连暴露。
+        let total_check_outage = clean.is_empty() && summary.dirty == 0 && summary.errors > 0;
         let mut used_ips = HashSet::new();
         let mut assigned = 0;
         let mut clean_iter = clean.iter();
@@ -4935,7 +5016,7 @@ impl AdminService {
                     .find(|entry| entry.observed_ip.as_ref().is_some_and(|ip| !used_ips.contains(ip)))
             });
             let Some(selected) = selected else {
-                if credential.proxy_url.is_some() {
+                if credential.proxy_url.is_some() && !total_check_outage {
                     let _ = token_manager.update_credential(credential.id, None, Some(None), None, None, None, None, None, None);
                 }
                 continue;
@@ -5393,9 +5474,10 @@ impl AdminService {
             .map(ProxyConfig::new)
             .or(global_proxy);
 
-        let auth_endpoint = req
-            .auth_endpoint
-            .unwrap_or_else(|| social::KIRO_AUTH_ENDPOINT.to_string());
+        let auth_endpoint = match req.auth_endpoint.as_deref() {
+            Some(raw) => validate_kiro_auth_endpoint(raw)?,
+            None => social::KIRO_AUTH_ENDPOINT.to_string(),
+        };
 
         let (code_verifier, code_challenge) = social::generate_pkce();
         let state = uuid::Uuid::new_v4().to_string();
@@ -6199,8 +6281,23 @@ impl AdminService {
         let proxy = req
             .proxy_url
             .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
             .map(ProxyConfig::new)
-            .or(self.token_manager.proxy());
+            .or_else(|| {
+                existing_credential
+                    .proxy_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case("direct"))
+                    .map(|url| {
+                        let mut cfg = ProxyConfig::new(url);
+                        cfg.username = existing_credential.proxy_username.clone();
+                        cfg.password = existing_credential.proxy_password.clone();
+                        cfg
+                    })
+            })
+            .or_else(|| self.token_manager.proxy());
 
         // 未指定时沿用原凭据的接入点，避免重新登录悄悄换到 Builder ID
         let start_url = req
@@ -7855,5 +7952,149 @@ mod cache_metering_config_tests {
         assert_eq!(updated.access_token.as_deref(), Some("new-acc-1"));
         assert_eq!(updated.expires_at.as_deref(), Some("2099-06-01T00:00:00Z"));
         assert_eq!(updated.profile_arn.as_deref(), Some(arn.as_str()));
+    }
+
+    #[test]
+    fn update_credential_cost_only_preserves_existing_metadata() {
+        let meta: CredentialMetadata = serde_json::from_str(
+            r#"{"type":"boom","customTag":"vip","_billing_cost_multiplier":1.5}"#,
+        )
+        .unwrap();
+
+        let cred = KiroCredentials {
+            refresh_token: Some("r".repeat(120)),
+            metadata: meta,
+            ..KiroCredentials::default()
+        };
+        let manager = Arc::new(
+            MultiTokenManager::new(Config::default(), vec![cred], None, None, false).unwrap(),
+        );
+        let service = AdminService::new(manager, Vec::new());
+
+        let req: UpdateCredentialRequest =
+            serde_json::from_str(r#"{"accountCostCny": 88.5}"#).unwrap();
+        service.update_credential(1, req).unwrap();
+
+        let updated = service.token_manager.clone_credential(1).unwrap();
+        let serialized = serde_json::to_value(&updated.metadata).unwrap();
+        assert_eq!(serialized["type"], "boom");
+        assert_eq!(serialized["customTag"], "vip");
+        assert_eq!(serialized["_billing_cost_multiplier"], 1.5);
+        assert_eq!(serialized["_billing_account_cost_cny"], 88.5);
+    }
+
+    #[test]
+    fn validate_kiro_auth_endpoint_allows_official_and_blocks_ssrf() {
+        assert_eq!(
+            validate_kiro_auth_endpoint("https://prod.us-east-1.auth.desktop.kiro.dev/").unwrap(),
+            "https://prod.us-east-1.auth.desktop.kiro.dev"
+        );
+        assert_eq!(
+            validate_kiro_auth_endpoint("https://auth.desktop.kiro.dev").unwrap(),
+            "https://auth.desktop.kiro.dev"
+        );
+        for bad in [
+            "http://prod.us-east-1.auth.desktop.kiro.dev",
+            "https://evil.example.com",
+            "https://auth.desktop.kiro.dev.evil.com",
+            "https://user:pass@prod.us-east-1.auth.desktop.kiro.dev",
+            "https://prod.us-east-1.auth.desktop.kiro.dev:8443",
+            "https://prod.us-east-1.auth.desktop.kiro.dev?x=1",
+            "http://169.254.169.254/latest/meta-data",
+        ] {
+            assert!(
+                validate_kiro_auth_endpoint(bad).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn query_credentials_keeps_missing_values_last_in_desc_and_asc_sort() {
+        let c1 = KiroCredentials {
+            refresh_token: Some("a".repeat(120)),
+            created_at: None,
+            ..KiroCredentials::default()
+        };
+        let c2 = KiroCredentials {
+            refresh_token: Some("b".repeat(120)),
+            created_at: Some("2026-01-01T00:00:00Z".to_string()),
+            ..KiroCredentials::default()
+        };
+        let c3 = KiroCredentials {
+            refresh_token: Some("c".repeat(120)),
+            created_at: Some("2026-01-02T00:00:00Z".to_string()),
+            ..KiroCredentials::default()
+        };
+
+        let manager = Arc::new(
+            MultiTokenManager::new(Config::default(), vec![c1, c2, c3], None, None, false).unwrap(),
+        );
+        let service = AdminService::new(manager, Vec::new());
+
+        let now_ts = chrono::Utc::now().timestamp() as f64;
+        {
+            let mut cache = service.balance_cache.lock();
+            cache.insert(
+                2,
+                CachedBalance {
+                    cached_at: now_ts,
+                    valid_until: None,
+                    confirmed_quota_exceeded_episode: None,
+                    retired_quota_exceeded_episode: None,
+                    data: BalanceResponse {
+                        id: 2,
+                        subscription_title: Some("KIRO PRO".to_string()),
+                        current_usage: 100.0,
+                        usage_limit: 500.0,
+                        remaining: 400.0,
+                        usage_percentage: 20.0,
+                        next_reset_at: None,
+                        overage_capable: Some(false),
+                        overage_enabled: Some(false),
+                        overage_capability_raw: None,
+                    },
+                },
+            );
+            cache.insert(
+                3,
+                CachedBalance {
+                    cached_at: now_ts,
+                    valid_until: None,
+                    confirmed_quota_exceeded_episode: None,
+                    retired_quota_exceeded_episode: None,
+                    data: BalanceResponse {
+                        id: 3,
+                        subscription_title: Some("KIRO PRO".to_string()),
+                        current_usage: 50.0,
+                        usage_limit: 500.0,
+                        remaining: 450.0,
+                        usage_percentage: 10.0,
+                        next_reset_at: None,
+                        overage_capable: Some(false),
+                        overage_enabled: Some(false),
+                        overage_capability_raw: None,
+                    },
+                },
+            );
+        }
+
+        for field in ["createdAt", "balance"] {
+            let desc = service.get_credentials_paged(&CredentialsQuery {
+                sort_field: Some(field.to_string()),
+                sort_dir: Some("desc".to_string()),
+                ..Default::default()
+            });
+            let desc_ids: Vec<u64> = desc.credentials.iter().map(|c| c.id).collect();
+            assert_eq!(desc_ids, vec![3, 2, 1], "{field} desc must keep None last");
+
+            let asc = service.get_credentials_paged(&CredentialsQuery {
+                sort_field: Some(field.to_string()),
+                sort_dir: Some("asc".to_string()),
+                ..Default::default()
+            });
+            let asc_ids: Vec<u64> = asc.credentials.iter().map(|c| c.id).collect();
+            assert_eq!(asc_ids, vec![2, 3, 1], "{field} asc must keep None last");
+        }
     }
 }

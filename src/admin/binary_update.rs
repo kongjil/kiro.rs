@@ -76,21 +76,46 @@ fn platform_suffix() -> Result<&'static str, AdminServiceError> {
     Ok(suffix)
 }
 
-/// 期望的 release archive 文件名，例如 `kiro-rs-0.3.0-Linux-musl-x64.tar.gz`。
-fn archive_filename(version: &str) -> Result<String, AdminServiceError> {
+/// 校验并规整发布版本号（去掉前导 `v`），阻断路径穿越或 URL 注入字符。
+pub(super) fn sanitize_release_version(version: &str) -> Result<&str, AdminServiceError> {
     let v = version.trim().trim_start_matches('v');
     if v.is_empty() {
         return Err(AdminServiceError::InternalError(
             "版本号为空，无法定位 release 资产".to_string(),
         ));
     }
+    if v.len() > 64
+        || v.starts_with('.')
+        || v.starts_with('-')
+        || v.contains("..")
+        || !v
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err(AdminServiceError::InternalError(format!(
+            "版本号格式非法，已拒绝下载: {}",
+            version
+        )));
+    }
+    Ok(v)
+}
+
+/// 期望的 release archive 文件名，例如 `kiro-rs-0.3.0-Linux-musl-x64.tar.gz`。
+fn archive_filename(version: &str) -> Result<String, AdminServiceError> {
+    let v = sanitize_release_version(version)?;
     Ok(format!("kiro-rs-{}-{}", v, platform_suffix()?))
 }
 
-/// 下载并校验某个 release 版本的二进制压缩包，把内部的 `kiro-rs` 提取到 `dest`。
-///
-/// `proxy` 为 `Some` 时所有 HTTP 请求走该代理（与项目其它出站路径一致）。
-/// 下载并校验某个 release 版本的二进制压缩包，把内部的 `kiro-rs` 提取到 `dest`。
+/// RAII 临时目录守卫：无论函数正常返回还是中途出错都清理下载临时目录。
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// 下载并校验某个 release 版本的二进制压缩包，把内部的 `kiro-rs` 原子写入到 `dest`。
 ///
 /// `proxy` 为 `Some` 时所有 HTTP 请求走该代理（与项目其它出站路径一致）。
 /// `github_token` 不为空时给所有请求带上 `Authorization: Bearer <token>`，
@@ -101,11 +126,11 @@ pub async fn download_release_binary(
     github_token: Option<&str>,
     dest: &Path,
 ) -> Result<(), AdminServiceError> {
-    let archive = archive_filename(version)?;
+    let clean_version = sanitize_release_version(version)?;
+    let archive = archive_filename(clean_version)?;
     let base = format!(
         "https://github.com/{}/releases/download/v{}",
-        GITHUB_REPO,
-        version.trim().trim_start_matches('v')
+        GITHUB_REPO, clean_version
     );
     let archive_url = format!("{}/{}", base, archive);
     let checksums_url = format!("{}/SHA256SUMS.txt", base);
@@ -120,7 +145,7 @@ pub async fn download_release_binary(
         }
     });
 
-    // 下载到临时目录，确保失败时不会污染 exe 所在目录
+    // 下载到临时目录，确保失败时不会污染 exe 所在目录，且通过 Drop 自动清理
     let tmp_dir = std::env::temp_dir().join(format!(
         "kiro-rs-update-{}-{}",
         std::process::id(),
@@ -129,6 +154,7 @@ pub async fn download_release_binary(
     fs::create_dir_all(&tmp_dir).map_err(|e| {
         AdminServiceError::InternalError(format!("创建更新临时目录失败: {}", e))
     })?;
+    let _tmp_guard = TempDirGuard(tmp_dir.clone());
     let archive_path = tmp_dir.join(&archive);
 
     download_to_file(&client, &archive_url, token.as_deref(), &archive_path).await?;
@@ -148,14 +174,34 @@ pub async fn download_release_binary(
     extract_archive(&archive_path, &extract_dir)?;
 
     let extracted = locate_binary(&extract_dir)?;
-    // 复制到调用方指定的目标位置（通常是 exe 所在目录的临时文件，方便原子替换）
-    fs::copy(&extracted, dest).map_err(|e| {
-        AdminServiceError::InternalError(format!("拷贝新二进制失败: {}", e))
-    })?;
-    set_executable(dest)?;
+    // 先拷贝到同目录 `.part` 临时文件并设好权限，最后原子 rename 到 dest，
+    // 防止写入中断或并发场景下在 dest 留下半成品二进制被误当成已校验版本。
+    let mut part_os = dest.as_os_str().to_os_string();
+    part_os.push(format!(
+        ".part-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let part_path = PathBuf::from(part_os);
+    if let Err(e) = fs::copy(&extracted, &part_path) {
+        let _ = fs::remove_file(&part_path);
+        return Err(AdminServiceError::InternalError(format!(
+            "拷贝新二进制失败: {}",
+            e
+        )));
+    }
+    if let Err(e) = set_executable(&part_path) {
+        let _ = fs::remove_file(&part_path);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&part_path, dest) {
+        let _ = fs::remove_file(&part_path);
+        return Err(AdminServiceError::InternalError(format!(
+            "暂存新二进制失败: {}",
+            e
+        )));
+    }
 
-    // 清理临时目录（失败仅记录，不影响主流程）
-    let _ = fs::remove_dir_all(&tmp_dir);
     Ok(())
 }
 
@@ -191,7 +237,7 @@ async fn download_to_file(
     if let Some(t) = token {
         req = req.header("Authorization", format!("Bearer {}", t));
     }
-    let resp = req.send().await.map_err(|e| {
+    let mut resp = req.send().await.map_err(|e| {
         AdminServiceError::InternalError(format!("下载 {} 失败: {}", url, e))
     })?;
     if !resp.status().is_success() {
@@ -210,18 +256,46 @@ async fn download_to_file(
         }
     }
 
-    let bytes = resp.bytes().await.map_err(|e| {
-        AdminServiceError::InternalError(format!("读取下载内容失败: {}", e))
+    let file = fs::File::create(dest).map_err(|e| {
+        AdminServiceError::InternalError(format!("创建下载文件 {} 失败: {}", dest.display(), e))
     })?;
-    if bytes.len() as u64 > MAX_DOWNLOAD_BYTES {
-        return Err(AdminServiceError::InternalError(format!(
-            "实际下载体积 {} 字节超过上限",
-            bytes.len()
-        )));
+    let write_res: Result<(), AdminServiceError> = async {
+        let mut writer = std::io::BufWriter::new(file);
+        let mut written: u64 = 0;
+
+        while let Some(chunk) = resp.chunk().await.map_err(|e| {
+            AdminServiceError::InternalError(format!("读取下载内容失败: {}", e))
+        })? {
+            written = written.saturating_add(chunk.len() as u64);
+            if written > MAX_DOWNLOAD_BYTES {
+                return Err(AdminServiceError::InternalError(format!(
+                    "实际下载体积 {} 字节超过上限 {}",
+                    written, MAX_DOWNLOAD_BYTES
+                )));
+            }
+            writer.write_all(&chunk).map_err(|e| {
+                AdminServiceError::InternalError(format!(
+                    "写入下载文件 {} 失败: {}",
+                    dest.display(),
+                    e
+                ))
+            })?;
+        }
+
+        writer.flush().map_err(|e| {
+            AdminServiceError::InternalError(format!(
+                "刷新下载文件 {} 失败: {}",
+                dest.display(),
+                e
+            ))
+        })
     }
-    fs::write(dest, &bytes).map_err(|e| {
-        AdminServiceError::InternalError(format!("写入下载文件 {} 失败: {}", dest.display(), e))
-    })?;
+    .await;
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(dest);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -315,10 +389,10 @@ fn extract_archive(archive: &Path, dest: &Path) -> Result<(), AdminServiceError>
 }
 
 fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<(), AdminServiceError> {
-    let bytes = fs::read(archive).map_err(|e| {
-        AdminServiceError::InternalError(format!("读取归档 {} 失败: {}", archive.display(), e))
+    let file = fs::File::open(archive).map_err(|e| {
+        AdminServiceError::InternalError(format!("打开归档 {} 失败: {}", archive.display(), e))
     })?;
-    let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
+    let gz = flate2::read::GzDecoder::new(std::io::BufReader::new(file));
     let mut tar = tar::Archive::new(gz);
     tar.unpack(dest).map_err(|e| {
         AdminServiceError::InternalError(format!("解压 tar.gz 失败: {}", e))

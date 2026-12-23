@@ -128,13 +128,15 @@ impl Headers {
 /// # Returns
 /// 解析后的 Headers 结构
 pub fn parse_headers(data: &[u8], header_length: usize) -> ParseResult<Headers> {
-    // 验证数据长度是否足够
+    // 验证数据长度是否足够，并将解析视图严格限制在 header_length 字节以内，
+    // 避免调用方传入更长切片时越界读入后续 payload 字节。
     if data.len() < header_length {
         return Err(ParseError::Incomplete {
             needed: header_length,
             available: data.len(),
         });
     }
+    let data = &data[..header_length];
 
     let mut headers = Headers::new();
     let mut offset = 0;
@@ -313,5 +315,15 @@ mod tests {
         let data = [1u8, b'x', 7, 0, 2, b'a', b'b'];
         let headers = parse_headers(&data, data.len()).unwrap();
         assert_eq!(headers.get_string("x"), Some("ab"));
+    }
+
+    #[test]
+    fn test_parse_headers_clamps_to_header_length() {
+        // header_length=5 覆盖不到 2 字节值 "ab"，即便底层切片更长也必须报 Incomplete 而不是越界吃掉后面字节
+        let data = [1u8, b'x', 7, 0, 2, b'a', b'b', b'c', b'd'];
+        assert!(matches!(
+            parse_headers(&data, 5),
+            Err(ParseError::Incomplete { .. })
+        ));
     }
 }

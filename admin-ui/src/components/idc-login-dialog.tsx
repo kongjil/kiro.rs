@@ -38,18 +38,27 @@ export function IdcLoginDialog({ open, onOpenChange, onSuccess, mode = 'builder-
   const [session, setSession] = useState<StartIdcLoginResponse | null>(null)
   const [credentialId, setCredentialId] = useState<number | null>(null)
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pollGenRef = useRef(0)
+
+  const stopPolling = () => {
+    pollGenRef.current += 1
+    if (pollTimerRef.current) {
+      clearTimeout(pollTimerRef.current)
+      pollTimerRef.current = null
+    }
+  }
 
   // 清理轮询定时器
   useEffect(() => {
     return () => {
-      if (pollTimerRef.current) clearTimeout(pollTimerRef.current)
+      stopPolling()
     }
   }, [])
 
   // 对话框关闭时重置状态
   const handleOpenChange = (v: boolean) => {
     if (!v) {
-      if (pollTimerRef.current) clearTimeout(pollTimerRef.current)
+      stopPolling()
       setStep('form')
       setSession(null)
       setCredentialId(null)
@@ -93,7 +102,8 @@ export function IdcLoginDialog({ open, onOpenChange, onSuccess, mode = 'builder-
       if (incognito) {
         await copyVerificationUrl(resp)
       }
-      schedulePoll(resp.sessionId, resp.pollInterval)
+      stopPolling()
+      schedulePoll(resp.sessionId, resp.pollInterval, pollGenRef.current)
     } catch (e) {
       toast.error('发起登录失败：' + extractErrorMessage(e))
     } finally {
@@ -101,12 +111,14 @@ export function IdcLoginDialog({ open, onOpenChange, onSuccess, mode = 'builder-
     }
   }
 
-  const schedulePoll = (sessionId: string, interval: number) => {
+  const schedulePoll = (sessionId: string, interval: number, gen: number) => {
     pollTimerRef.current = setTimeout(async () => {
+      if (pollGenRef.current !== gen) return
       try {
         const result = await pollIdcLogin(sessionId)
+        if (pollGenRef.current !== gen) return
         if (result.status === 'pending') {
-          schedulePoll(sessionId, interval)
+          schedulePoll(sessionId, interval, gen)
         } else if (result.status === 'success') {
           setCredentialId(result.credentialId)
           setStep('done')
@@ -118,8 +130,9 @@ export function IdcLoginDialog({ open, onOpenChange, onSuccess, mode = 'builder-
           setSession(null)
         }
       } catch (e) {
+        if (pollGenRef.current !== gen) return
         toast.error('轮询状态失败：' + extractErrorMessage(e))
-        schedulePoll(sessionId, interval)
+        schedulePoll(sessionId, interval, gen)
       }
     }, interval * 1000)
   }

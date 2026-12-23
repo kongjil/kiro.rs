@@ -41,9 +41,7 @@ use super::billing::{BillingOutcome, BillingPolicy};
 use super::cache_metering::{CacheCreationTtl, CacheUsage, SharedCacheMeter};
 #[cfg(test)]
 use super::converter::convert_request_with_mode;
-use super::converter::{
-    convert_request_with_shield, convert_request_with_shield_and_polarity, get_context_window_size,
-};
+use super::converter::{convert_request_with_shield_and_polarity, get_context_window_size};
 use super::handlers::{
     RequestTracer, TraceUsage, UsageRecordHook, UsageSource, last_attempt_outcome,
     map_provider_error,
@@ -439,11 +437,15 @@ async fn decode_round(
     let mut refusal_info: Option<crate::kiro::model::events::Refusal> = None;
     let mut native_stop_reason: Option<String> = None;
     let mut context_window_full = false;
+    let mut received_data = false;
     let mut stream_error = None;
 
     'read: while let Some(chunk) = body_stream.next().await {
         let chunk = match chunk {
             Ok(c) => {
+                if !c.is_empty() {
+                    received_data = true;
+                }
                 tracer.mark_first_token();
                 c
             }
@@ -545,6 +547,14 @@ async fn decode_round(
                 }
                 _ => {}
             }
+        }
+    }
+
+    if stream_error.is_none() {
+        if !received_data {
+            stream_error = Some("upstream returned an empty event stream".to_string());
+        } else if decoder.has_pending_data() {
+            stream_error = Some("upstream ended with an incomplete event frame".to_string());
         }
     }
 
@@ -655,7 +665,6 @@ async fn run_round(
     polarity_already_applied: bool,
     first_hop_ready: &mut Option<tokio::sync::oneshot::Sender<Result<(), Response>>>,
 ) -> Result<(RoundOutcome, u64, EffectiveIdentityShield), RoundFailure> {
-    let _ = convert_request_with_shield;
     let conversion = match convert_request_with_shield_and_polarity(
         payload,
         tool_compatibility_mode,
@@ -1436,11 +1445,13 @@ impl WebSearchSseEmitter {
         .await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn finish(
         &mut self,
         content: Vec<Value>,
         stop_reason: &str,
         stop_sequence: Option<&str>,
+        stop_details: Option<Value>,
         token_usage: TokenUsage,
         thinking: &str,
         metering: Option<&MeteringEvent>,
@@ -1484,12 +1495,16 @@ impl WebSearchSseEmitter {
             usage["credit_unit"] = json!(metering.unit);
             usage["credit_unit_plural"] = json!(metering.unit_plural);
         }
+        let mut delta = json!({
+            "stop_reason": stop_reason,
+            "stop_sequence": stop_sequence,
+        });
+        if let Some(details) = stop_details {
+            delta["stop_details"] = details;
+        }
         let mut message_delta = json!({
             "type": "message_delta",
-            "delta": {
-                "stop_reason": stop_reason,
-                "stop_sequence": stop_sequence,
-            },
+            "delta": delta,
             "usage": usage
         });
         if !reasoning_attached_to_content && !thinking.is_empty() {
@@ -1597,7 +1612,7 @@ fn render_channel_sse(initial_event: SseEvent, receiver: mpsc::Receiver<Bytes>) 
                 }),
                 _ = keepalive.tick() => Some((
                     Ok::<Bytes, Infallible>(Bytes::from(
-                        "event: ping\ndata: {\"type\":\"ping\"}\n\n",
+                        "event: ping\ndata: {\"type\": \"ping\"}\n\n",
                     )),
                     (receiver, keepalive),
                 )),
@@ -2204,6 +2219,18 @@ async fn run_web_search_loop_inner(
             &round.invoke_tool_schemas,
             &round.tool_name_map,
         );
+        // 剥离首个可见 text 块开头可能由上游模型回声的 `<system-reminder>...</system-reminder>`
+        for block in content.iter_mut() {
+            if block.get("type").and_then(Value::as_str) == Some("text") {
+                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                    let cleaned = super::echo_guard::strip_leading_system_reminders(text);
+                    if matches!(cleaned, std::borrow::Cow::Owned(_)) {
+                        block["text"] = json!(cleaned.as_ref());
+                    }
+                }
+                break;
+            }
+        }
         // 替换可见 text 内容块；若为严格身份探针轮，同步净化客户端 tool_use.input（搜索结果绝不触碰）
         if response_shield.is_enabled() {
             let strict_probe = response_shield.is_strict_probe();
@@ -2295,12 +2322,17 @@ async fn run_web_search_loop_inner(
         tracer.set_stop_reason(&stop_reason);
         settlement.finish("success", "success", None, None);
 
+        let stop_details = round
+            .refusal_info
+            .as_ref()
+            .and_then(crate::kiro::model::events::MetadataEvent::anthropic_stop_details);
         return if let Some(emitter) = emitter.as_deref_mut() {
             emitter
                 .finish(
                     content,
                     &stop_reason,
                     matched_stop_sequence.as_deref(),
+                    stop_details,
                     client_final_usage,
                     &all_thinking,
                     final_metering.as_ref(),
@@ -2309,11 +2341,12 @@ async fn run_web_search_loop_inner(
                 .await;
             StatusCode::OK.into_response()
         } else {
-            render_json_with_stop_sequence(
+            render_json_with_stop_sequence_and_details(
                 &payload.model,
                 content,
                 &stop_reason,
                 matched_stop_sequence.as_deref(),
+                stop_details,
                 client_final_usage,
                 &all_thinking,
                 final_metering.as_ref(),
@@ -2367,11 +2400,37 @@ pub(crate) fn render_json(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_json_with_stop_sequence(
     model: &str,
     content: Vec<Value>,
     stop_reason: &str,
     stop_sequence: Option<&str>,
+    token_usage: TokenUsage,
+    thinking: &str,
+    metering: Option<&MeteringEvent>,
+    creation_ttl: CacheCreationTtl,
+) -> Response {
+    render_json_with_stop_sequence_and_details(
+        model,
+        content,
+        stop_reason,
+        stop_sequence,
+        None,
+        token_usage,
+        thinking,
+        metering,
+        creation_ttl,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_json_with_stop_sequence_and_details(
+    model: &str,
+    content: Vec<Value>,
+    stop_reason: &str,
+    stop_sequence: Option<&str>,
+    stop_details: Option<Value>,
     token_usage: TokenUsage,
     thinking: &str,
     metering: Option<&MeteringEvent>,
@@ -2409,6 +2468,9 @@ pub(crate) fn render_json_with_stop_sequence(
         "stop_sequence": stop_sequence,
         "usage": usage
     });
+    if let Some(details) = stop_details {
+        body["stop_details"] = details;
+    }
     if !thinking.is_empty() {
         body["kiro_thinking"] = json!(thinking);
     }
@@ -2716,6 +2778,7 @@ mod tests {
                     }),
                 ],
                 "tool_use",
+                None,
                 None,
                 TokenUsage {
                     uncached_input_tokens: 3,
@@ -4668,5 +4731,140 @@ mod tests {
         assert_eq!(tracker.search_max_uses, Some(7));
         assert_eq!(tracker.fetch_policy.max_uses, Some(2));
         assert_eq!(tracker.max_rounds, 7);
+    }
+
+    #[tokio::test]
+    async fn render_json_and_sse_forward_refusal_stop_details() {
+        let stop_details = json!({
+            "type": "refusal",
+            "category": "cyber",
+            "explanation": "blocked by policy"
+        });
+        let resp = render_json_with_stop_sequence_and_details(
+            "claude-opus-4-7",
+            vec![json!({"type": "text", "text": ""})],
+            "refusal",
+            None,
+            Some(stop_details.clone()),
+            token_usage(10, 0),
+            "",
+            None,
+            Default::default(),
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["stop_reason"], json!("refusal"));
+        assert_eq!(body["stop_details"], stop_details);
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut emitter = WebSearchSseEmitter::new(tx);
+        emitter
+            .finish(
+                vec![json!({"type": "text", "text": ""})],
+                "refusal",
+                None,
+                Some(stop_details.clone()),
+                token_usage(10, 0),
+                "",
+                None,
+                Default::default(),
+            )
+            .await;
+        let events = drain_sse(&mut rx);
+        let delta = events
+            .iter()
+            .find(|(ev, _)| ev == "message_delta")
+            .expect("must emit message_delta");
+        assert_eq!(delta.1["delta"]["stop_reason"], json!("refusal"));
+        assert_eq!(delta.1["delta"]["stop_details"], stop_details);
+    }
+
+    #[tokio::test]
+    async fn decode_round_rejects_empty_and_truncated_streams() {
+        use axum::{Router, routing::post};
+
+        let app = Router::new()
+            .route("/empty", post(|| async { (StatusCode::OK, Bytes::new()) }))
+            .route(
+                "/truncated",
+                post(|| async { (StatusCode::OK, Bytes::from_static(&[0x00, 0x00, 0x00, 0x20])) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let app_state = super::super::middleware::AppState::new(
+            false,
+            ToolCompatibilityMode::Raw,
+        );
+        let tracer = Arc::new(RequestTracer::new(
+            &app_state,
+            super::super::handlers::RequestTraceOptions {
+                key_ctx: super::super::middleware::KeyContext {
+                    key_id: 0,
+                    group: None,
+                    key_source: crate::admin::trace_db::TraceKeySource::ClientKey,
+                    client_ip: None,
+                    billing_policy: Default::default(),
+                    hide_credit_fields: false,
+                    polarity_already_applied: false,
+                },
+                model: "claude-sonnet-4-6".into(),
+                is_stream: false,
+                started_at: std::time::Instant::now(),
+            },
+        ));
+        let tool_name_map = std::collections::HashMap::new();
+
+        let resp_empty = client
+            .post(format!("http://{addr}/empty"))
+            .send()
+            .await
+            .unwrap();
+        let empty_round = decode_round(
+            resp_empty,
+            crate::kiro::parser::decoder::StreamWireFormat::BinaryEventStream,
+            None,
+            "claude-sonnet-4-6",
+            &tool_name_map,
+            &tracer,
+        )
+        .await;
+        assert!(
+            empty_round
+                .stream_error
+                .as_deref()
+                .is_some_and(|e| e.contains("empty event stream")),
+            "expected empty stream error, got {:?}",
+            empty_round.stream_error
+        );
+
+        let resp_trunc = client
+            .post(format!("http://{addr}/truncated"))
+            .send()
+            .await
+            .unwrap();
+        let trunc_round = decode_round(
+            resp_trunc,
+            crate::kiro::parser::decoder::StreamWireFormat::BinaryEventStream,
+            None,
+            "claude-sonnet-4-6",
+            &tool_name_map,
+            &tracer,
+        )
+        .await;
+        assert!(
+            trunc_round
+                .stream_error
+                .as_deref()
+                .is_some_and(|e| e.contains("incomplete event frame")),
+            "expected truncated frame error, got {:?}",
+            trunc_round.stream_error
+        );
     }
 }

@@ -36,9 +36,7 @@ use uuid::Uuid;
 use super::billing::BillingOutcome;
 #[cfg(test)]
 use super::converter::convert_request_with_mode;
-use super::converter::{
-    convert_request_with_shield, convert_request_with_shield_and_polarity, get_context_window_size,
-};
+use super::converter::{convert_request_with_shield_and_polarity, get_context_window_size};
 use super::identity_shield::EffectiveIdentityShield;
 use super::middleware::{AppState, KeyContext};
 use super::stream::{SseEvent, StreamContext};
@@ -298,15 +296,15 @@ impl TraceUsage {
     }
 }
 
-struct RequestTraceOptions {
-    key_ctx: KeyContext,
-    model: String,
-    is_stream: bool,
-    started_at: Instant,
+pub(super) struct RequestTraceOptions {
+    pub(super) key_ctx: KeyContext,
+    pub(super) model: String,
+    pub(super) is_stream: bool,
+    pub(super) started_at: Instant,
 }
 
 impl RequestTracer {
-    fn new(state: &AppState, options: RequestTraceOptions) -> Self {
+    pub(super) fn new(state: &AppState, options: RequestTraceOptions) -> Self {
         Self {
             store: state.trace_store.clone(),
             trace_id: Uuid::new_v4().to_string(),
@@ -1270,7 +1268,8 @@ struct RefusalFallbackPlan {
     conversation_id: String,
     payload: MessagesRequest,
     tool_compatibility_mode: crate::model::config::ToolCompatibilityMode,
-    identity_shield: EffectiveIdentityShield,
+    base_identity_shield: EffectiveIdentityShield,
+    polarity_already_applied: bool,
 }
 
 struct PreparedFallbackRequest {
@@ -1279,15 +1278,18 @@ struct PreparedFallbackRequest {
     known_tool_names: std::collections::HashSet<String>,
     invoke_tool_schemas: super::stream::InvokeToolSchemas,
     upstream_thinking: String,
+    effective_shield: EffectiveIdentityShield,
+    injected_input_tokens_delta: i32,
 }
 
 impl RefusalFallbackPlan {
     fn prepare(&mut self) -> Result<PreparedFallbackRequest, String> {
         self.payload.model = self.target_model.clone();
-        let conversion = convert_request_with_shield(
+        let conversion = convert_request_with_shield_and_polarity(
             &self.payload,
             self.tool_compatibility_mode,
-            &self.identity_shield,
+            &self.base_identity_shield,
+            self.polarity_already_applied,
         )
         .map_err(|e| format!("回退模型转换请求失败: {e}"))?;
         let invoke_tool_schemas = super::stream::invoke_tool_schemas_from_state(
@@ -1308,6 +1310,8 @@ impl RefusalFallbackPlan {
             known_tool_names: conversion.known_tool_names,
             invoke_tool_schemas,
             upstream_thinking,
+            effective_shield: conversion.effective_shield,
+            injected_input_tokens_delta: conversion.injected_input_tokens_delta,
         })
     }
 }
@@ -1666,6 +1670,7 @@ pub(super) async fn post_messages_with_native_reasoning(
     let tool_name_map = conversion_result.tool_name_map;
     let known_tool_names = conversion_result.known_tool_names;
     let injected_input_tokens_delta = conversion_result.injected_input_tokens_delta;
+    let base_identity_shield = identity_shield;
     let identity_shield = conversion_result.effective_shield;
 
     // CacheMeter：根据 cache_control 断点查 / 写中转层提示词缓存。
@@ -1716,7 +1721,8 @@ pub(super) async fn post_messages_with_native_reasoning(
             conversation_id,
             payload: payload.clone(),
             tool_compatibility_mode: state.tool_compatibility_mode,
-            identity_shield: identity_shield.clone(),
+            base_identity_shield: base_identity_shield.clone(),
+            polarity_already_applied: key_ctx.polarity_already_applied,
         }),
         RefusalFallbackResolution::None => None,
     };
@@ -1726,7 +1732,8 @@ pub(super) async fn post_messages_with_native_reasoning(
         payload,
         state.tool_compatibility_mode,
         key_ctx.group.clone(),
-        identity_shield.clone(),
+        base_identity_shield,
+        key_ctx.polarity_already_applied,
     ));
 
     if is_stream {
@@ -1953,6 +1960,7 @@ fn create_sse_stream(
         settlement,
         sent_bytes: 0,
         attempt_bytes: 0,
+        has_truncation_retried: false,
         retry,
         permit,
         provider,
@@ -2018,6 +2026,8 @@ struct LiveStream {
     sent_bytes: u64,
     /// 当前这次上游响应收到的字节数
     attempt_bytes: u64,
+    /// 是否已实际发起过截断续写（不可与拒答自动回退混淆）
+    has_truncation_retried: bool,
     retry: Option<TruncationRetry>,
     /// 当前上游响应占用的账号并发位；回退或续写时换成新响应的，流结束随 LiveStream 一起释放。
     permit: Option<crate::kiro::concurrency::SharedPermit>,
@@ -2092,7 +2102,6 @@ impl LiveStream {
     }
 
     async fn on_end(&mut self) -> Vec<Result<Bytes, Infallible>> {
-        let retried = self.sent_bytes > self.attempt_bytes;
         if self.attempt_bytes == 0 || self.decoder.has_pending_data() {
             let (error, reason) = if self.attempt_bytes == 0 {
                 (
@@ -2105,7 +2114,7 @@ impl LiveStream {
                     "upstream ended with an incomplete event frame",
                 )
             };
-            if !retried {
+            if !self.has_truncation_retried {
                 return self.interrupt(Vec::new(), &StreamFailure::interrupted(reason), error);
             }
             // 续写请求异常结束：之前的内容已完整发出，按 max_tokens 收尾，
@@ -2128,8 +2137,9 @@ impl LiveStream {
                             refusal = %refusal_text,
                             "流式请求命中内容过滤拒答（未输出可见正文），自动回退至目标模型"
                         );
-                        // 先归还当前账号并发位，避免回退调用因单账号并发为 1 自锁等待
+                        // 先归还当前账号并发位与在途计数，避免回退调用因单账号并发为 1 自锁等待
                         self.permit = None;
+                        self.settlement._in_flight = None;
                         match self
                             .provider
                             .call_api_stream(
@@ -2162,6 +2172,8 @@ impl LiveStream {
                                     prepared.tool_name_map,
                                     prepared.known_tool_names,
                                     prepared.invoke_tool_schemas,
+                                    prepared.effective_shield,
+                                    prepared.injected_input_tokens_delta,
                                 );
                                 let close_events = self.settlement.hold_if_structured(close_events);
                                 self.body_stream = fb_call.response.bytes_stream().boxed();
@@ -2199,8 +2211,9 @@ impl LiveStream {
         if let Some(truncated) = self.ctx.truncated_tool_call() {
             if let Some(retry) = self.retry.as_mut() {
                 let partial_text = self.ctx.attempt_text().to_string();
-                // 上一次上游响应已读完：先归还并发位，否则续写请求可能等不到自己占着的位
+                // 上一次上游响应已读完：先归还并发位与在途计数，否则续写请求可能等不到自己占着的位
                 self.permit = None;
+                self.settlement._in_flight = None;
                 if let Some(call) = retry
                     .resume(
                         &truncated,
@@ -2213,6 +2226,7 @@ impl LiveStream {
                     self.decoder.finish_cost(true).await;
                     self.mark_first_content(&events);
                     self.ctx.prepare_for_retry();
+                    self.has_truncation_retried = true;
                     self.settlement.credential_id = call.credential_id;
                     self.settlement._in_flight = call._in_flight;
                     self.settlement.update(&self.ctx, self.sent_bytes);
@@ -2500,22 +2514,16 @@ async fn handle_non_stream_request(
         group.clone(),
         retry,
         refusal_fallback,
-        &identity_shield,
+        identity_shield,
         injected_input_tokens_delta,
+        Some(NonStreamPostProcess {
+            stop_sequences: stop_sequences.as_deref(),
+            structured_schema: structured_schema.as_ref(),
+        }),
     )
     .await
     {
-        Ok((mut response_body, credential_id, reclaim_name_map, effective_invoke_schemas, effective_model)) => {
-            // 先按 H2 捞回末尾 <invoke> 工具块，避免响应词句替换触碰工具参数（如 .kiro/...）
-            reclaim_trailing_invoke_text(&mut response_body, &effective_invoke_schemas, &reclaim_name_map);
-            strip_echoed_system_reminders_in_message_json(&mut response_body);
-            apply_identity_shield_to_message_json(&mut response_body, &identity_shield);
-            if apply_stop_sequences_to_message_json(&mut response_body, stop_sequences.as_deref()) {
-                tracer.set_stop_reason("stop_sequence");
-            }
-            if let Some(schema) = &structured_schema {
-                rewrite_message_json(&mut response_body, schema, &effective_model);
-            }
+        Ok((response_body, credential_id)) => {
             ((StatusCode::OK, Json(response_body)).into_response(), Some(credential_id))
         }
         Err(NonStreamExecutionError::Provider(error)) => (map_provider_error(error), None),
@@ -3062,6 +3070,11 @@ async fn read_non_stream_attempt(
     Ok(attempt)
 }
 
+struct NonStreamPostProcess<'a> {
+    stop_sequences: Option<&'a [String]>,
+    structured_schema: Option<&'a serde_json::Value>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_non_stream_request(
     provider: std::sync::Arc<crate::kiro::provider::KiroProvider>,
@@ -3092,11 +3105,11 @@ pub(crate) async fn execute_non_stream_request(
         group,
         retry,
         None,
-        &EffectiveIdentityShield::disabled(),
+        EffectiveIdentityShield::disabled(),
         0,
+        None,
     )
     .await
-    .map(|(body, cred_id, _, _, _)| (body, cred_id))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3115,22 +3128,16 @@ async fn execute_non_stream_request_inner(
     group: Option<String>,
     mut retry: Option<TruncationRetry>,
     mut refusal_fallback: Option<RefusalFallbackPlan>,
-    identity_shield: &EffectiveIdentityShield,
-    injected_input_tokens_delta: i32,
-) -> Result<
-    (
-        serde_json::Value,
-        u64,
-        std::collections::HashMap<String, String>,
-        super::stream::InvokeToolSchemas,
-        String,
-    ),
-    NonStreamExecutionError,
-> {
+    initial_identity_shield: EffectiveIdentityShield,
+    initial_injected_input_tokens_delta: i32,
+    post_process: Option<NonStreamPostProcess<'_>>,
+) -> Result<(serde_json::Value, u64), NonStreamExecutionError> {
     let mut current_body = initial_request_body.to_string();
     let mut current_model = initial_model.to_string();
     let mut current_tool_name_map = initial_tool_name_map;
     let mut current_invoke_tool_schemas = initial_invoke_tool_schemas;
+    let mut current_identity_shield = initial_identity_shield;
+    let mut current_injected_input_tokens_delta = initial_injected_input_tokens_delta;
     let mut accumulated_credits: f64 = 0.0;
 
     loop {
@@ -3187,9 +3194,12 @@ async fn execute_non_stream_request_inner(
         };
         result.credits += accumulated_credits;
 
-        // 非流式路径尚未向客户端发送任何字节：若命中允许回退的 CONTENT_FILTERED 且未产出可见正文/工具，
-        // 自动切换目标模型重跑一次。
-        if result.refused() && result.text.trim().is_empty() && !result.has_tool_use {
+        // 非流式路径尚未向客户端发送任何字节：若命中允许回退的 CONTENT_FILTERED 且未产出可见正文/工具
+        //（含仅有 `<thinking>` 标签块而无可见正文的场景，与流式 can_refusal_fallback 口径一致），自动切换目标模型重跑一次。
+        if result.refused()
+            && result.visible_text(thinking_enabled).trim().is_empty()
+            && !result.has_tool_use
+        {
             let category = result
                 .refusal_info
                 .as_ref()
@@ -3228,6 +3238,9 @@ async fn execute_non_stream_request_inner(
                             current_model = plan.target_model;
                             current_tool_name_map = prepared.tool_name_map;
                             current_invoke_tool_schemas = prepared.invoke_tool_schemas;
+                            current_identity_shield = prepared.effective_shield;
+                            current_injected_input_tokens_delta =
+                                prepared.injected_input_tokens_delta;
                             continue;
                         }
                         Err(err) => {
@@ -3393,7 +3406,7 @@ async fn execute_non_stream_request_inner(
             text_content,
             completed_native_thinking_segments,
             native_redacted_thinking,
-            identity_shield,
+            &current_identity_shield,
             true,
         );
         let (returned_thinking_mode, returned_thinking_chars) = {
@@ -3479,7 +3492,7 @@ async fn execute_non_stream_request_inner(
                 billed.uncached_input_tokens,
                 billed.cache_read_input_tokens,
                 billed.cache_write_input_tokens,
-                injected_input_tokens_delta,
+                current_injected_input_tokens_delta,
                 input_tokens,
             );
 
@@ -3524,9 +3537,29 @@ async fn execute_non_stream_request_inner(
             }
         }
 
+        if let Some(post) = post_process {
+            // 在 tracer.finalize() 之前执行响应后处理，确保 `<invoke>` 捞回产生的 `tool_use` 与
+            // `stop_sequences` 命中的 `stop_sequence` 能真实写入 trace 的 stop_reason。
+            reclaim_trailing_invoke_text(
+                &mut response_body,
+                &current_invoke_tool_schemas,
+                &current_tool_name_map,
+            );
+            strip_echoed_system_reminders_in_message_json(&mut response_body);
+            apply_identity_shield_to_message_json(&mut response_body, &current_identity_shield);
+            apply_stop_sequences_to_message_json(&mut response_body, post.stop_sequences);
+            if let Some(schema) = post.structured_schema {
+                rewrite_message_json(&mut response_body, schema, &current_model);
+            }
+        }
+        let final_stop_reason = response_body
+            .get("stop_reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&stop_reason);
+
         hook.record_outcome(credential_id, &outcome, "success");
         tracer.set_returned_thinking(returned_thinking_mode, returned_thinking_chars);
-        tracer.set_stop_reason(&stop_reason);
+        tracer.set_stop_reason(final_stop_reason);
         tracer.finalize(
             "success",
             None,
@@ -3537,13 +3570,7 @@ async fn execute_non_stream_request_inner(
                 UsageSource::resolve(provider_token_usage.is_some(), &cache_usage),
             ),
         );
-        return Ok((
-            response_body,
-            credential_id,
-            current_tool_name_map,
-            current_invoke_tool_schemas,
-            current_model,
-        ));
+        return Ok((response_body, credential_id));
     }
 }
 
@@ -4063,6 +4090,7 @@ pub async fn post_messages_cc(
     let tool_name_map = conversion_result.tool_name_map;
     let known_tool_names = conversion_result.known_tool_names;
     let injected_input_tokens_delta = conversion_result.injected_input_tokens_delta;
+    let base_identity_shield = identity_shield;
     let identity_shield = conversion_result.effective_shield;
 
     // CacheMeter：根据 cache_control 断点查 / 写中转层提示词缓存（estimate 口径），
@@ -4109,7 +4137,8 @@ pub async fn post_messages_cc(
             conversation_id,
             payload: payload.clone(),
             tool_compatibility_mode: state.tool_compatibility_mode,
-            identity_shield: identity_shield.clone(),
+            base_identity_shield: base_identity_shield.clone(),
+            polarity_already_applied: key_ctx.polarity_already_applied,
         }),
         RefusalFallbackResolution::None => None,
     };
@@ -4118,7 +4147,8 @@ pub async fn post_messages_cc(
         payload,
         state.tool_compatibility_mode,
         key_ctx.group.clone(),
-        identity_shield.clone(),
+        base_identity_shield,
+        key_ctx.polarity_already_applied,
     ));
 
     if is_stream {
@@ -5515,5 +5545,22 @@ mod tests {
 
         assert_eq!(resp.headers().get("x-oneapi-request-id").unwrap(), trace_id);
         assert_eq!(resp.headers().get("x-request-id").unwrap(), trace_id);
+    }
+
+    #[test]
+    fn non_stream_attempt_visible_text_ignores_tag_only_thinking_for_refusal_fallback() {
+        let mut attempt = NonStreamAttempt::new();
+        attempt.text = "<thinking>internal safety evaluation</thinking>".to_string();
+        attempt.stop_reason = super::super::stream::REFUSAL_STOP_REASON.to_string();
+        attempt.refusal_info = Some(crate::kiro::model::events::Refusal {
+            category: Some("CYBER".to_string()),
+            explanation: Some("blocked".to_string()),
+        });
+        assert!(attempt.refused());
+        // 仅含 <thinking> 标签块时可见正文为空，非流式拒答回退可与流式一致触发
+        assert!(attempt.visible_text(true).trim().is_empty());
+
+        attempt.text = "<thinking>internal</thinking>\n\nVisible refusal text".to_string();
+        assert_eq!(attempt.visible_text(true).trim(), "Visible refusal text");
     }
 }

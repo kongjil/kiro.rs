@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react'
+import { isSafeHttpUrl } from '@/lib/utils'
 
 /**
  * 轻量 markdown 渲染器（专为 GitHub Release Notes 场景）。
@@ -221,17 +222,20 @@ function renderInline(text: string): ReactNode[] {
     },
     {
       re: /\[([^\]]+)\]\(([^)\s]+)\)/y,
-      render: (m) => (
-        <a
-          key={key++}
-          href={m[2]}
-          target="_blank"
-          rel="noreferrer"
-          className="underline decoration-dotted underline-offset-2 hover:decoration-solid"
-        >
-          {m[1]}
-        </a>
-      ),
+      render: (m) =>
+        isSafeHttpUrl(m[2]) ? (
+          <a
+            key={key++}
+            href={m[2]}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline decoration-dotted underline-offset-2 hover:decoration-solid"
+          >
+            {m[1]}
+          </a>
+        ) : (
+          <span key={key++}>{m[1]}</span>
+        ),
     },
     {
       re: /\*\*([^*]+)\*\*/y,

@@ -243,9 +243,18 @@ pub async fn audit_suspended_credentials(
     payload: Option<Json<super::types::AuditSuspendedRequest>>,
 ) -> impl IntoResponse {
     let req = payload.map(|Json(p)| p);
-    match state.service.audit_suspended_credentials(req) {
-        Ok(result) => Json(result).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+    let service = state.service.clone();
+    match tokio::task::spawn_blocking(move || service.audit_suspended_credentials(req)).await {
+        Ok(Ok(result)) => Json(result).into_response(),
+        Ok(Err(e)) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(super::types::AdminErrorResponse::internal_error(format!(
+                "封禁排查任务异常中止: {}",
+                e
+            ))),
+        )
+            .into_response(),
     }
 }
 
@@ -1378,24 +1387,32 @@ pub async fn list_client_keys(
     let sort_dir_asc = query.effective_sort_dir().eq_ignore_ascii_case("asc");
     if let Some(sort_by) = query.effective_sort_by() {
         filtered.sort_by(|a, b| {
-            let cmp = match sort_by {
-                "id" => a.id.cmp(&b.id),
-                "name" => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                "totalCalls" | "total_calls" => a.total_calls.cmp(&b.total_calls),
-                "totalCredits" | "total_credits" => a
-                    .total_credits
-                    .partial_cmp(&b.total_credits)
-                    .unwrap_or(std::cmp::Ordering::Equal),
+            let ordered = match sort_by {
+                // 从未使用的 Key（last_used_at == None）无论升降序始终排在末尾
                 "lastUsedAt" | "last_used_at" => match (&a.last_used_at, &b.last_used_at) {
                     (None, None) => std::cmp::Ordering::Equal,
                     (None, Some(_)) => std::cmp::Ordering::Greater,
                     (Some(_), None) => std::cmp::Ordering::Less,
-                    (Some(ta), Some(tb)) => ta.cmp(tb),
+                    (Some(ta), Some(tb)) => {
+                        let cmp = ta.cmp(tb);
+                        if sort_dir_asc { cmp } else { cmp.reverse() }
+                    }
                 },
-                "createdAt" | "created_at" => a.created_at.cmp(&b.created_at),
-                _ => a.id.cmp(&b.id),
+                _ => {
+                    let cmp = match sort_by {
+                        "id" => a.id.cmp(&b.id),
+                        "name" => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                        "totalCalls" | "total_calls" => a.total_calls.cmp(&b.total_calls),
+                        "totalCredits" | "total_credits" => a
+                            .total_credits
+                            .partial_cmp(&b.total_credits)
+                            .unwrap_or(std::cmp::Ordering::Equal),
+                        "createdAt" | "created_at" => a.created_at.cmp(&b.created_at),
+                        _ => a.id.cmp(&b.id),
+                    };
+                    if sort_dir_asc { cmp } else { cmp.reverse() }
+                }
             };
-            let ordered = if sort_dir_asc { cmp } else { cmp.reverse() };
             if ordered == std::cmp::Ordering::Equal {
                 a.id.cmp(&b.id)
             } else {
@@ -1873,9 +1890,10 @@ fn parse_stats_date(value: &str, name: &str) -> Result<NaiveDate, String> {
 }
 
 fn local_midnight_ts(date: NaiveDate) -> Result<i64, String> {
-    Local
-        .with_ymd_and_hms(date.year(), date.month(), date.day(), 0, 0, 0)
-        .single()
+    let mapped = Local.with_ymd_and_hms(date.year(), date.month(), date.day(), 0, 0, 0);
+    mapped
+        .earliest()
+        .or_else(|| mapped.latest())
         .map(|d| d.timestamp())
         .ok_or_else(|| format!("日期 {} 无法转换为本地时间", date))
 }
@@ -1990,13 +2008,12 @@ pub async fn stats_by_credential(
         Err(message) => return stats_bad_request(message),
     };
     let group = parse_group_filter(&params);
-    // 拉一份凭据快照（既给响应附加 email，也用来按 group 构建 cred_ids 白名单，
-    // 避免分别查两次）
+    // 拉一份凭据快照（既给响应附加 email/成本字段，也用来按 group 构建 cred_ids 白名单，O(1) 索引）
     let snapshot = state.service.get_all_credentials();
-    let email_map: std::collections::HashMap<u64, Option<String>> = snapshot
+    let cred_map: HashMap<u64, &super::types::CredentialStatusItem> = snapshot
         .credentials
         .iter()
-        .map(|c| (c.id, c.email.clone()))
+        .map(|c| (c.id, c))
         .collect();
     let cred_ids: Option<std::collections::HashSet<u64>> = group.as_deref().map(|g| {
         snapshot
@@ -2012,10 +2029,10 @@ pub async fn stats_by_credential(
     let enriched: Vec<serde_json::Value> = data
         .into_iter()
         .map(|d| {
-            let email = email_map.get(&d.credential_id).cloned().flatten();
+            let cred = cred_map.get(&d.credential_id).copied();
             serde_json::json!({
                 "credentialId": d.credential_id,
-                "email": email,
+                "email": cred.and_then(|c| c.email.as_deref()),
                 "calls": d.calls,
                 "inputTokens": d.input_tokens,
                 "outputTokens": d.output_tokens,
@@ -2023,16 +2040,8 @@ pub async fn stats_by_credential(
                 "cacheReadTokens": d.cache_read_tokens,
                 "credits": d.credits,
                 "accountCost": d.account_cost,
-                "accountCostCny": email_map
-                    .get(&d.credential_id)
-                    .and_then(|_| snapshot.credentials.iter().find(|c| c.id == d.credential_id))
-                    .and_then(|c| c.account_cost_cny),
-                "costMultiplier": snapshot
-                    .credentials
-                    .iter()
-                    .find(|c| c.id == d.credential_id)
-                    .map(|c| c.cost_multiplier)
-                    .unwrap_or(1.0),
+                "accountCostCny": cred.and_then(|c| c.account_cost_cny),
+                "costMultiplier": cred.map(|c| c.cost_multiplier).unwrap_or(1.0),
                 "sellConsumption": d.sell_consumption,
                 "errors": d.errors,
             })
@@ -2060,20 +2069,20 @@ pub async fn stats_by_key(
     let data = state
         .usage_aggregator
         .query_by_key(window, cred_ids.as_ref(), view);
-    // Key 名称解析：命中客户端 Key 名称表则取名称，否则回退 #id
-    let key_name_map: HashMap<u64, String> = state
+    // 一次性快照客户端 Key 名称与卖出倍率，避免循环内重复加锁查询
+    let key_meta_map: HashMap<u64, (String, f64)> = state
         .client_keys
         .list()
         .into_iter()
-        .map(|k| (k.id, k.name))
+        .map(|k| (k.id, (k.name, super::client_keys::normalize_sell_multiplier(k.sell_multiplier))))
         .collect();
     let enriched: Vec<serde_json::Value> = data
         .into_iter()
         .map(|d| {
-            let name = key_name_map
+            let (name, sell_multiplier) = key_meta_map
                 .get(&d.key_id)
-                .cloned()
-                .unwrap_or_else(|| format!("#{}", d.key_id));
+                .map(|(n, m)| (n.clone(), *m))
+                .unwrap_or_else(|| (format!("#{}", d.key_id), 1.0));
             serde_json::json!({
                 "keyId": d.key_id,
                 "name": name,
@@ -2083,7 +2092,7 @@ pub async fn stats_by_key(
                 "cacheCreationTokens": d.cache_creation_tokens,
                 "cacheReadTokens": d.cache_read_tokens,
                 "accountCost": d.account_cost,
-                "sellMultiplier": state.client_keys.sell_multiplier_of(d.key_id),
+                "sellMultiplier": sell_multiplier,
                 "sellConsumption": d.sell_consumption,
                 "errors": d.errors,
                 "credits": d.credits,
@@ -2103,15 +2112,14 @@ pub async fn list_traces(
     State(state): State<AdminState>,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
-    // 解析分组筛选：把 group 名转为凭据 id 白名单（先于查询执行，避免分页错位）
+    // 一次性拉取凭据快照，既用于 group 过滤也用于后续附加 email，避免重复扫描
+    let snapshot = state.service.get_all_credentials();
     let group = params
         .get("group")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let credential_ids: Option<Vec<u64>> = group.as_ref().map(|g| {
-        state
-            .service
-            .get_all_credentials()
+        snapshot
             .credentials
             .iter()
             .filter(|c| c.groups.iter().any(|cg| cg == g))
@@ -2172,10 +2180,15 @@ pub async fn list_traces(
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(0),
     };
-    let (records, total) = state.trace_store.query_paged(&query);
+    let trace_store = state.trace_store.clone();
+    let (records, total) = tokio::task::spawn_blocking(move || trace_store.query_paged(&query))
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!("查询 traces 任务失败: {}", e);
+            (Vec::new(), 0)
+        });
 
-    // 附加 credential email 方便前端展示（与 stats_by_credential 一致）
-    let snapshot = state.service.get_all_credentials();
+    // 附加 credential email 方便前端展示（复用前文凭据快照）
     let email_map: HashMap<u64, Option<String>> = snapshot
         .credentials
         .iter()
@@ -2271,7 +2284,13 @@ pub async fn list_traces(
 /// 按凭据聚合失败次数（鉴权 / 账号风控 / 其他三类），用于卡片分色展示。
 /// 返回 { "<credentialId>": { auth, throttle, other }, ... }
 pub async fn trace_failure_stats(State(state): State<AdminState>) -> impl IntoResponse {
-    let stats = state.trace_store.failure_stats();
+    let trace_store = state.trace_store.clone();
+    let stats = tokio::task::spawn_blocking(move || trace_store.failure_stats())
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!("查询 trace failure_stats 任务失败: {}", e);
+            HashMap::new()
+        });
     let map: std::collections::HashMap<String, serde_json::Value> = stats
         .into_iter()
         .map(|(id, s)| {
@@ -2815,5 +2834,34 @@ mod tests {
         assert_eq!(ok_resp.status(), StatusCode::OK);
         assert_eq!(state.client_keys.list()[0].name, "renamed-key");
         assert_eq!(state.client_keys.sell_multiplier_of(created.id), 1.0);
+    }
+
+    #[tokio::test]
+    async fn list_client_keys_keeps_never_used_last_in_desc_and_asc_sort() {
+        let state = test_admin_state();
+        let k_never = state.client_keys.create("never-used".into(), None, None);
+        let k_used = state.client_keys.create("recently-used".into(), None, None);
+        state.client_keys.verify_and_touch(&k_used.key);
+
+        for dir in ["desc", "asc"] {
+            let resp = list_client_keys(
+                State(state.clone()),
+                Query(ClientKeysQuery {
+                    sort_by: Some("lastUsedAt".to_string()),
+                    sort_dir: Some(dir.to_string()),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .into_response();
+            let body = response_json(resp).await;
+            let ids: Vec<u64> = body["keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["id"].as_u64().unwrap())
+                .collect();
+            assert_eq!(ids, vec![k_used.id, k_never.id], "sortDir={dir} must keep None last");
+        }
     }
 }

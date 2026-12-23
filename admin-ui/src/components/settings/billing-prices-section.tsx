@@ -10,7 +10,11 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
 const PER_MILLION = 1_000_000
 
+let nextPriceRowId = 1
+
 interface PriceRow {
+  /** 前端稳定行 ID，避免编辑模型名时 React key 变化导致输入框失焦 */
+  id: number
   model: string
   input: string
   cacheCreation: string
@@ -18,7 +22,7 @@ interface PriceRow {
   output: string
 }
 
-const emptyRow = (): PriceRow => ({ model: '', input: '0', cacheCreation: '0', cacheRead: '0', output: '0' })
+const emptyRow = (): PriceRow => ({ id: nextPriceRowId++, model: '', input: '0', cacheCreation: '0', cacheRead: '0', output: '0' })
 
 function toRate(text: string): number | null {
   const value = Number(text)
@@ -36,6 +40,7 @@ export function BillingPricesSection() {
   useEffect(() => {
     if (!data) return
     setRows(Object.entries(data.prices).map(([model, price]) => ({
+      id: nextPriceRowId++,
       model,
       input: String(price.input * PER_MILLION),
       cacheCreation: String(price.cacheCreation * PER_MILLION),
@@ -85,7 +90,7 @@ export function BillingPricesSection() {
           <span>模型名</span><span>输入 / 1M</span><span>缓存创建 / 1M</span><span>缓存读取 / 1M</span><span>输出 / 1M</span><span />
         </div>
         {rows.map((row, index) => (
-          <div key={`${row.model}-${index}`} className="grid grid-cols-[minmax(8rem,1.4fr)_repeat(4,minmax(6rem,1fr))_2rem] items-center gap-2">
+          <div key={row.id} className="grid grid-cols-[minmax(8rem,1.4fr)_repeat(4,minmax(6rem,1fr))_2rem] items-center gap-2">
             <Input value={row.model} onChange={(event) => update(index, 'model', event.target.value)} placeholder="claude-opus-5-5 或 *" disabled={isLoading || saveMutation.isPending} className="h-9 font-mono text-xs" />
             <Input type="number" min="0" step="any" value={row.input} onChange={(event) => update(index, 'input', event.target.value)} disabled={isLoading || saveMutation.isPending} className="h-9 text-right font-mono text-xs" />
             <Input type="number" min="0" step="any" value={row.cacheCreation} onChange={(event) => update(index, 'cacheCreation', event.target.value)} disabled={isLoading || saveMutation.isPending} className="h-9 text-right font-mono text-xs" />

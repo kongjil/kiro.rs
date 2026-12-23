@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Dialog,
   DialogContent,
@@ -248,6 +248,14 @@ export function AuditSuspendedDialog({
   const [scanning, setScanning] = useState(false);
   const [result, setResult] = useState<AuditSuspendedResult | null>(null);
 
+  // 每次打开弹窗时重置上次结果并同步最新 targetIds 默认范围
+  useEffect(() => {
+    if (open) {
+      setScope(isTargeted ? "selected" : "disabled");
+      setResult(null);
+    }
+  }, [open, isTargeted]);
+
   const handleStartScan = async () => {
     setScanning(true);
     setResult(null);
@@ -284,12 +292,8 @@ export function AuditSuspendedDialog({
   };
 
   const handleClose = () => {
+    if (scanning) return;
     onOpenChange(false);
-    // 延时重置状态，避免动画卡顿
-    setTimeout(() => {
-      setResult(null);
-      setScanning(false);
-    }, 200);
   };
 
   // 自愈与封禁治理配置
@@ -309,7 +313,7 @@ export function AuditSuspendedDialog({
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={(next) => !scanning && onOpenChange(next)}>
       <DialogContent className="max-w-md sm:max-w-lg p-0 gap-0 overflow-hidden">
         {/* Header */}
         <div className="border-b border-border bg-muted/30 px-6 py-5">
@@ -509,7 +513,7 @@ export function AuditSuspendedDialog({
                     </div>
                     <div className="flex items-center gap-2">
                       <Badge variant="secondary" className="font-mono text-[11px]">
-                        {stateCounts.dead} 个
+                        {stateCounts.dead + stateCounts.suspended} 个
                       </Badge>
                       <div
                         className={cn(

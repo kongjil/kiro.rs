@@ -135,7 +135,10 @@ async fn main() {
     );
 
     if proxy_config.is_some() {
-        tracing::info!("已配置 HTTP 代理: {}", config.proxy_url.as_ref().unwrap());
+        tracing::info!(
+            "已配置 HTTP 代理: {}",
+            http_client::mask_proxy_url(config.proxy_url.as_deref().unwrap_or_default())
+        );
     }
 
     // 构建端点注册表
@@ -644,13 +647,21 @@ fn ensure_config_files(config_path: &str, credentials_path: &str) {
     }
 }
 
-/// 生成一段长度为 `len` 的字母数字随机字符串，用于默认 API Key
+/// 生成一段长度为 `len` 的密码学安全字母数字随机字符串，用于首次启动默认 API Key
 fn random_token(len: usize) -> String {
     const CHARSET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    (0..len)
-        .map(|_| {
-            let idx = fastrand::usize(..CHARSET.len());
-            CHARSET[idx] as char
-        })
-        .collect()
+    // 248 = 62 * 4，拒绝采样消除取模偏差；熵源取自操作系统 CSPRNG（uuid v4）
+    const MAX_UNBIASED: u8 = 248;
+    let mut out = String::with_capacity(len);
+    while out.len() < len {
+        for &byte in uuid::Uuid::new_v4().as_bytes() {
+            if byte < MAX_UNBIASED {
+                out.push(CHARSET[(byte % CHARSET.len() as u8) as usize] as char);
+                if out.len() == len {
+                    break;
+                }
+            }
+        }
+    }
+    out
 }

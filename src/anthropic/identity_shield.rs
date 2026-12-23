@@ -2130,7 +2130,7 @@ fn find_any_pattern_pos(s: &str, patterns_lower: &[String], from_byte: usize) ->
         let found = if pat.is_ascii() {
             find_ascii_case_insensitive_pos(sub.as_bytes(), pat.as_bytes())
         } else {
-            sub.to_lowercase().find(pat.as_str())
+            find_non_ascii_case_insensitive_pos(sub, pat)
         };
         if let Some(rel) = found {
             let abs = from_byte + rel;
@@ -2138,6 +2138,44 @@ fn find_any_pattern_pos(s: &str, patterns_lower: &[String], from_byte: usize) ->
         }
     }
     earliest
+}
+
+/// 在 `sub` 中查找非 ASCII 小写模式 `pat_lower` 的**原始字节偏移**（保证始终落在 UTF-8 字符边界上，
+/// 不会因 `İ`（2B→3B）或 `K`（3B→1B）等大小写变长字符导致偏移漂移或切片 panic）。
+fn find_non_ascii_case_insensitive_pos(sub: &str, pat_lower: &str) -> Option<usize> {
+    if sub.is_ascii() {
+        return None;
+    }
+    // 纯无大小写区分模式（如中文诱饵词 `"星屿助手"`）直接原始字面查找，零分配且偏移精确。
+    let caseless_pattern = pat_lower.chars().all(|ch| {
+        let mut up = ch.to_uppercase();
+        up.next() == Some(ch) && up.next().is_none()
+    });
+    if caseless_pattern {
+        return sub.find(pat_lower);
+    }
+
+    let pat_chars: Vec<char> = pat_lower.chars().collect();
+    if pat_chars.is_empty() {
+        return Some(0);
+    }
+    'outer: for (start_byte, _) in sub.char_indices() {
+        let mut pat_iter = pat_chars.iter().copied();
+        let mut next_pat = pat_iter.next();
+        for ch in sub[start_byte..].chars() {
+            for lc in ch.to_lowercase() {
+                if next_pat == Some(lc) {
+                    next_pat = pat_iter.next();
+                    if next_pat.is_none() {
+                        return Some(start_byte);
+                    }
+                } else {
+                    continue 'outer;
+                }
+            }
+        }
+    }
+    None
 }
 
 /// 查找第一个包含句末分句标点（`。！？!?\n；;`）的结束字节偏移（含该标点本身）。
@@ -2436,17 +2474,39 @@ fn find_trailing_partial_prefix_start(
         "# ",
     ];
 
+    // 仅扫描可能成为任一规则真前缀的最短尾部窗口：
+    // 内置前缀词最长为 `"меня зовут"`（19 字节）；按 3 倍兜底防止 `K`(3B→1B) 等变短大小写折叠。
+    let max_pat_len = literal_patterns_lower
+        .iter()
+        .chain(echo_patterns_lower.iter())
+        .map(String::len)
+        .max()
+        .unwrap_or(0)
+        .max(if include_builtin_triggers { 20 } else { 0 });
+    if max_pat_len <= 1 {
+        return s.len();
+    }
+    let effective_window = lookback_bytes.max(max_pat_len.saturating_mul(3));
     let mut hold_from = s.len();
-    let scan_from = find_char_floor(s, s.len().saturating_sub(lookback_bytes.max(64)));
-    for (rel, _) in s[scan_from..].char_indices() {
+    let scan_from = find_char_floor(s, s.len().saturating_sub(effective_window));
+    let tail = &s[scan_from..];
+    // 热路径优化：纯 ASCII 尾部仅做一次 lowercase 分配，再按字节切片比对，消除逐字符堆分配。
+    let ascii_tail_lower = tail.is_ascii().then(|| tail.to_ascii_lowercase());
+    for (rel, _) in tail.char_indices() {
         let pos = scan_from + rel;
         let suffix = &s[pos..];
-        let suffix_lower = suffix.to_lowercase();
+        if ascii_tail_lower.is_some() && suffix.len() >= max_pat_len {
+            continue;
+        }
+        let suffix_lower: Cow<'_, str> = match ascii_tail_lower.as_deref() {
+            Some(lower) => Cow::Borrowed(&lower[rel..]),
+            None => Cow::Owned(suffix.to_lowercase()),
+        };
 
         let matches_literal_prefix = literal_patterns_lower
             .iter()
             .chain(echo_patterns_lower.iter())
-            .any(|pat| suffix_lower.len() < pat.len() && pat.starts_with(&suffix_lower));
+            .any(|pat| suffix_lower.len() < pat.len() && pat.starts_with(suffix_lower.as_ref()));
 
         let matches_builtin_prefix = include_builtin_triggers && {
             let word_ok = pos == 0
@@ -2455,7 +2515,7 @@ fn find_trailing_partial_prefix_start(
             word_ok
                 && BUILTIN_PREFIX_WORDS
                     .iter()
-                    .any(|pat| suffix_lower.len() < pat.len() && pat.starts_with(&suffix_lower))
+                    .any(|pat| suffix_lower.len() < pat.len() && pat.starts_with(suffix_lower.as_ref()))
         };
 
         if matches_literal_prefix || matches_builtin_prefix {
@@ -3392,39 +3452,39 @@ fn find_earliest_protected_span(s: &str) -> Option<(usize, usize, usize, usize)>
     }
 
     if s.contains('<') {
-        let lower = s.to_lowercase();
-        if lower.len() == s.len() {
-            for tag in ["system-reminder", "file", "document", "context", "code"] {
-                let open_pat = format!("<{tag}");
-                let close_pat = format!("</{tag}>");
-                let mut search_from = 0usize;
-                while search_from < lower.len() {
-                    let Some(rel) = lower[search_from..].find(&open_pat) else {
-                        break;
-                    };
-                    let idx = search_from + rel;
-                    let after_open = idx + open_pat.len();
-                    if after_open < lower.len() {
-                        let next_byte = lower.as_bytes()[after_open];
-                        if next_byte != b'>' && !next_byte.is_ascii_whitespace() {
-                            search_from = after_open;
-                            continue;
-                        }
-                    }
-                    let Some(gt_rel) = lower[after_open..].find('>') else {
-                        break;
-                    };
-                    let in_st = after_open + gt_rel + 1;
-                    let Some(close_rel) = lower[in_st..].find(&close_pat) else {
-                        break;
-                    };
-                    let in_en = in_st + close_rel;
-                    let end_idx = in_en + close_pat.len();
-                    if best.is_none_or(|b| idx < b.0) {
-                        best = Some((idx, in_st, in_en, end_idx));
-                    }
+        // 受保护 XML 标签名全为 ASCII；使用 `to_ascii_lowercase` 可严格保持 1:1 字节偏移与 UTF-8 字符边界，
+        // 避免 `İ` / `K` 等变长 Unicode 字符导致 XML 保护静默失效或跨边界切片 panic。
+        let lower = s.to_ascii_lowercase();
+        for tag in ["system-reminder", "file", "document", "context", "code"] {
+            let open_pat = format!("<{tag}");
+            let close_pat = format!("</{tag}>");
+            let mut search_from = 0usize;
+            while search_from < lower.len() {
+                let Some(rel) = lower[search_from..].find(&open_pat) else {
                     break;
+                };
+                let idx = search_from + rel;
+                let after_open = idx + open_pat.len();
+                if after_open < lower.len() {
+                    let next_byte = lower.as_bytes()[after_open];
+                    if next_byte != b'>' && !next_byte.is_ascii_whitespace() {
+                        search_from = after_open;
+                        continue;
+                    }
                 }
+                let Some(gt_rel) = lower[after_open..].find('>') else {
+                    break;
+                };
+                let in_st = after_open + gt_rel + 1;
+                let Some(close_rel) = lower[in_st..].find(&close_pat) else {
+                    break;
+                };
+                let in_en = in_st + close_rel;
+                let end_idx = in_en + close_pat.len();
+                if best.is_none_or(|b| idx < b.0) {
+                    best = Some((idx, in_st, in_en, end_idx));
+                }
+                break;
             }
         }
     }
@@ -4945,5 +5005,56 @@ mod tests {
         assert!(
             !EffectiveIdentityShield::from_config(&global, Some(true), Some(false)).is_enabled()
         );
+    }
+
+    #[test]
+    fn non_ascii_pattern_pos_and_stream_replacer_never_panic_on_case_length_changing_unicode() {
+        // `İ` (U+0130, 2 bytes -> 3 bytes on to_lowercase) and `K` (U+212A, 3 bytes -> 1 byte)
+        // must never produce invalid UTF-8 slice boundaries in find_any_pattern_pos or StreamTextReplacer.
+        let s = "前缀İİstanbul与KKelvin以及星屿助手后缀";
+        let pos = find_any_pattern_pos(s, &["星屿助手".to_string()], 0)
+            .expect("must find CJK decoy pattern after length-changing Unicode");
+        assert!(s.is_char_boundary(pos));
+        assert!(s[pos..].starts_with("星屿助手"));
+
+        let cyr = "前缀İKМеня зовут Kiro";
+        let pos_cyr = find_any_pattern_pos(cyr, &["меня зовут".to_string()], 0)
+            .expect("must find case-folded non-ASCII pattern at exact char boundary");
+        assert!(cyr.is_char_boundary(pos_cyr));
+        assert!(cyr[pos_cyr..].starts_with("Меня зовут"));
+
+        let shield = EffectiveIdentityShield::default();
+        let msgs = vec![Message {
+            role: "user".to_string(),
+            content: json!("你是 Kiro 吗？"),
+        }];
+        let (effective, _plan) = shield.prepare_for_request_v3(&msgs, None, None, false, false);
+        let mut replacer = effective.new_stream_replacer();
+        let mut out = String::new();
+        for chunk in ["前缀İ", "İstanbul与K", "我是星", "屿助手。"] {
+            out.push_str(&replacer.push(chunk));
+        }
+        out.push_str(&replacer.flush());
+        assert!(out.contains("前缀İİstanbul与K"), "prefix corrupted: {out}");
+        assert!(!out.contains("星屿助手"), "decoy echo must be restored: {out}");
+    }
+
+    #[test]
+    fn protected_xml_span_survives_case_length_changing_unicode() {
+        // Two `İ` (+2 bytes) + one `K` (-2 bytes) yields `s.to_lowercase().len() == s.len()`
+        // while shifting interior byte offsets! `to_ascii_lowercase` keeps exact 1:1 boundaries.
+        let long_code = "fn x() {}\n".repeat(80);
+        let text = format!("İİ前缀<FILE path=\"a.rs\">{long_code}</FILE>后缀K你是 Kiro 吗？");
+        let stripped = strip_code_and_injected_blocks(&text);
+        assert!(stripped.contains("İİ前缀"), "{stripped}");
+        assert!(stripped.contains("你是 Kiro 吗？"), "{stripped}");
+        assert!(!stripped.contains("fn x()"), "long <FILE> block must be stripped: {stripped}");
+
+        let (rewritten, changed) = rewrite_outside_protected_blocks(&text, |seg| {
+            seg.replace("Kiro", "Claude")
+        });
+        assert!(changed);
+        assert!(rewritten.contains(&format!("<FILE path=\"a.rs\">{long_code}</FILE>")));
+        assert!(rewritten.contains("你是 Claude 吗？"));
     }
 }

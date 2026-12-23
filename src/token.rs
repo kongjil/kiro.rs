@@ -7,9 +7,7 @@
 //! - 西文字符：每个计 1 个字符单位
 //! - 4 个字符单位 = 1 token（四舍五入）
 
-use crate::anthropic::types::{
-    CountTokensRequest, CountTokensResponse, Message, SystemMessage, Tool,
-};
+use crate::anthropic::types::{CountTokensResponse, Message, SystemMessage, Tool};
 use crate::http_client::{ProxyConfig, build_client};
 use crate::model::config::TlsBackend;
 use std::sync::OnceLock;
@@ -116,22 +114,14 @@ pub(crate) fn count_all_tokens_ref(
     // 检查是否配置了远程 API
     if let Some(config) = get_config() {
         if let Some(api_url) = &config.api_url {
-            let sys_owned = system.map(|s| s.to_vec());
-            let msgs_owned = messages.to_vec();
-            let tools_owned = tools.map(|t| t.to_vec());
-            // 尝试调用远程 API（兼容 MultiThread 与 CurrentThread 运行时，绝不触发 block_in_place Panic）
+            // 尝试调用远程 API（借用序列化零深拷贝；兼容 MultiThread 与 CurrentThread 运行时）
             let result = match tokio::runtime::Handle::try_current() {
                 Ok(handle)
                     if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
                 {
                     tokio::task::block_in_place(|| {
                         handle.block_on(call_remote_count_tokens(
-                            api_url,
-                            config,
-                            model.to_string(),
-                            &sys_owned,
-                            &msgs_owned,
-                            &tools_owned,
+                            api_url, config, model, system, messages, tools,
                         ))
                     })
                 }
@@ -141,12 +131,7 @@ pub(crate) fn count_all_tokens_ref(
                             .enable_all()
                             .build()?;
                         rt.block_on(call_remote_count_tokens(
-                            api_url,
-                            config,
-                            model.to_string(),
-                            &sys_owned,
-                            &msgs_owned,
-                            &tools_owned,
+                            api_url, config, model, system, messages, tools,
                         ))
                     })
                     .join()
@@ -182,14 +167,24 @@ pub(crate) fn count_all_tokens(
     count_all_tokens_ref(&model, system.as_deref(), &messages, tools.as_deref())
 }
 
-/// 调用远程 count_tokens API
+#[derive(serde::Serialize)]
+struct CountTokensRequestRef<'a> {
+    model: &'a str,
+    messages: &'a [Message],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system: Option<&'a [SystemMessage]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<&'a [Tool]>,
+}
+
+/// 调用远程 count_tokens API（直接借用切片序列化，零深拷贝）
 async fn call_remote_count_tokens(
     api_url: &str,
     config: &CountTokensConfig,
-    model: String,
-    system: &Option<Vec<SystemMessage>>,
-    messages: &Vec<Message>,
-    tools: &Option<Vec<Tool>>,
+    model: &str,
+    system: Option<&[SystemMessage]>,
+    messages: &[Message],
+    tools: Option<&[Tool]>,
 ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
     let client = match COUNT_TOKENS_CLIENT.get() {
         Some(cached) => cached.clone(),
@@ -200,13 +195,11 @@ async fn call_remote_count_tokens(
         }
     };
 
-    // 构建请求体
-    let request = CountTokensRequest {
-        model: model, // 模型名称用于 token 计算
-        messages: messages.clone(),
-        system: system.clone(),
-        tools: tools.clone(),
-        output_config: None,
+    let request = CountTokensRequestRef {
+        model,
+        messages,
+        system,
+        tools,
     };
 
     // 构建请求

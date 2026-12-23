@@ -213,13 +213,33 @@ export function maskEmail(email?: string | null): string {
   return `${accountPrefix}••••@${domainPrefix}••••`
 }
 
+/** 仅放行 http:// 与 https:// 链接，防止 Markdown / 外部元数据注入 javascript: 等 XSS 协议 */
+export function isSafeHttpUrl(raw?: string | null): boolean {
+  if (!raw) return false
+  try {
+    const parsed = new URL(raw.trim())
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:'
+  } catch {
+    return false
+  }
+}
+
 export function maskProxyUrl(url: string): string {
-  const match = url.match(/^(\w+:\/\/)([^:@]+):([^@]+)@(.+)$/)
-  if (!match) return url
-  const [, scheme, user, pass, host] = match
   const mask = (s: string) =>
     s.length <= 6 ? '****' : `${s.slice(0, 3)}****${s.slice(-3)}`
-  return `${scheme}${mask(user)}:${mask(pass)}@${host}`
+  // 匹配 scheme://user:pass@host（允许密码中含 @ 或 :，匹配最后一个 @ 作为主机分隔符）
+  const userPassMatch = url.match(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^:@/]+):(.+)@([^@]+)$/)
+  if (userPassMatch) {
+    const [, scheme, user, pass, host] = userPassMatch
+    return `${scheme}${mask(user)}:${mask(pass)}@${host}`
+  }
+  // 仅包含单段凭证（scheme://token@host）时同样脱敏
+  const userOnlyMatch = url.match(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^@/]+)@([^@]+)$/)
+  if (userOnlyMatch) {
+    const [, scheme, user, host] = userOnlyMatch
+    return `${scheme}${mask(user)}@${host}`
+  }
+  return url
 }
 
 /**

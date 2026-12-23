@@ -2146,13 +2146,19 @@ impl StreamContext {
         tool_name_map: HashMap<String, String>,
         known_tool_names: std::collections::HashSet<String>,
         invoke_tool_schemas: InvokeToolSchemas,
+        identity_shield: super::identity_shield::EffectiveIdentityShield,
+        injected_input_tokens_delta: i32,
     ) -> Vec<SseEvent> {
         let mut events = Vec::new();
         if self.in_thinking_block {
             if let Some(thinking_index) = self.thinking_block_index {
                 let remaining = std::mem::take(&mut self.thinking_buffer);
-                if !remaining.is_empty()
-                    && let Some(ev) = self.push_thinking_chunk(thinking_index, &remaining)
+                let thinking_slice = match find_real_thinking_end_tag_at_buffer_end(&remaining) {
+                    Some(end_pos) => &remaining[..end_pos],
+                    None => remaining.as_str(),
+                };
+                if !thinking_slice.is_empty()
+                    && let Some(ev) = self.push_thinking_chunk(thinking_index, thinking_slice)
                 {
                     events.push(ev);
                 }
@@ -2182,6 +2188,8 @@ impl StreamContext {
         self.tool_json_error = None;
         self.tool_stream_refused = false;
         self.tool_use_xml_filter = ToolUseXmlLeakFilter::default();
+        self.tool_input_character_counts.clear();
+        self.output_tokens = 0;
         self.native_stop_reason = None;
         self.context_window_full = false;
         self.context_input_tokens = None;
@@ -2191,8 +2199,7 @@ impl StreamContext {
         self.stop_holdback.clear();
         self.matched_stop_sequence = false;
         self.echo_guard = super::echo_guard::ResponseEchoGuard::new();
-        self.text_replacer = self.identity_shield.new_stream_replacer();
-        self.thinking_replacer = self.identity_shield.new_thinking_stream_replacer();
+        self.set_identity_shield(identity_shield, injected_input_tokens_delta);
         self.refusal_info = None;
         self.state_manager.clear_stop_reason_for_fallback();
         events
@@ -3204,6 +3211,26 @@ impl StreamContext {
                 if !remaining.is_empty() {
                     events.extend(self.create_text_delta_events(&remaining));
                 }
+            } else {
+                // 上游直接进入 tool_use 且未输出 `</thinking>`：必须先冲刷并合法闭合 thinking 块
+                //（补发 `signature_delta` + `content_block_stop`），避免 thinking 与 tool_use 块并发打开或漏签名。
+                let remaining = std::mem::take(&mut self.thinking_buffer);
+                if !remaining.is_empty() {
+                    self.record_returned_thinking(
+                        crate::admin::trace_db::returned_thinking_mode::TAG,
+                        &remaining,
+                    );
+                    if let Some(thinking_index) = self.thinking_block_index
+                        && let Some(ev) = self.push_thinking_chunk(thinking_index, &remaining)
+                    {
+                        events.push(ev);
+                    }
+                }
+                self.in_thinking_block = false;
+                self.thinking_extracted = true;
+                if let Some(thinking_index) = self.thinking_block_index {
+                    events.extend(self.finalize_thinking_block_events(thinking_index));
+                }
             }
         }
 
@@ -3301,8 +3328,9 @@ impl StreamContext {
             events.extend(self.close_open_thinking_block());
         }
 
-        // Flush thinking_buffer 中的剩余内容
-        if self.thinking_enabled && !self.thinking_buffer.is_empty() {
+        // Flush thinking_buffer 中的剩余内容；若标签式 thinking 块仍打开（哪怕 buffer 已空），
+        // 也必须在此经 finalize_thinking_block_events 补发 signature_delta 并闭合，避免裸 content_block_stop 破坏下轮 strict 验签。
+        if self.thinking_enabled && (self.in_thinking_block || !self.thinking_buffer.is_empty()) {
             if self.in_thinking_block {
                 // 末尾可能残留 `</thinking>`（例如紧跟 tool_use 或流结束），需要在 flush 时过滤掉结束标签。
                 if let Some(end_pos) =
@@ -3336,27 +3364,29 @@ impl StreamContext {
                         events.extend(self.create_text_delta_events(&remaining));
                     }
                 } else {
-                    // 如果还在 thinking 块内，发送剩余内容作为 thinking_delta
-                    let remaining_thinking = self.thinking_buffer.clone();
+                    // 如果还在 thinking 块内，发送剩余内容作为 thinking_delta 并合法闭合
+                    let remaining_thinking = std::mem::take(&mut self.thinking_buffer);
                     if !remaining_thinking.is_empty() {
                         self.record_returned_thinking(
                             crate::admin::trace_db::returned_thinking_mode::TAG,
                             &remaining_thinking,
                         );
+                        if let Some(thinking_index) = self.thinking_block_index
+                            && let Some(ev) =
+                                self.push_thinking_chunk(thinking_index, &remaining_thinking)
+                        {
+                            events.push(ev);
+                        }
                     }
-                    if let Some(thinking_index) = self.thinking_block_index
-                        && let Some(ev) =
-                            self.push_thinking_chunk(thinking_index, &remaining_thinking)
-                    {
-                        events.push(ev);
-                    }
+                    self.in_thinking_block = false;
+                    self.thinking_extracted = true;
                     if let Some(thinking_index) = self.thinking_block_index {
                         events.extend(self.finalize_thinking_block_events(thinking_index));
                     }
                 }
             } else {
                 // 否则发送剩余内容作为 text_delta
-                let buffer_content = self.thinking_buffer.clone();
+                let buffer_content = std::mem::take(&mut self.thinking_buffer);
                 events.extend(self.create_text_delta_events(&buffer_content));
             }
             self.thinking_buffer.clear();
@@ -3477,11 +3507,16 @@ impl StreamContext {
                     }
                 }
                 Err(e @ ToolJsonAccumulatorError::IncompleteJson { .. }) => {
-                    if self.tool_block_indices.is_empty() {
+                    let has_open_tool_block = self.tool_block_indices.values().any(|index| {
+                        self.state_manager.is_block_open_of_type(*index, "tool_use")
+                    });
+                    if !has_open_tool_block {
                         tracing::warn!("{}", e);
-                        self.state_manager.set_has_tool_use(false);
-                        if self.state_manager.stop_reason.is_none() {
-                            self.state_manager.set_stop_reason("max_tokens");
+                        if self.tool_block_indices.is_empty() {
+                            self.state_manager.set_has_tool_use(false);
+                            if self.state_manager.stop_reason.is_none() {
+                                self.state_manager.set_stop_reason("max_tokens");
+                            }
                         }
                     } else {
                         tracing::error!("{}", e);
@@ -7297,5 +7332,144 @@ mod tests {
             .collect();
         let parsed: serde_json::Value = serde_json::from_str(&input_json).unwrap();
         assert_eq!(parsed["file_path"], "src/main.rs");
+    }
+
+    #[test]
+    fn tool_use_closes_unterminated_tag_thinking_block_with_signature() {
+        let mut ctx = StreamContext::new_with_thinking(
+            "claude-sonnet-4-5",
+            10,
+            true,
+            HashMap::new(),
+            test_known_tools(),
+        );
+        let mut evs = ctx.generate_initial_events();
+        evs.extend(ctx.process_assistant_response("<thinking>\nplanning tool call without end tag"));
+        evs.extend(ctx.process_kiro_event(&Event::ToolUse(tool_evt(
+            "t1",
+            "read_file",
+            r#"{"path":"/a.rs"}"#,
+            true,
+        ))));
+        evs.extend(ctx.generate_final_events());
+
+        let sig_pos = evs
+            .iter()
+            .position(|e| e.data["delta"]["type"] == "signature_delta")
+            .expect("thinking block must emit signature_delta before tool_use");
+        let thinking_stop_pos = evs
+            .iter()
+            .position(|e| e.event == "content_block_stop" && e.data["index"] == 0)
+            .expect("thinking block must close before tool_use");
+        let tool_start_pos = evs
+            .iter()
+            .position(|e| {
+                e.event == "content_block_start" && e.data["content_block"]["type"] == "tool_use"
+            })
+            .expect("tool_use block must start");
+        assert!(sig_pos < thinking_stop_pos && thinking_stop_pos < tool_start_pos);
+    }
+
+    #[test]
+    fn flush_buffered_output_closes_open_tag_thinking_even_when_buffer_empty() {
+        let mut ctx = StreamContext::new_with_thinking(
+            "claude-sonnet-4-5",
+            10,
+            true,
+            HashMap::new(),
+            test_known_tools(),
+        );
+        let _ = ctx.generate_initial_events();
+        // `<thinking>\n` opens the thinking block and leaves `thinking_buffer` completely empty.
+        let mut evs = ctx.process_assistant_response("<thinking>\n");
+        evs.extend(ctx.flush_buffered_output());
+        assert!(
+            evs.iter().any(|e| e.data["delta"]["type"] == "signature_delta"),
+            "open tag-based thinking block with empty buffer must still emit signature_delta"
+        );
+        assert!(
+            evs.iter()
+                .any(|e| e.event == "content_block_stop" && e.data["index"] == 0),
+            "open tag-based thinking block must emit content_block_stop"
+        );
+        // Repeated flush must be idempotent.
+        assert!(ctx.flush_buffered_output().is_empty());
+    }
+
+    #[test]
+    fn prepare_for_refusal_fallback_strips_closing_thinking_tag_and_resets_output_tokens() {
+        let mut ctx = StreamContext::new_with_thinking(
+            "claude-opus-4-6",
+            10,
+            true,
+            HashMap::new(),
+            test_known_tools(),
+        );
+        let _ = ctx.generate_initial_events();
+        let _ = ctx.process_assistant_response("<thinking>draft plan</thinking>");
+        let _ = ctx.process_kiro_event(&Event::Metadata(
+            serde_json::from_value(json!({"stopReason": "CONTENT_FILTERED"})).unwrap(),
+        ));
+        assert!(ctx.can_refusal_fallback());
+
+        let close_events = ctx.prepare_for_refusal_fallback(
+            "claude-sonnet-4-6".to_string(),
+            HashMap::new(),
+            test_known_tools(),
+            InvokeToolSchemas::new(),
+            super::super::identity_shield::EffectiveIdentityShield::disabled(),
+            0,
+        );
+        let thinking_deltas: String = close_events
+            .iter()
+            .filter(|e| e.data["delta"]["type"] == "thinking_delta")
+            .filter_map(|e| e.data["delta"]["thinking"].as_str())
+            .collect();
+        assert!(
+            !thinking_deltas.contains("</thinking>"),
+            "raw </thinking> tag must not leak on refusal fallback: {thinking_deltas:?}"
+        );
+        assert!(
+            close_events
+                .iter()
+                .any(|e| e.data["delta"]["type"] == "signature_delta")
+        );
+        assert_eq!(ctx.output_tokens, 0);
+    }
+
+    #[test]
+    fn buffered_incomplete_second_tool_keeps_first_completed_tool_without_error() {
+        let mut ctx = StreamContext::new_with_thinking(
+            "claude-sonnet-4-6",
+            10,
+            false,
+            HashMap::new(),
+            test_known_tools(),
+        )
+        .with_buffer_tool_input(true);
+        let _ = ctx.generate_initial_events();
+        let mut evs = ctx.process_kiro_event(&Event::ToolUse(tool_evt(
+            "t1",
+            "read_file",
+            r#"{"path":"/a.rs"}"#,
+            true,
+        )));
+        // Second tool call is buffered (never started on wire) and truncated before stop=true.
+        evs.extend(ctx.process_kiro_event(&Event::ToolUse(tool_evt(
+            "t2",
+            "read_file",
+            r#"{"path":"/b"#,
+            false,
+        ))));
+        evs.extend(ctx.generate_final_events());
+
+        assert!(ctx.tool_json_error_message().is_none());
+        assert!(evs.iter().all(|e| e.event != "error"));
+        let stop_reason = evs
+            .iter()
+            .find(|e| e.event == "message_delta")
+            .and_then(|e| e.data["delta"]["stop_reason"].as_str());
+        assert_eq!(stop_reason, Some("tool_use"));
+        assert_eq!(evs.last().unwrap().event, "message_stop");
     }
 }

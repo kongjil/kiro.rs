@@ -362,13 +362,24 @@ impl ClientKeyManager {
             Vec::new()
         };
 
-        let mut by_key = HashMap::with_capacity(entries.len());
         let mut by_id = HashMap::with_capacity(entries.len());
         let mut max_id = 0u64;
         for ck in entries {
             max_id = max_id.max(ck.id);
-            by_key.insert(ck.key.clone(), ck.id);
-            by_id.insert(ck.id, ck);
+            if by_id.insert(ck.id, ck).is_some() {
+                tracing::warn!("加载客户端 Key 时发现重复 ID，已保留后出现的记录");
+            }
+        }
+        // 在按 ID 去重后再构建 by_key，保证 by_key 中所有 ID 都在 entries 中存在
+        let mut by_key = HashMap::with_capacity(by_id.len());
+        for (&id, ck) in &by_id {
+            if let Some(prev_id) = by_key.insert(ck.key.clone(), id) {
+                tracing::warn!(
+                    prev_id,
+                    new_id = id,
+                    "加载客户端 Key 时发现重复明文 Key，已指向后者"
+                );
+            }
         }
 
         Ok(Self {
@@ -944,16 +955,20 @@ impl ClientKeyManager {
             if count_call {
                 entry.total_successful_calls = entry.total_successful_calls.saturating_add(1);
             }
-            entry.total_input_tokens += usage.input_tokens;
-            entry.total_output_tokens += usage.output_tokens;
-            entry.total_cache_creation_tokens += usage.cache_creation_tokens;
-            entry.total_cache_read_tokens += usage.cache_read_tokens;
+            entry.total_input_tokens = entry.total_input_tokens.saturating_add(usage.input_tokens);
+            entry.total_output_tokens = entry.total_output_tokens.saturating_add(usage.output_tokens);
+            entry.total_cache_creation_tokens = entry
+                .total_cache_creation_tokens
+                .saturating_add(usage.cache_creation_tokens);
+            entry.total_cache_read_tokens = entry
+                .total_cache_read_tokens
+                .saturating_add(usage.cache_read_tokens);
             if usage.credits.is_finite() && usage.credits > 0.0 {
                 entry.total_credits += usage.credits;
             }
             entry.last_used_at = Some(Utc::now().to_rfc3339());
+            self.save_locked(&inner);
         }
-        self.save_locked(&inner);
     }
 
     pub fn record_successful_call(&self, id: u64) {
@@ -1025,15 +1040,29 @@ pub fn normalize_sell_multiplier(v: f64) -> f64 {
     if v.is_finite() && v >= 0.0 { v } else { 1.0 }
 }
 
-/// 生成 `sk-` 前缀 + 32 位 base62 随机字符串
+/// 生成 `sk-` 前缀 + 32 位 base62 密码学安全随机字符串。
+///
+/// 使用 `uuid::Uuid::new_v4()`（底层为由操作系统熵源初始化的 ChaCha CSPRNG），
+/// 跳过固定的 version/variant 字节（索引 6 与 8）并用 `b < 248` 拒绝采样消除取模偏差，
+/// 避免非密码学 PRNG（`fastrand`）导致的密钥可预测风险。
 pub fn generate_client_key() -> String {
     const CHARSET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    let body: String = (0..32)
-        .map(|_| {
-            let idx = fastrand::usize(..CHARSET.len());
-            CHARSET[idx] as char
-        })
-        .collect();
+    const TARGET_LEN: usize = 32;
+    let mut body = String::with_capacity(TARGET_LEN);
+    while body.len() < TARGET_LEN {
+        let bytes = *uuid::Uuid::new_v4().as_bytes();
+        for (idx, b) in bytes.into_iter().enumerate() {
+            if idx == 6 || idx == 8 {
+                continue;
+            }
+            if b < 248 {
+                body.push(CHARSET[(b % 62) as usize] as char);
+                if body.len() == TARGET_LEN {
+                    break;
+                }
+            }
+        }
+    }
     format!("sk-{}", body)
 }
 
@@ -1623,5 +1652,56 @@ mod tests {
         mgr.sync_system_key("默认密钥".into(), None, "custom-api-key".into());
         assert!(!mgr.delete(0), "系统密钥 id=0 不可删除");
         assert!(mgr.is_system(0));
+    }
+
+    #[test]
+    fn generate_client_key_produces_valid_unique_base62_keys() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let key = generate_client_key();
+            assert!(key.starts_with("sk-"));
+            let body = &key[3..];
+            assert_eq!(body.len(), 32);
+            assert!(body.bytes().all(|b| b.is_ascii_alphanumeric()));
+            assert!(seen.insert(key), "generated duplicate key");
+        }
+    }
+
+    #[test]
+    fn load_with_duplicate_ids_keeps_by_key_consistent() {
+        let path = std::env::temp_dir().join(format!(
+            "kiro-client-keys-dup-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        let raw = r#"[
+            {"id": 1, "name": "old", "key": "sk-oldkey1234567890", "createdAt": "2026-01-01T00:00:00Z"},
+            {"id": 1, "name": "new", "key": "sk-newkey1234567890", "createdAt": "2026-01-02T00:00:00Z"}
+        ]"#;
+        std::fs::write(&path, raw).unwrap();
+        let mgr = ClientKeyManager::load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(mgr.verify_and_touch("sk-oldkey1234567890"), None);
+        assert_eq!(mgr.verify_and_touch("sk-newkey1234567890"), Some(1));
+        // create_with_key with old stale key must not panic
+        let recreated = mgr.create_with_key(
+            "recreated".into(),
+            None,
+            None,
+            "sk-oldkey1234567890".into(),
+        );
+        assert_eq!(recreated.id, 2);
+    }
+
+    #[test]
+    fn record_usage_saturates_tokens_and_ignores_missing_key() {
+        let mgr = ClientKeyManager::new();
+        let created = mgr.create("sat".into(), None, None);
+        mgr.record_usage(&usage(created.id, u64::MAX - 5, 10, 0, 0, 1.0), true);
+        mgr.record_usage(&usage(created.id, 100, 10, 0, 0, f64::NAN), true);
+        mgr.record_usage(&usage(999_999, 100, 10, 0, 0, 1.0), true);
+        let entry = mgr.list().into_iter().find(|k| k.id == created.id).unwrap();
+        assert_eq!(entry.total_input_tokens, u64::MAX);
+        assert_eq!(entry.total_credits, 1.0);
     }
 }

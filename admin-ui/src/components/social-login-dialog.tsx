@@ -68,18 +68,27 @@ export function SocialLoginDialog({ open, onOpenChange, onSuccess }: SocialLogin
   const [credentialId, setCredentialId] = useState<number | null>(null)
   const [callbackUrl, setCallbackUrl] = useState('')
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pollGenRef = useRef(0)
   const loginLinkRef = useRef<HTMLTextAreaElement | null>(null)
   const isRemote = isRemoteAccess()
 
+  const stopPolling = () => {
+    pollGenRef.current += 1
+    if (pollTimerRef.current) {
+      clearTimeout(pollTimerRef.current)
+      pollTimerRef.current = null
+    }
+  }
+
   useEffect(() => {
     return () => {
-      if (pollTimerRef.current) clearTimeout(pollTimerRef.current)
+      stopPolling()
     }
   }, [])
 
   const handleOpenChange = (v: boolean) => {
     if (!v) {
-      if (pollTimerRef.current) clearTimeout(pollTimerRef.current)
+      stopPolling()
       setStep('form')
       setSession(null)
       setCredentialId(null)
@@ -147,7 +156,10 @@ export function SocialLoginDialog({ open, onOpenChange, onSuccess }: SocialLogin
       }
       // 本地访问：本地回调服务器投递，自动轮询完成。
       // 远程访问：OAuth 回调落到 localhost 失败页，靠下方手动粘贴回调 URL 完成。
-      if (!isRemote) schedulePoll(resp.sessionId)
+      if (!isRemote) {
+        stopPolling()
+        schedulePoll(resp.sessionId, pollGenRef.current)
+      }
     } catch (e) {
       loginWindow?.close()
       toast.error('发起登录失败：' + extractErrorMessage(e))
@@ -156,12 +168,14 @@ export function SocialLoginDialog({ open, onOpenChange, onSuccess }: SocialLogin
     }
   }
 
-  const schedulePoll = (sessionId: string) => {
+  const schedulePoll = (sessionId: string, gen: number) => {
     pollTimerRef.current = setTimeout(async () => {
+      if (pollGenRef.current !== gen) return
       try {
         const result = await pollSocialLogin(sessionId)
+        if (pollGenRef.current !== gen) return
         if (result.status === 'pending') {
-          schedulePoll(sessionId)
+          schedulePoll(sessionId, gen)
         } else if (result.status === 'success') {
           setCredentialId(result.credentialId)
           setStep('done')
@@ -173,8 +187,9 @@ export function SocialLoginDialog({ open, onOpenChange, onSuccess }: SocialLogin
           setSession(null)
         }
       } catch (e) {
+        if (pollGenRef.current !== gen) return
         toast.error('轮询失败：' + extractErrorMessage(e))
-        schedulePoll(sessionId)
+        schedulePoll(sessionId, gen)
       }
     }, POLL_INTERVAL_MS)
   }

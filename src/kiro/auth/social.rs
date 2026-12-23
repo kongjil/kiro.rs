@@ -230,8 +230,13 @@ fn spawn_listener_task(
             };
 
             let mut buf = vec![0u8; 8192];
-            let n = match stream.read(&mut buf).await {
-                Ok(n) if n > 0 => n,
+            let n = match tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                stream.read(&mut buf),
+            )
+            .await
+            {
+                Ok(Ok(n)) if n > 0 => n,
                 _ => continue,
             };
 
@@ -250,11 +255,17 @@ fn spawn_listener_task(
 
             match process_portal_callback(&ctx, path_and_query).await {
                 CallbackAction::Redirect(location) => {
-                    let response = format!(
-                        "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        location
-                    );
-                    let _ = stream.write_all(response.as_bytes()).await;
+                    if location.contains('\r') || location.contains('\n') {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else {
+                        let response = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            location
+                        );
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    }
                     let _ = stream.flush().await;
                 }
                 CallbackAction::Complete(result) => {
@@ -401,6 +412,15 @@ pub async fn process_portal_callback(
                 } else {
                     "us-east-1".to_string()
                 }
+            }
+        };
+        let region = match idc::validate_aws_region(&region) {
+            Ok(valid) => valid.to_string(),
+            Err(e) => {
+                return CallbackAction::Complete(PortalCallbackResult::Error(format!(
+                    "AWS IAM Identity Center 回调 region 参数非法: {}",
+                    e
+                )));
             }
         };
         let redirect_uri = format!("http://127.0.0.1:{}/oauth/callback", ctx.port);
@@ -738,15 +758,10 @@ pub fn external_idp_provider_for(issuer_url: &str) -> &'static str {
 
 /// 生成 PKCE code_verifier 和 code_challenge
 pub fn generate_pkce() -> (String, String) {
-    // 32 字节随机数作为 verifier（与 IDE crypto.randomBytes(32).toString("base64url") 等价）
+    // 32 字节密码学随机数作为 verifier（取自两次独立的 OS CSPRNG UUID v4，避免前后 16 字节重复）
     let mut bytes = [0u8; 32];
-    for (i, b) in bytes.iter_mut().enumerate() {
-        *b = fastrand::u8(..).wrapping_add(i as u8);
-    }
-    let uuid_bytes = uuid::Uuid::new_v4().as_bytes().to_owned();
-    for (i, b) in bytes.iter_mut().enumerate() {
-        *b ^= uuid_bytes[i % 16];
-    }
+    bytes[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    bytes[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
 
     let verifier = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
 
@@ -800,7 +815,8 @@ pub async fn exchange_code_for_token(
     config: &Config,
     proxy: Option<&ProxyConfig>,
 ) -> anyhow::Result<SocialCreateTokenResponse> {
-    let url = format!("{}/oauth/token", auth_endpoint);
+    let base = auth_endpoint.trim().trim_end_matches('/');
+    let url = format!("{}/oauth/token", base);
     let client = build_client(proxy, 30, config.tls_backend)?;
 
     let body = SocialCreateTokenRequest {
@@ -810,17 +826,19 @@ pub async fn exchange_code_for_token(
         invitation_code: None,
     };
 
-    let kiro_version = &config.kiro_version;
+    let kiro_version = crate::kiro::kiro_version::effective(&config.kiro_version);
     let user_agent = format!("KiroIDE-{}", kiro_version);
 
-    let resp = client
+    let mut req = client
         .post(&url)
         .header("Content-Type", "application/json")
-        .header("User-Agent", &user_agent)
-        .header("host", auth_endpoint.trim_start_matches("https://"))
-        .json(&body)
-        .send()
-        .await?;
+        .header("User-Agent", &user_agent);
+    if let Ok(parsed) = reqwest::Url::parse(&url)
+        && let Some(host) = parsed.host_str()
+    {
+        req = req.header("host", host);
+    }
+    let resp = req.json(&body).send().await?;
 
     let status = resp.status();
     if !status.is_success() {
@@ -964,5 +982,36 @@ mod tests {
         assert!(url.contains("response_type=code"));
         assert!(url.contains("code_challenge=chal"));
         assert!(url.contains("login_hint=alice%40corp.example"));
+    }
+
+    #[tokio::test]
+    async fn test_awsidc_leg1_rejects_malicious_region_ssrf_and_crlf() {
+        let ctx = test_ctx("s1");
+        for bad_region in ["evil.com%23", "us-east-1%0d%0aX-Inject%3A1", "us-east-1/foo"] {
+            let path = format!(
+                "/signin/callback?login_option=awsidc&issuer_url=https://d-12345.awsapps.com/start&idc_region={}",
+                bad_region
+            );
+            match process_portal_callback(&ctx, &path).await {
+                CallbackAction::Complete(PortalCallbackResult::Error(msg)) => {
+                    assert!(
+                        msg.contains("region"),
+                        "expected region error for {bad_region}, got: {msg}"
+                    );
+                }
+                other => panic!("expected error for {bad_region}, got {:?}", other),
+            }
+        }
+    }
+
+    #[test]
+    fn test_generate_pkce_has_independent_halves_and_valid_challenge() {
+        let (verifier, challenge) = generate_pkce();
+        let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&verifier)
+            .unwrap();
+        assert_eq!(decoded.len(), 32);
+        assert_ne!(&decoded[..16], &decoded[16..]);
+        assert!(!challenge.is_empty());
     }
 }

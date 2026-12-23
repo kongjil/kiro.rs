@@ -292,6 +292,9 @@ pub fn configured_token_cost(
     usage: TokenUsage,
     prices: &HashMap<String, BillingPrice>,
 ) -> Option<f64> {
+    if prices.is_empty() {
+        return None;
+    }
     let find_exact = |candidate: &str| -> Option<&BillingPrice> {
         let lower = candidate.to_ascii_lowercase();
         prices.get(&lower).or_else(|| {

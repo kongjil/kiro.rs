@@ -327,3 +327,15 @@ async fn updater_archive_and_checksum_requests_use_proxy_authentication() {
         assert!(!request.contains("synthetic-github-token"));
     }
 }
+
+#[test]
+fn sanitize_release_version_rejects_traversal_and_injection() {
+    assert_eq!(sanitize_release_version("v0.10.2").unwrap(), "0.10.2");
+    assert_eq!(sanitize_release_version("0.10.2-rc.1_build").unwrap(), "0.10.2-rc.1_build");
+    for bad in ["", "v", "../evil", "1.0/../../bin", "1.0\\evil", "1.0?foo=bar", "1.0#frag", ".hidden", "-flag"] {
+        assert!(
+            sanitize_release_version(bad).is_err(),
+            "expected version `{bad}` to be rejected"
+        );
+    }
+}

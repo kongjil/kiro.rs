@@ -20,7 +20,6 @@ use futures::stream::{self, StreamExt};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -164,10 +163,25 @@ impl ProxyQualityConfig {
         self.concurrency = self.concurrency.clamp(1, 64);
         self.min_score = self.min_score.min(100);
         self.precheck_min_ips = self.precheck_min_ips.min(100_000);
-        if self.ip_echo_url.trim().is_empty() { self.ip_echo_url = default_ip_echo_url(); }
-        if self.quality_url.trim().is_empty() { self.quality_url = default_quality_url(); }
+        self.ip_echo_url = self.ip_echo_url.trim().to_string();
+        self.quality_url = self.quality_url.trim().to_string();
+        if self.ip_echo_url.is_empty() { self.ip_echo_url = default_ip_echo_url(); }
+        if self.quality_url.is_empty() { self.quality_url = default_quality_url(); }
         self
     }
+}
+
+fn validate_quality_endpoint_url(raw: &str, field: &str) -> anyhow::Result<()> {
+    let sample = raw.replace("{ip}", "1.1.1.1");
+    let parsed = reqwest::Url::parse(&sample)
+        .map_err(|e| anyhow::anyhow!("{} 不是有效的 URL: {}", field, e))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        anyhow::bail!("{} 仅支持 http/https 协议", field);
+    }
+    if parsed.host_str().is_none() {
+        anyhow::bail!("{} 缺少主机名", field);
+    }
+    Ok(())
 }
 
 /// 代理分配结果
@@ -375,7 +389,7 @@ impl ProxyPoolManager {
         let mut entries = self.entries.lock();
 
         if entries.iter().any(|e| e.url == url) {
-            anyhow::bail!("代理 URL 已存在: {}", url);
+            anyhow::bail!("代理 URL 已存在: {}", mask_proxy_url(&url));
         }
 
         let source_template = derive_template(&url);
@@ -399,10 +413,11 @@ impl ProxyPoolManager {
             auto_detected: false,
             runtime_proxy: None,
         };
-        self.remember_template(entry.source_template.clone());
+        let template = entry.source_template.clone();
         entries.push(entry.clone());
         drop(entries);
 
+        self.remember_template(template);
         self.persist()?;
         Ok(entry)
     }
@@ -424,7 +439,7 @@ impl ProxyPoolManager {
                 continue;
             }
             if entries.iter().any(|e| e.url == url) {
-                errors.push(format!("代理 URL 已存在: {}", url));
+                errors.push(format!("代理 URL 已存在: {}", mask_proxy_url(&url)));
                 continue;
             }
             let source_template = derive_template(&url);
@@ -773,10 +788,11 @@ impl ProxyPoolManager {
             return CheckSummary::default();
         }
 
-        let probes = targets
-            .iter()
-            .map(|(id, proxy)| async move { (*id, self.probe_with_url(proxy, check_url).await) });
-        let results = futures::future::join_all(probes).await;
+        let results: Vec<(u64, ProbeResult)> = stream::iter(targets)
+            .map(|(id, proxy)| async move { (id, self.probe_with_url(&proxy, check_url).await) })
+            .buffer_unordered(32)
+            .collect()
+            .await;
 
         let mut summary = CheckSummary::default();
         {
@@ -864,12 +880,19 @@ impl ProxyPoolManager {
 
     pub fn set_quality_config(&self, config: ProxyQualityConfig) -> anyhow::Result<ProxyQualityConfig> {
         let config = config.normalized();
+        validate_quality_endpoint_url(&config.ip_echo_url, "ipEchoUrl")?;
+        validate_quality_endpoint_url(&config.quality_url, "qualityUrl")?;
         *self.quality_config.lock() = config.clone();
         self.persist_quality_config()?;
         Ok(config)
     }
 
-    async fn inspect_quality(&self, proxy: &ProxyConfig, config: &ProxyQualityConfig) -> anyhow::Result<QualityResult> {
+    async fn inspect_quality(
+        &self,
+        proxy: &ProxyConfig,
+        config: &ProxyQualityConfig,
+        direct: &reqwest::Client,
+    ) -> anyhow::Result<QualityResult> {
         let proxy = proxy.clone();
         let via_proxy = build_client(Some(&proxy), PROXY_PROBE_TIMEOUT_SECS, self.tls_backend)?;
         let ip_response = via_proxy.get(&config.ip_echo_url).send().await?;
@@ -877,7 +900,7 @@ impl ProxyPoolManager {
             anyhow::bail!("出口 IP 服务返回 {}", ip_response.status());
         }
         let ip_body = ip_response.text().await?;
-        let ip = serde_json::from_str::<Value>(&ip_body)
+        let raw_ip = serde_json::from_str::<Value>(&ip_body)
             .ok()
             .and_then(|v| v.get("ip").and_then(Value::as_str).map(str::to_owned))
             .or_else(|| {
@@ -885,9 +908,14 @@ impl ProxyPoolManager {
                 (!value.is_empty() && value.len() <= 128).then(|| value.to_string())
             })
             .ok_or_else(|| anyhow::anyhow!("出口 IP 服务响应中没有 ip 字段"))?;
+        // 严格校验为合法 IPv4/IPv6，防止不可信代理返回恶意字符串注入 qualityUrl 触发 SSRF
+        let parsed_ip: std::net::IpAddr = raw_ip
+            .trim()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("出口 IP 服务返回了非法 IP 地址"))?;
+        let ip = parsed_ip.to_string();
 
         let quality_url = config.quality_url.replace("{ip}", &ip);
-        let direct = build_client(None, PROXY_PROBE_TIMEOUT_SECS, self.tls_backend)?;
         let quality_response = direct.get(quality_url).send().await?;
         if !quality_response.status().is_success() {
             anyhow::bail!("纯净度服务返回 {}", quality_response.status());
@@ -919,7 +947,18 @@ impl ProxyPoolManager {
         })
     }
 
+    #[allow(dead_code)]
     pub async fn quality_check_urls(&self, only_urls: Option<&std::collections::HashSet<String>>) -> QualityRunSummary {
+        let mut observed_ips = std::collections::HashSet::new();
+        self.quality_check_urls_with_known_ips(only_urls, &mut observed_ips).await
+    }
+
+    /// 按需检查指定代理列表的纯净度，并共享跨阶段已观测到的干净出口 IP 集合以持续去重。
+    pub async fn quality_check_urls_with_known_ips(
+        &self,
+        only_urls: Option<&std::collections::HashSet<String>>,
+        observed_ips: &mut std::collections::HashSet<String>,
+    ) -> QualityRunSummary {
         let config = self.quality_config();
         // 自动登记条目的认证只在运行时代理里，必须用它探测出口 IP。
         let targets: Vec<(u64, ProxyConfig)> = self.entries.lock().iter()
@@ -931,17 +970,34 @@ impl ProxyPoolManager {
             .collect();
         if targets.is_empty() { return QualityRunSummary::default(); }
 
+        let direct = match build_client(None, PROXY_PROBE_TIMEOUT_SECS, self.tls_backend) {
+            Ok(client) => client,
+            Err(error) => {
+                let mut entries = self.entries.lock();
+                let mut summary = QualityRunSummary { checked: targets.len(), ..Default::default() };
+                for (id, _) in targets {
+                    if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
+                        entry.last_quality_checked_at = Some(chrono::Utc::now().to_rfc3339());
+                        entry.quality_status = ProxyQualityStatus::Error;
+                        entry.quality_reason = Some(error.to_string());
+                        summary.errors += 1;
+                    }
+                }
+                return summary;
+            }
+        };
+
         let concurrency = config.concurrency.clamp(1, 64);
         let results: Vec<(u64, anyhow::Result<QualityResult>)> = stream::iter(targets)
             .map(|(id, proxy)| {
                 let config = config.clone();
-                async move { (id, self.inspect_quality(&proxy, &config).await) }
+                let direct = direct.clone();
+                async move { (id, self.inspect_quality(&proxy, &config, &direct).await) }
             })
             .buffer_unordered(concurrency)
             .collect()
             .await;
         let mut summary = QualityRunSummary { checked: results.len(), ..Default::default() };
-        let mut observed_ips: HashMap<String, u64> = HashMap::new();
         {
             let mut entries = self.entries.lock();
             for (id, result) in results {
@@ -957,7 +1013,7 @@ impl ProxyPoolManager {
                             if entry.enabled { entry.enabled = false; entry.auto_disabled = true; summary.disabled += 1; }
                             summary.dirty += 1;
                         } else if let Some(ip) = result.ip {
-                            if observed_ips.insert(ip, entry.id).is_some() {
+                            if !observed_ips.insert(ip) {
                                 entry.quality_status = ProxyQualityStatus::Dirty;
                                 entry.quality_reason = Some("duplicate_exit_ip".to_string());
                                 if entry.enabled { entry.enabled = false; entry.auto_disabled = true; summary.disabled += 1; }
@@ -984,20 +1040,61 @@ impl ProxyPoolManager {
         summary
     }
 
-    /// 从已记录的 sid 模板生成候选链接；候选先入池，随后由质量检查决定是否启用。
-    pub fn generate_candidates(&self, count: usize) -> usize {
-        if count == 0 { return 0; }
+    /// 从已记录的 sid 模板生成候选链接并单次批量落盘；返回本次新增的 URL 列表。
+    pub fn generate_candidates_urls(&self, count: usize) -> Vec<String> {
+        if count == 0 { return Vec::new(); }
         let templates = self.templates.lock().clone();
-        if templates.is_empty() { return 0; }
-        let existing: std::collections::HashSet<String> = self.entries.lock().iter().map(|entry| entry.url.clone()).collect();
-        let mut generated = 0;
-        for index in 0..count.saturating_mul(4).max(count) {
-            let url = generate_from_template(&templates[index % templates.len()]);
-            if existing.contains(&url) { continue; }
-            if self.add(url, Some("auto-generated".to_string())).is_ok() { generated += 1; }
-            if generated >= count { break; }
+        if templates.is_empty() { return Vec::new(); }
+        let mut generated = Vec::with_capacity(count);
+        {
+            let mut entries = self.entries.lock();
+            let mut existing: std::collections::HashSet<String> =
+                entries.iter().map(|entry| entry.url.clone()).collect();
+            for index in 0..count.saturating_mul(4).max(count) {
+                let url = generate_from_template(&templates[index % templates.len()]);
+                if existing.contains(&url) || validate_proxy_url(&url).is_err() {
+                    continue;
+                }
+                let source_template = derive_template(&url);
+                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                entries.push(ProxyEntry {
+                    id,
+                    url: url.clone(),
+                    label: Some("auto-generated".to_string()),
+                    enabled: true,
+                    health: ProxyHealth::Unknown,
+                    latency_ms: None,
+                    last_checked_at: None,
+                    consecutive_failures: 0,
+                    auto_disabled: false,
+                    observed_ip: None,
+                    quality_score: None,
+                    quality_status: ProxyQualityStatus::Unknown,
+                    quality_reason: None,
+                    last_quality_checked_at: None,
+                    source_template,
+                    auto_detected: false,
+                    runtime_proxy: None,
+                });
+                existing.insert(url.clone());
+                generated.push(url);
+                if generated.len() >= count {
+                    break;
+                }
+            }
+        }
+        if !generated.is_empty() {
+            if let Err(error) = self.persist() {
+                tracing::warn!("批量生成候选代理后保存代理池失败: {}", error);
+            }
         }
         generated
+    }
+
+    /// 从已记录的 sid 模板生成候选链接；候选先入池，随后由质量检查决定是否启用。
+    #[allow(dead_code)]
+    pub fn generate_candidates(&self, count: usize) -> usize {
+        self.generate_candidates_urls(count).len()
     }
 
     /// 取尚未参与本轮检查的备用链接，数量按缺口限制，避免无意义地探测整个池。
@@ -1408,6 +1505,69 @@ mod tests {
             persisted,
             vec!["socks5://user-sid-{sid}-t-5:pass@host.example:3010".to_string()]
         );
+
+        let _ = std::fs::remove_file(&pool_path);
+        let _ = std::fs::remove_file(&templates_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn duplicate_proxy_errors_mask_credentials() {
+        let mgr = ProxyPoolManager::new(None, TlsBackend::Rustls);
+        let secret_url = "socks5://secret-user:super-secret-pass@127.0.0.1:1080".to_string();
+        mgr.add(secret_url.clone(), None).unwrap();
+
+        let err = mgr.add(secret_url.clone(), None).unwrap_err().to_string();
+        assert!(!err.contains("super-secret-pass"), "add error leaked password: {err}");
+
+        let (_, errors) = mgr.batch_add(vec![secret_url]);
+        assert_eq!(errors.len(), 1);
+        assert!(
+            !errors[0].contains("super-secret-pass"),
+            "batch_add error leaked password: {}",
+            errors[0]
+        );
+    }
+
+    #[test]
+    fn quality_config_rejects_non_http_schemes() {
+        let mgr = ProxyPoolManager::new(None, TlsBackend::Rustls);
+        let mut bad = ProxyQualityConfig::default();
+        bad.ip_echo_url = "file:///etc/passwd".to_string();
+        assert!(mgr.set_quality_config(bad).is_err());
+
+        let mut bad_q = ProxyQualityConfig::default();
+        bad_q.quality_url = "ftp://example.com/{ip}".to_string();
+        assert!(mgr.set_quality_config(bad_q).is_err());
+
+        let mut ok = ProxyQualityConfig::default();
+        ok.ip_echo_url = "http://127.0.0.1:8080/ip".to_string();
+        ok.quality_url = "https://proxycheck.io/v2/{ip}?vpn=1".to_string();
+        assert!(mgr.set_quality_config(ok).is_ok());
+    }
+
+    #[test]
+    fn generate_candidates_urls_batches_unique_entries_and_persists_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "kiro-proxy-gen-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool_path = dir.join("proxy_pool.json");
+        let templates_path = dir.join("proxy_templates.json");
+
+        let mgr = ProxyPoolManager::new(Some(pool_path.clone()), TlsBackend::Rustls);
+        mgr.add(
+            "socks5://user-sid-AbCd1234-t-5:pass@host.example:3010".to_string(),
+            None,
+        )
+        .unwrap();
+
+        let generated = mgr.generate_candidates_urls(3);
+        assert_eq!(generated.len(), 3);
+        let unique: std::collections::HashSet<&String> = generated.iter().collect();
+        assert_eq!(unique.len(), 3);
+        assert_eq!(mgr.list().len(), 4);
 
         let _ = std::fs::remove_file(&pool_path);
         let _ = std::fs::remove_file(&templates_path);

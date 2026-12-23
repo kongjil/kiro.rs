@@ -1102,6 +1102,23 @@ pub fn atomic_write_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     };
 
     let write_res = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        let mut f = {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mode = fs::metadata(path)
+                .ok()
+                .map(|m| m.permissions().mode() & 0o7777)
+                .unwrap_or(0o600);
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(&tmp_path)?;
+            // 避免进程 umask 放宽或收紧已有文件的精确权限位
+            let _ = file.set_permissions(fs::Permissions::from_mode(mode));
+            file
+        };
+        #[cfg(not(unix))]
         let mut f = fs::File::create(&tmp_path)?;
         f.write_all(contents)?;
         f.sync_all()?;

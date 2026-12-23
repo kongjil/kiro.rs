@@ -341,17 +341,30 @@ impl RemoteCacheStore for RedisCacheStore {
                 let raw: Option<String> =
                     redis::cmd("GET").arg(&key).query_async(&mut conn).await?;
                 if let Some(s) = raw {
-                    if let Ok(entry) = serde_json::from_str::<CacheEntry>(&s) {
+                    if let Ok(mut entry) = serde_json::from_str::<CacheEntry>(&s) {
                         let now = now_secs();
                         if entry.expires_at > now {
                             let ttl = entry.ttl_secs.clamp(60, MAX_TTL_SECS);
                             let target_expires = entry.expires_at.max(now + ttl);
                             let redis_ex = (target_expires - now).clamp(60, MAX_TTL_SECS);
-                            let _: redis::RedisResult<()> = redis::cmd("EXPIRE")
-                                .arg(&key)
-                                .arg(redis_ex)
-                                .query_async(&mut conn)
-                                .await;
+                            // 同步回写续期后的 expires_at / last_hit_at，避免 Redis 键尚存但 JSON 内 expires_at 过期导致永久 miss
+                            entry.expires_at = target_expires;
+                            entry.last_hit_at = now;
+                            if let Ok(updated) = serde_json::to_string(&entry) {
+                                let _: redis::RedisResult<()> = redis::cmd("SET")
+                                    .arg(&key)
+                                    .arg(&updated)
+                                    .arg("EX")
+                                    .arg(redis_ex)
+                                    .query_async(&mut conn)
+                                    .await;
+                            } else {
+                                let _: redis::RedisResult<()> = redis::cmd("EXPIRE")
+                                    .arg(&key)
+                                    .arg(redis_ex)
+                                    .query_async(&mut conn)
+                                    .await;
+                            }
                             return Ok::<Option<u32>, redis::RedisError>(Some(entry.tokens));
                         }
                     }
@@ -1062,8 +1075,24 @@ impl CacheMeter {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Err(e) = std::fs::write(&path, json) {
-            tracing::warn!("CacheMeter 落盘失败 {}: {}", path.display(), e);
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_name = format!(
+            "{}.tmp.{}.{}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("cache_meter.json"),
+            std::process::id(),
+            seq,
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        if let Err(e) = std::fs::write(&tmp_path, &json) {
+            tracing::warn!("CacheMeter 写入临时快照失败 {}: {}", tmp_path.display(), e);
+            return;
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, &path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            tracing::warn!("CacheMeter 原子落盘失败 {}: {}", path.display(), e);
         }
     }
 
@@ -1236,10 +1265,29 @@ enum LookbackGroup {
     ToolResult,
 }
 
+/// 延迟序列化块签名的来源，避免无断点请求或大 base64 图片块的冗余深拷贝与字节分配。
+#[derive(Debug, Clone)]
+enum BlockSignatureSource<'a> {
+    Owned {
+        section: &'static str,
+        role: Option<&'a str>,
+        content: serde_json::Value,
+    },
+    Borrowed {
+        section: &'static str,
+        role: Option<&'a str>,
+        content: &'a serde_json::Value,
+    },
+    PlainText {
+        role: &'a str,
+        text: &'a str,
+    },
+}
+
 /// 协议层打平后的一个 Prompt Block
 #[derive(Debug, Clone)]
-struct PromptBlock {
-    signature: Vec<u8>,
+struct PromptBlock<'a> {
+    sig_source: BlockSignatureSource<'a>,
     tokens: u32,
     cache_control: Option<CacheControl>,
     invalid_cache_control: bool,
@@ -1247,6 +1295,77 @@ struct PromptBlock {
     lookback_group: Option<LookbackGroup>,
     /// 是否为当前轮次的最新用户提问（若是，在多轮对话中自动缓存不应打在其末尾，而应打在上一轮末尾）
     is_current_turn_input: bool,
+}
+
+impl PromptBlock<'_> {
+    /// 按与 `serde_json::json!({"section": ..., "role": ..., "content": ...})` 完全一致的键序
+    /// （`content`, `role`, `section`）直接序列化到可复用缓冲中，零中间 `Value` 克隆。
+    fn write_signature_into(&self, buf: &mut Vec<u8>) {
+        #[derive(Serialize)]
+        struct BorrowedSig<'a> {
+            content: &'a serde_json::Value,
+            role: Option<&'a str>,
+            section: &'a str,
+        }
+        #[derive(Serialize)]
+        struct PlainTextContent<'a> {
+            text: &'a str,
+            #[serde(rename = "type")]
+            block_type: &'static str,
+        }
+        #[derive(Serialize)]
+        struct PlainTextSig<'a> {
+            content: PlainTextContent<'a>,
+            role: Option<&'a str>,
+            section: &'static str,
+        }
+
+        buf.clear();
+        let _ = match &self.sig_source {
+            BlockSignatureSource::Owned {
+                section,
+                role,
+                content,
+            } => serde_json::to_writer(
+                buf,
+                &BorrowedSig {
+                    content,
+                    role: *role,
+                    section,
+                },
+            ),
+            BlockSignatureSource::Borrowed {
+                section,
+                role,
+                content,
+            } => serde_json::to_writer(
+                buf,
+                &BorrowedSig {
+                    content,
+                    role: *role,
+                    section,
+                },
+            ),
+            BlockSignatureSource::PlainText { role, text } => serde_json::to_writer(
+                buf,
+                &PlainTextSig {
+                    content: PlainTextContent {
+                        text,
+                        block_type: "text",
+                    },
+                    role: Some(role),
+                    section: "message",
+                },
+            ),
+        };
+    }
+
+    #[cfg(test)]
+    fn signature_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        self.write_signature_into(&mut buf);
+        buf
+    }
 }
 
 /// 识别出的断点
@@ -1257,17 +1376,23 @@ struct Breakpoint {
 }
 
 /// 从请求体提取按 tools → system → messages 严格顺序拼接的 prompt blocks
-fn extract_blocks(req: &MessagesRequest) -> Vec<PromptBlock> {
+fn extract_blocks(req: &MessagesRequest) -> Vec<PromptBlock<'_>> {
     let mut blocks = Vec::new();
 
     // 1. tools (按顺序遍历)
     if let Some(tools) = req.tools.as_ref() {
         for t in tools {
-            let value = serde_json::to_value(t).unwrap_or(serde_json::Value::Null);
-            let content = without_cache_control(&value);
+            let mut content = serde_json::to_value(t).unwrap_or(serde_json::Value::Null);
+            if let Some(object) = content.as_object_mut() {
+                object.remove("cache_control");
+            }
             let serialized = serde_json::to_string(&content).unwrap_or_default();
             blocks.push(PromptBlock {
-                signature: prompt_block_signature("tool", None, &content),
+                sig_source: BlockSignatureSource::Owned {
+                    section: "tool",
+                    role: None,
+                    content,
+                },
                 tokens: estimate_tokens(&serialized).max(0) as u32,
                 cache_control: t.cache_control.clone(),
                 invalid_cache_control: false,
@@ -1281,10 +1406,16 @@ fn extract_blocks(req: &MessagesRequest) -> Vec<PromptBlock> {
     // 2. system (按顺序遍历)
     if let Some(systems) = req.system.as_ref() {
         for sys in systems {
-            let value = serde_json::to_value(sys).unwrap_or(serde_json::Value::Null);
-            let content = without_cache_control(&value);
+            let mut content = serde_json::to_value(sys).unwrap_or(serde_json::Value::Null);
+            if let Some(object) = content.as_object_mut() {
+                object.remove("cache_control");
+            }
             blocks.push(PromptBlock {
-                signature: prompt_block_signature("system", None, &content),
+                sig_source: BlockSignatureSource::Owned {
+                    section: "system",
+                    role: None,
+                    content,
+                },
                 tokens: estimate_tokens(&sys.text).max(0) as u32,
                 cache_control: sys.cache_control.clone(),
                 invalid_cache_control: false,
@@ -1316,9 +1447,11 @@ fn extract_blocks(req: &MessagesRequest) -> Vec<PromptBlock> {
                 // 纯字符串与「一个 text 块」是同一段提示（Anthropic 也这么渲染），签名必须一致：
                 // pi-ai 第一轮把首条 user 发成带 cache_control 的块数组，之后几轮发成字符串，
                 // 签名不一致会让后续每轮的消息断点都算不中。
-                let content = serde_json::json!({"type": "text", "text": s});
                 blocks.push(PromptBlock {
-                    signature: prompt_block_signature("message", Some(&msg.role), &content),
+                    sig_source: BlockSignatureSource::PlainText {
+                        role: &msg.role,
+                        text: s,
+                    },
                     tokens: estimate_tokens(s).max(0) as u32,
                     cache_control: None,
                     invalid_cache_control: false,
@@ -1336,19 +1469,54 @@ fn extract_blocks(req: &MessagesRequest) -> Vec<PromptBlock> {
                         },
                         None => (None, false),
                     };
-                    let content = without_cache_control(v);
-                    let lookback_group = match content.get("type").and_then(|value| value.as_str())
-                    {
-                        Some("tool_use") => Some(LookbackGroup::ToolUse),
-                        Some("tool_result") => Some(LookbackGroup::ToolResult),
-                        _ => None,
+                    let has_cc = v
+                        .as_object()
+                        .is_some_and(|obj| obj.contains_key("cache_control"));
+                    let (sig_source, tokens, cacheable, lookback_group) = if has_cc {
+                        let mut owned = v.clone();
+                        if let Some(obj) = owned.as_object_mut() {
+                            obj.remove("cache_control");
+                        }
+                        let lg = match owned.get("type").and_then(|value| value.as_str()) {
+                            Some("tool_use") => Some(LookbackGroup::ToolUse),
+                            Some("tool_result") => Some(LookbackGroup::ToolResult),
+                            _ => None,
+                        };
+                        let tok = block_tokens(&owned);
+                        let cach = block_is_cacheable(&owned);
+                        (
+                            BlockSignatureSource::Owned {
+                                section: "message",
+                                role: Some(&msg.role),
+                                content: owned,
+                            },
+                            tok,
+                            cach,
+                            lg,
+                        )
+                    } else {
+                        let lg = match v.get("type").and_then(|value| value.as_str()) {
+                            Some("tool_use") => Some(LookbackGroup::ToolUse),
+                            Some("tool_result") => Some(LookbackGroup::ToolResult),
+                            _ => None,
+                        };
+                        (
+                            BlockSignatureSource::Borrowed {
+                                section: "message",
+                                role: Some(&msg.role),
+                                content: v,
+                            },
+                            block_tokens(v),
+                            block_is_cacheable(v),
+                            lg,
+                        )
                     };
                     blocks.push(PromptBlock {
-                        signature: prompt_block_signature("message", Some(&msg.role), &content),
-                        tokens: block_tokens(&content),
+                        sig_source,
+                        tokens,
                         cache_control,
                         invalid_cache_control,
-                        cacheable: block_is_cacheable(&content),
+                        cacheable,
                         lookback_group,
                         is_current_turn_input,
                     });
@@ -1406,7 +1574,7 @@ fn extract_blocks(req: &MessagesRequest) -> Vec<PromptBlock> {
 
 /// 解析断点集合：显式断点 + 顶层 auto 缓存断点
 fn resolve_breakpoints(
-    blocks: &[PromptBlock],
+    blocks: &[PromptBlock<'_>],
     top_cache_control: Option<&CacheControl>,
 ) -> Vec<Breakpoint> {
     if blocks.is_empty() {
@@ -1541,9 +1709,11 @@ pub async fn compute_cache_usage(
     let mut cum_tokens = Vec::with_capacity(blocks.len());
     let mut cum_hashes = Vec::with_capacity(blocks.len());
     let mut current_cum: u32 = 0;
+    let mut sig_buf = Vec::with_capacity(512);
 
     for b in &blocks {
-        hash_frame(&mut hasher, &b.signature);
+        b.write_signature_into(&mut sig_buf);
+        hash_frame(&mut hasher, &sig_buf);
         current_cum = current_cum.saturating_add(b.tokens);
         cum_tokens.push(current_cum);
 
@@ -1688,9 +1858,11 @@ pub fn compute_cache_usage_sync(
     let mut cum_tokens = Vec::with_capacity(blocks.len());
     let mut cum_hashes = Vec::with_capacity(blocks.len());
     let mut current_cum: u32 = 0;
+    let mut sig_buf = Vec::with_capacity(512);
 
     for b in &blocks {
-        hash_frame(&mut hasher, &b.signature);
+        b.write_signature_into(&mut sig_buf);
+        hash_frame(&mut hasher, &sig_buf);
         current_cum = current_cum.saturating_add(b.tokens);
         cum_tokens.push(current_cum);
 
@@ -1818,6 +1990,7 @@ fn validated_ttl(cache_control: &CacheControl) -> Option<i64> {
     }
 }
 
+#[cfg(test)]
 fn without_cache_control(value: &serde_json::Value) -> serde_json::Value {
     let mut value = value.clone();
     if let Some(object) = value.as_object_mut() {
@@ -1826,6 +1999,7 @@ fn without_cache_control(value: &serde_json::Value) -> serde_json::Value {
     value
 }
 
+#[cfg(test)]
 fn prompt_block_signature(
     section: &str,
     role: Option<&str>,
@@ -1897,7 +2071,7 @@ fn request_global_cache_context(req: &MessagesRequest) -> Vec<u8> {
 }
 
 /// 计算一个断点的 20 个回溯位置起点。连续 tool_use 或 tool_result 块各算一个位置。
-fn lookback_start_index(blocks: &[PromptBlock], breakpoint_idx: usize) -> usize {
+fn lookback_start_index(blocks: &[PromptBlock<'_>], breakpoint_idx: usize) -> usize {
     let mut idx = breakpoint_idx;
     let mut positions = 1;
     while idx > 0 {
@@ -2361,7 +2535,7 @@ mod tests {
         let blocks = extract_blocks(&req);
         assert_eq!(blocks.len(), 3);
         assert_eq!(
-            blocks[1].signature,
+            blocks[1].signature_bytes(),
             prompt_block_signature(
                 "message",
                 Some("assistant"),
@@ -5086,5 +5260,88 @@ mod tests {
             1,
             "second concurrent instance must respect false from try_acquire_lock"
         );
+    }
+
+    #[test]
+    fn deferred_block_signature_matches_legacy_json_bytes_across_all_block_types() {
+        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 128,
+            "tools": [{
+                "name": "read_file",
+                "description": "read a file",
+                "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}},
+                "cache_control": {"type": "ephemeral"}
+            }],
+            "system": [{
+                "type": "text",
+                "text": "You are helpful.",
+                "cache_control": {"type": "ephemeral", "ttl": "1h"}
+            }],
+            "messages": [
+                {"role": "user", "content": "plain string turn"},
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": "block without cc"},
+                    {"type": "text", "text": "block with cc", "cache_control": {"type": "ephemeral"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}
+                ]}
+            ]
+        }))
+        .unwrap();
+
+        let blocks = extract_blocks(&req);
+        assert_eq!(blocks.len(), 6);
+
+        let tool_val = without_cache_control(&serde_json::to_value(&req.tools.as_ref().unwrap()[0]).unwrap());
+        assert_eq!(blocks[0].signature_bytes(), prompt_block_signature("tool", None, &tool_val));
+
+        let sys_val = without_cache_control(&serde_json::to_value(&req.system.as_ref().unwrap()[0]).unwrap());
+        assert_eq!(blocks[1].signature_bytes(), prompt_block_signature("system", None, &sys_val));
+
+        assert_eq!(
+            blocks[2].signature_bytes(),
+            prompt_block_signature("message", Some("user"), &serde_json::json!({"type": "text", "text": "plain string turn"}))
+        );
+        assert_eq!(
+            blocks[3].signature_bytes(),
+            prompt_block_signature("message", Some("assistant"), &serde_json::json!({"type": "text", "text": "block without cc"}))
+        );
+        assert_eq!(
+            blocks[4].signature_bytes(),
+            prompt_block_signature("message", Some("assistant"), &serde_json::json!({"type": "text", "text": "block with cc"}))
+        );
+        assert_eq!(
+            blocks[5].signature_bytes(),
+            prompt_block_signature(
+                "message",
+                Some("user"),
+                &serde_json::json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}})
+            )
+        );
+    }
+
+    #[test]
+    fn flush_to_disk_atomically_replaces_snapshot_without_leaving_temp_files() {
+        let dir = std::env::temp_dir().join(format!("kiro_cm_atomic_{}", uuid::Uuid::new_v4()));
+        let path = dir.join("cache_meter.json");
+        let meter = CacheMeter::new(Some(path.clone()));
+        meter.record_entry(0xdead_beef, 123, 300);
+        meter.flush_to_disk();
+        meter.record_entry(0xcafe_babe, 456, 300);
+        meter.flush_to_disk();
+
+        let reloaded = CacheMeter::new(Some(path.clone()));
+        assert_eq!(reloaded.lookup_and_renew(0xdead_beef), Some(123));
+        assert_eq!(reloaded.lookup_and_renew(0xcafe_babe), Some(456));
+
+        let leftover_temps: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftover_temps.is_empty(), "temp snapshot files leaked: {leftover_temps:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -159,7 +159,9 @@ struct FlagState {
     failed: bool,
     until: Option<Instant>,
     rechecked_at: Option<Instant>,
-    in_flight: Option<watch::Receiver<Option<bool>>>,
+    /// 单飞状态：`(flight_id, rx)`，避免 token 切换后旧任务或 panic 任务污染当前槽位。
+    in_flight: Option<(u64, watch::Receiver<Option<bool>>)>,
+    next_flight_id: u64,
     last_logged_api: Option<bool>,
 }
 
@@ -276,6 +278,7 @@ impl FeatureConfigCache {
             Immediate(bool),
             Wait(watch::Receiver<Option<bool>>),
             SpawnAndReturn {
+                flight_id: u64,
                 rx: watch::Receiver<Option<bool>>,
                 tx: watch::Sender<Option<bool>>,
                 wait: bool,
@@ -286,9 +289,11 @@ impl FeatureConfigCache {
         let decision = {
             let mut st = slot.state.lock();
             if st.identity != identity {
-                // Token 刷新或 profile 变更后重新查一次，但保留上次已知结论用于并发回退
-                st.identity = identity;
+                // Token 刷新或 profile 变更后重新查一次，但保留上次已知结论用于并发回退；
+                // 同时解除对旧身份 in_flight 的复用，避免新 token 复用旧 token 的失败请求。
+                st.identity = identity.clone();
                 st.until = None;
+                st.in_flight = None;
             }
             if recheck {
                 if st.in_flight.is_none()
@@ -299,12 +304,15 @@ impl FeatureConfigCache {
                     Decision::Immediate(st.known && st.responses)
                 } else {
                     st.rechecked_at = Some(now);
-                    if let Some(rx) = st.in_flight.clone() {
-                        Decision::Wait(rx)
+                    if let Some((_, rx)) = st.in_flight.as_ref() {
+                        Decision::Wait(rx.clone())
                     } else {
+                        st.next_flight_id = st.next_flight_id.wrapping_add(1);
+                        let flight_id = st.next_flight_id;
                         let (tx, rx) = watch::channel(None);
-                        st.in_flight = Some(rx.clone());
+                        st.in_flight = Some((flight_id, rx.clone()));
                         Decision::SpawnAndReturn {
+                            flight_id,
                             rx,
                             tx,
                             wait: true,
@@ -320,9 +328,12 @@ impl FeatureConfigCache {
                 if st.in_flight.is_some() {
                     Decision::Immediate(known_val)
                 } else {
+                    st.next_flight_id = st.next_flight_id.wrapping_add(1);
+                    let flight_id = st.next_flight_id;
                     let (tx, rx) = watch::channel(None);
-                    st.in_flight = Some(rx.clone());
+                    st.in_flight = Some((flight_id, rx.clone()));
                     Decision::SpawnAndReturn {
+                        flight_id,
                         rx,
                         tx,
                         wait: false,
@@ -334,22 +345,28 @@ impl FeatureConfigCache {
                 if st.in_flight.is_some() {
                     Decision::Immediate(false)
                 } else {
+                    st.next_flight_id = st.next_flight_id.wrapping_add(1);
+                    let flight_id = st.next_flight_id;
                     let (tx, rx) = watch::channel(None);
-                    st.in_flight = Some(rx.clone());
+                    st.in_flight = Some((flight_id, rx.clone()));
                     Decision::SpawnAndReturn {
+                        flight_id,
                         rx,
                         tx,
                         wait: false,
                         immediate: false,
                     }
                 }
-            } else if let Some(rx) = st.in_flight.clone() {
-                Decision::Wait(rx)
+            } else if let Some((_, rx)) = st.in_flight.as_ref() {
+                Decision::Wait(rx.clone())
             } else {
                 // 该凭据首次查询：同步等待（最多 5s）拿到精确结果
+                st.next_flight_id = st.next_flight_id.wrapping_add(1);
+                let flight_id = st.next_flight_id;
                 let (tx, rx) = watch::channel(None);
-                st.in_flight = Some(rx.clone());
+                st.in_flight = Some((flight_id, rx.clone()));
                 Decision::SpawnAndReturn {
+                    flight_id,
                     rx,
                     tx,
                     wait: true,
@@ -362,6 +379,7 @@ impl FeatureConfigCache {
             Decision::Immediate(val) => return val,
             Decision::Wait(rx) => rx,
             Decision::SpawnAndReturn {
+                flight_id,
                 rx,
                 tx,
                 wait,
@@ -373,7 +391,30 @@ impl FeatureConfigCache {
                     effective_proxy,
                 );
                 let slot_bg = slot.clone();
+                let fetch_identity = identity;
                 tokio::spawn(async move {
+                    // RAII 守卫：即便异步任务被取消或 panic，也确保清掉本次 flight_id 的 in_flight 占位。
+                    struct InFlightCleanup {
+                        slot: Arc<FlagSlot>,
+                        flight_id: u64,
+                    }
+                    impl Drop for InFlightCleanup {
+                        fn drop(&mut self) {
+                            let mut st = self.slot.state.lock();
+                            if st
+                                .in_flight
+                                .as_ref()
+                                .is_some_and(|(id, _)| *id == self.flight_id)
+                            {
+                                st.in_flight = None;
+                            }
+                        }
+                    }
+                    let _cleanup = InFlightCleanup {
+                        slot: slot_bg.clone(),
+                        flight_id,
+                    };
+
                     let outcome = match prepared {
                         Ok((client, request)) => fetch_feature_flag(client, request).await,
                         Err(err) => Err(err),
@@ -381,32 +422,42 @@ impl FeatureConfigCache {
                     let done_now = Instant::now();
                     let final_value = {
                         let mut st = slot_bg.state.lock();
-                        st.in_flight = None;
-                        match outcome {
-                            Ok(enabled) => {
-                                if !st.known || st.responses != enabled {
+                        if st.in_flight.as_ref().is_some_and(|(id, _)| *id == flight_id) {
+                            st.in_flight = None;
+                        }
+                        if st.identity != fetch_identity {
+                            // 请求在途期间凭据身份已刷新（如 token 轮换），丢弃旧结果避免污染新身份 TTL。
+                            tracing::debug!(
+                                credential_id,
+                                "忽略已过期身份的 featureConfiguration 异步响应"
+                            );
+                        } else {
+                            match outcome {
+                                Ok(enabled) => {
+                                    if !st.known || st.responses != enabled {
+                                        tracing::debug!(
+                                            credential_id,
+                                            create_response_api = enabled,
+                                            "凭据 #{} featureConfiguration create_response_api = {}",
+                                            credential_id,
+                                            enabled
+                                        );
+                                    }
+                                    st.known = true;
+                                    st.failed = false;
+                                    st.responses = enabled;
+                                    st.until = Some(done_now + FEATURE_FLAG_TTL);
+                                }
+                                Err(err) => {
+                                    st.until = Some(done_now + FEATURE_FLAG_RETRY);
+                                    st.failed = !st.known;
                                     tracing::debug!(
                                         credential_id,
-                                        create_response_api = enabled,
-                                        "凭据 #{} featureConfiguration create_response_api = {}",
-                                        credential_id,
-                                        enabled
+                                        error = %err,
+                                        "读取凭据 #{} featureConfiguration 失败，暂沿用上次/旧端点状态",
+                                        credential_id
                                     );
                                 }
-                                st.known = true;
-                                st.failed = false;
-                                st.responses = enabled;
-                                st.until = Some(done_now + FEATURE_FLAG_TTL);
-                            }
-                            Err(err) => {
-                                st.until = Some(done_now + FEATURE_FLAG_RETRY);
-                                st.failed = !st.known;
-                                tracing::debug!(
-                                    credential_id,
-                                    error = %err,
-                                    "读取凭据 #{} featureConfiguration 失败，暂沿用上次/旧端点状态",
-                                    credential_id
-                                );
                             }
                         }
                         st.known && st.responses
@@ -744,13 +795,18 @@ fn convert_user_turn_items(msg: &Map<String, Value>) -> Vec<Value> {
             if bytes.is_empty() {
                 continue;
             }
-            let fmt = img
+            let fmt = match img
                 .get("format")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("png")
-                .to_ascii_lowercase();
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "jpg" => "jpeg".to_string(),
+                other => other.to_string(),
+            };
             media_parts.push(json!({
                 "type": "input_image",
                 "image_url": format!("data:image/{fmt};base64,{bytes}"),
@@ -844,6 +900,7 @@ pub fn map_responses_error_reason(status: u16, code: &str) -> String {
         "invalid_json" => "REQUEST_BODY_INVALID_JSON".to_string(),
         "kiro:model_requires_user_opt_in" => "MODEL_REQUIRES_USER_OPT_IN".to_string(),
         "credit_balance_exhausted" | "insufficient_quota" => "MONTHLY_REQUEST_COUNT".to_string(),
+        "temporarily_suspended" | "account_suspended" => "TEMPORARILY_SUSPENDED".to_string(),
         other => {
             if let Some(rest) = other.strip_prefix("kiro:") {
                 rest.to_ascii_uppercase()
@@ -905,7 +962,12 @@ pub fn normalize_responses_http_error(
         }
         body_retry_ms = parsed
             .get("retryAfterMilliseconds")
-            .and_then(Value::as_f64);
+            .and_then(Value::as_f64)
+            .or_else(|| {
+                parsed
+                    .pointer("/error/retryAfterMilliseconds")
+                    .and_then(Value::as_f64)
+            });
     }
 
     if message.is_empty() {
@@ -998,6 +1060,8 @@ pub struct ResponsesSseAdapter {
     last_call: Option<String>,
     /// 已打开尚未收尾的工具调用集合。
     open_calls: HashSet<String>,
+    /// 已收尾（含 incomplete）的工具调用集合，防止重复 `.done` 重新打开零参工具调用。
+    closed_calls: HashSet<String>,
     /// 已收到过任意参数分片的工具调用集合（避免 `.done` 重复吐参）。
     argued_calls: HashSet<String>,
     /// 已通过 `.delta` 流式输出过正文的片段（`"{item_id}\0{content_index}"`）。
@@ -1024,6 +1088,7 @@ impl ResponsesSseAdapter {
             call_names: HashMap::new(),
             last_call: None,
             open_calls: HashSet::new(),
+            closed_calls: HashSet::new(),
             argued_calls: HashSet::new(),
             text_streamed: HashSet::new(),
             reasoning_streamed: false,
@@ -1049,8 +1114,14 @@ impl ResponsesSseAdapter {
             if self.line_buf.last() == Some(&b'\r') {
                 self.line_buf.pop();
             }
-            let line = std::mem::take(&mut self.line_buf);
-            self.process_line(&line)?;
+            let parsed = parse_sse_line(&self.line_buf);
+            self.line_buf.clear();
+            if self.line_buf.capacity() > 64 * 1024 {
+                self.line_buf.shrink_to(4096);
+            }
+            if let Some(event) = parsed? {
+                self.process_event(&event);
+            }
             rest = &rest[nl_pos + 1..];
         }
 
@@ -1109,27 +1180,6 @@ impl ResponsesSseAdapter {
             headers,
             payload: payload.into_bytes(),
         });
-    }
-
-    fn process_line(&mut self, raw: &[u8]) -> ParseResult<()> {
-        let line = std::str::from_utf8(raw).map_err(|e| {
-            ParseError::HeaderParseFailed(format!("CreateResponse SSE 行非合法 UTF-8: {e}"))
-        })?;
-        let Some(data) = line.strip_prefix("data:") else {
-            // event:, id:, retry:, 注释与空行均跳过
-            return Ok(());
-        };
-        let data = data.trim();
-        if data.is_empty() || data == "[DONE]" {
-            return Ok(());
-        }
-        if !data.starts_with('{') {
-            tracing::debug!("跳过非 JSON 的 CreateResponse SSE 数据行: {:.200}", data);
-            return Ok(());
-        }
-        let event: Value = serde_json::from_str(data).map_err(ParseError::PayloadDeserialize)?;
-        self.process_event(&event);
-        Ok(())
     }
 
     fn process_event(&mut self, event: &Value) {
@@ -1276,6 +1326,9 @@ impl ResponsesSseAdapter {
         let Some(id) = first_non_empty_str(item, &["call_id", "id"]) else {
             return;
         };
+        if self.open_calls.contains(&id) || self.closed_calls.contains(&id) {
+            return;
+        }
         if let Some(item_id) = item
             .get("id")
             .and_then(Value::as_str)
@@ -1309,25 +1362,33 @@ impl ResponsesSseAdapter {
     }
 
     fn call_for(&self, event: &Value) -> Option<String> {
-        if let Some(item_id) = event
+        let explicit_item_id = event
             .get("item_id")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            if let Some(mapped) = self.call_ids.get(item_id) {
-                return Some(mapped.clone());
-            }
-        }
-        if let Some(call_id) = event
+            .filter(|s| !s.is_empty());
+        let explicit_call_id = event
             .get("call_id")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
+            .filter(|s| !s.is_empty());
+
+        if let Some(item_id) = explicit_item_id {
+            if let Some(mapped) = self.call_ids.get(item_id) {
+                return self.open_calls.contains(mapped).then(|| mapped.clone());
+            }
+        }
+        if let Some(call_id) = explicit_call_id {
             if self.open_calls.contains(call_id) {
                 return Some(call_id.to_string());
             }
         }
-        self.last_call.clone()
+        // 事件显式携带了 item_id 或 call_id 但未匹配到任何活跃调用时，绝不误路由到其它调用
+        if explicit_item_id.is_some() || explicit_call_id.is_some() {
+            return None;
+        }
+        self.last_call
+            .as_ref()
+            .filter(|id| self.open_calls.contains(*id))
+            .cloned()
     }
 
     fn finish_call(&mut self, item: &Map<String, Value>) {
@@ -1341,7 +1402,7 @@ impl ResponsesSseAdapter {
                 id = mapped.clone();
             }
         }
-        if id.is_empty() {
+        if id.is_empty() || self.closed_calls.contains(&id) {
             return;
         }
         if let Some(item_name) = item
@@ -1362,6 +1423,10 @@ impl ResponsesSseAdapter {
             self.start_call(item);
         }
         self.open_calls.remove(&id);
+        self.closed_calls.insert(id.clone());
+        if self.last_call.as_deref() == Some(id.as_str()) {
+            self.last_call = None;
+        }
 
         // 若上游标记该工具调用为 incomplete，不发出 stop=true，交由下游既有的截断检测/恢复处理
         if item.get("status").and_then(Value::as_str) == Some("incomplete") {
@@ -1492,16 +1557,11 @@ impl ResponsesSseAdapter {
                         .and_then(Value::as_str)
                         .filter(|s| matches!(*s, "credit" | "credits"))
                         .unwrap_or("credit");
-                    let unit_plural = if unit == "credits" {
-                        "credits"
-                    } else {
-                        "credits"
-                    };
                     self.emit_event(
                         "meteringEvent",
                         json!({
                             "unit": unit,
-                            "unitPlural": unit_plural,
+                            "unitPlural": "credits",
                             "usage": val,
                         }),
                     );
@@ -1542,7 +1602,16 @@ impl ResponsesSseAdapter {
             .and_then(Value::as_str)
             .unwrap_or_default();
 
-        let reason = map_responses_error_reason(0, &code);
+        let mut reason = map_responses_error_reason(0, &code);
+        if reason.is_empty() {
+            reason = match err_type.as_str() {
+                "insufficient_quota" | "credit_balance_exhausted" => {
+                    "MONTHLY_REQUEST_COUNT".to_string()
+                }
+                "too_many_requests" => "USER_REQUEST_RATE_EXCEEDED".to_string(),
+                _ => String::new(),
+            };
+        }
         let label = if !err_type.is_empty() {
             err_type.as_str()
         } else if !code.is_empty() {
@@ -1589,6 +1658,26 @@ impl ResponsesSseAdapter {
         }
         self.emit_error(error_code, Value::Object(payload).to_string());
     }
+}
+
+fn parse_sse_line(raw: &[u8]) -> ParseResult<Option<Value>> {
+    let line = std::str::from_utf8(raw).map_err(|e| {
+        ParseError::HeaderParseFailed(format!("CreateResponse SSE 行非合法 UTF-8: {e}"))
+    })?;
+    let Some(data) = line.strip_prefix("data:") else {
+        // event:, id:, retry:, 注释与空行均跳过
+        return Ok(None);
+    };
+    let data = data.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return Ok(None);
+    }
+    if !data.starts_with('{') {
+        tracing::debug!("跳过非 JSON 的 CreateResponse SSE 数据行: {:.200}", data);
+        return Ok(None);
+    }
+    let event: Value = serde_json::from_str(data).map_err(ParseError::PayloadDeserialize)?;
+    Ok(Some(event))
 }
 
 fn part_key(event: &Value) -> String {
@@ -1972,5 +2061,102 @@ mod tests {
         );
         assert_eq!(sig.status, 400);
         assert!(sig.body.contains("THINKING_SIGNATURE_INVALID"));
+
+        let suspended = normalize_responses_http_error(
+            403,
+            &http::HeaderMap::new(),
+            r#"{"error":{"code":"temporarily_suspended","message":"suspended"}}"#,
+        );
+        assert_eq!(suspended.status, 403);
+        assert!(suspended.body.contains("TEMPORARILY_SUSPENDED"));
+
+        let nested_retry = normalize_responses_http_error(
+            429,
+            &http::HeaderMap::new(),
+            r#"{"error":{"type":"too_many_requests","retryAfterMilliseconds":3200,"message":"slow"}}"#,
+        );
+        assert_eq!(nested_retry.retry_after_secs, Some(4));
+    }
+
+    #[test]
+    fn sse_adapter_prevents_duplicate_zero_arg_tool_and_misattributed_deltas() {
+        let sse = concat!(
+            // 1) 零参工具调用重复收到 .done，不能重复打开或重复吐 stop=true
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_zero\",\"name\":\"get_time\"}}\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_zero\",\"name\":\"get_time\"}}\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_zero\",\"name\":\"get_time\"}}\n",
+            // 2) 已关闭 call 后收到无 item_id 的游离 delta，或带未知 item_id 的 delta，不能误归属
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{\\\"stray\\\":1}\"}\n",
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_2\",\"type\":\"function_call\",\"call_id\":\"call_two\",\"name\":\"read_file\"}}\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_unknown\",\"delta\":\"{\\\"wrong\\\":true}\"}\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_2\",\"delta\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_2\",\"type\":\"function_call\",\"call_id\":\"call_two\",\"name\":\"read_file\"}}\n",
+            // 3) stream error 仅传 code="insufficient_quota" 或 "too_many_requests" 时仍应映射 reason
+            "data: {\"type\":\"error\",\"error\":{\"code\":\"insufficient_quota\",\"message\":\"no credits\"}}\n",
+            "data: {\"type\":\"error\",\"error\":{\"code\":\"too_many_requests\",\"message\":\"rate limited\"}}\n",
+        );
+
+        let mut adapter = ResponsesSseAdapter::new();
+        adapter.feed(sse.as_bytes()).unwrap();
+        let mut events = Vec::new();
+        while let Some(frame) = adapter.pop_frame() {
+            events.push(Event::from_frame(frame).unwrap());
+        }
+
+        let zero_events: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ToolUse(t) if t.tool_use_id == "call_zero" => Some(t),
+                _ => None,
+            })
+            .collect();
+        // start(1) + stop(1)，不会因第二次 .done 再发射第 3/4 个事件
+        assert_eq!(zero_events.len(), 2);
+        assert_eq!(zero_events.iter().filter(|t| t.stop).count(), 1);
+        assert!(zero_events.iter().all(|t| t.input.is_empty()));
+
+        let two_args: String = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ToolUse(t) if t.tool_use_id == "call_two" => Some(t.input.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(two_args, r#"{"path":"a.rs"}"#);
+
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Error { error_code, error_message }
+                if error_code == "AccessDeniedException" && error_message.contains("MONTHLY_REQUEST_COUNT")
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Error { error_code, error_message }
+                if error_code == "ThrottlingException" && error_message.contains("USER_REQUEST_RATE_EXCEEDED")
+        )));
+    }
+
+    #[test]
+    fn build_responses_body_normalizes_jpg_mime_type() {
+        let kiro_json = serde_json::json!({
+            "conversationState": {
+                "currentMessage": {
+                    "userInputMessage": {
+                        "content": "look",
+                        "modelId": "claude-sonnet-4.5",
+                        "images": [
+                            {"format": "JPG", "source": {"bytes": "AAAA"}}
+                        ]
+                    }
+                }
+            }
+        })
+        .to_string();
+        let out = build_responses_request_body(&kiro_json, None).unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            v["input"][0]["content"][1]["image_url"],
+            "data:image/jpeg;base64,AAAA"
+        );
     }
 }

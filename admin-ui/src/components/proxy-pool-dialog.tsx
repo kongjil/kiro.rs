@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import {
   Trash2,
@@ -100,6 +100,22 @@ export function ProxyPoolDialog({ open, onOpenChange, onSelectProxy }: ProxyPool
     enabled: open,
   })
 
+  useEffect(() => {
+    if (open) {
+      setQualityMinScore(undefined)
+      setPrecheckMinIps(undefined)
+      setQualityInterval(undefined)
+      setQualityConcurrency(undefined)
+    }
+  }, [open])
+
+  const parseIntDraft = (raw: string): number | undefined => {
+    const trimmed = raw.trim()
+    if (trimmed === '') return undefined
+    const parsed = Number(trimmed)
+    return Number.isFinite(parsed) ? Math.floor(parsed) : undefined
+  }
+
   const saveQualityMutation = useMutation({
     mutationFn: () => setProxyQualityConfig({
       enabled: qualityConfig?.enabled ?? true,
@@ -109,7 +125,12 @@ export function ProxyPoolDialog({ open, onOpenChange, onSelectProxy }: ProxyPool
       concurrency: qualityConcurrency ?? qualityConfig?.concurrency ?? 10,
       autoAssign: true,
     }),
-    onSuccess: () => {
+    onSuccess: (updated) => {
+      setQualityMinScore(undefined)
+      setPrecheckMinIps(undefined)
+      setQualityInterval(undefined)
+      setQualityConcurrency(undefined)
+      queryClient.setQueryData(['proxy-quality-config'], updated)
       toast.success('纯净度配置已保存')
       queryClient.invalidateQueries({ queryKey: ['proxy-quality-config'] })
     },
@@ -162,7 +183,12 @@ export function ProxyPoolDialog({ open, onOpenChange, onSelectProxy }: ProxyPool
   })
 
   const setGlobalProxyMutation = useMutation({
-    mutationFn: (url: string | null) => setGlobalProxy({ proxyUrl: url }),
+    mutationFn: (url: string | null) =>
+      setGlobalProxy({
+        proxyUrl: url,
+        proxyUsername: null,
+        proxyPassword: null,
+      }),
     onSuccess: (_, url) => {
       toast.success(url ? `已设置全局代理: ${maskProxyUrl(url)}` : '已清除全局代理')
       queryClient.invalidateQueries({ queryKey: ['global-proxy'] })
@@ -175,7 +201,7 @@ export function ProxyPoolDialog({ open, onOpenChange, onSelectProxy }: ProxyPool
   const addMutation = useMutation({
     mutationFn: () => addProxy({ url: newUrl.trim(), label: newLabel.trim() || undefined }),
     onSuccess: (entry) => {
-      toast.success(`代理已添加：${entry.url}`)
+      toast.success(`代理已添加：${maskProxyUrl(entry.url)}`)
       setNewUrl('')
       setNewLabel('')
       queryClient.invalidateQueries({ queryKey: ['proxy-pool'] })
@@ -414,16 +440,16 @@ export function ProxyPoolDialog({ open, onOpenChange, onSelectProxy }: ProxyPool
             </div>
             <div className="grid grid-cols-4 gap-2">
               <label className="text-xs text-muted-foreground">最低评分
-                <Input type="number" min={0} max={100} value={qualityMinScore ?? qualityConfig?.minScore ?? 50} onChange={(e) => setQualityMinScore(Number(e.target.value))} className="mt-1 h-8" />
+                <Input type="number" min={0} max={100} value={qualityMinScore ?? qualityConfig?.minScore ?? 50} onChange={(e) => setQualityMinScore(parseIntDraft(e.target.value))} className="mt-1 h-8" />
               </label>
               <label className="text-xs text-muted-foreground">检查间隔（秒）
-                <Input type="number" min={60} value={qualityInterval ?? qualityConfig?.intervalSecs ?? 6000} onChange={(e) => setQualityInterval(Number(e.target.value))} className="mt-1 h-8" />
+                <Input type="number" min={60} value={qualityInterval ?? qualityConfig?.intervalSecs ?? 6000} onChange={(e) => setQualityInterval(parseIntDraft(e.target.value))} className="mt-1 h-8" />
               </label>
               <label className="text-xs text-muted-foreground">并发
-                <Input type="number" min={1} max={64} value={qualityConcurrency ?? qualityConfig?.concurrency ?? 10} onChange={(e) => setQualityConcurrency(Number(e.target.value))} className="mt-1 h-8" />
+                <Input type="number" min={1} max={64} value={qualityConcurrency ?? qualityConfig?.concurrency ?? 10} onChange={(e) => setQualityConcurrency(parseIntDraft(e.target.value))} className="mt-1 h-8" />
               </label>
               <label className="text-xs text-muted-foreground">预检最少 IP
-                <Input type="number" min={0} value={precheckMinIps ?? qualityConfig?.precheckMinIps ?? 0} onChange={(e) => setPrecheckMinIps(Number(e.target.value))} className="mt-1 h-8" />
+                <Input type="number" min={0} value={precheckMinIps ?? qualityConfig?.precheckMinIps ?? 0} onChange={(e) => setPrecheckMinIps(parseIntDraft(e.target.value))} className="mt-1 h-8" />
               </label>
             </div>
             <div className="flex gap-2">

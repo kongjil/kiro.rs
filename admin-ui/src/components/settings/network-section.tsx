@@ -98,6 +98,7 @@ function AccountProxySetting() {
       return runProxyQualityCheck()
     },
     onSuccess: (result) => {
+      setPrecheckMinIps(undefined)
       queryClient.invalidateQueries({ queryKey: ['proxy-pool'] })
       queryClient.invalidateQueries({ queryKey: ['credentials'] })
       queryClient.invalidateQueries({ queryKey: ['proxy-quality-config'] })
@@ -184,7 +185,17 @@ function AccountProxySetting() {
               type="number"
               min={0}
               value={precheckMinIps ?? qualityConfig?.precheckMinIps ?? 0}
-              onChange={(event) => setPrecheckMinIps(Math.max(0, Number(event.target.value)))}
+              onChange={(event) => {
+                const raw = event.target.value.trim()
+                if (raw === '') {
+                  setPrecheckMinIps(0)
+                  return
+                }
+                const parsed = Number(raw)
+                if (Number.isFinite(parsed)) {
+                  setPrecheckMinIps(Math.max(0, Math.floor(parsed)))
+                }
+              }}
               className="mt-1 h-8 w-36"
             />
           </label>
@@ -216,7 +227,7 @@ function AccountProxySetting() {
           {enabledProxies.map((proxy) => (
             <div key={proxy.id} className="flex items-center justify-between gap-2 rounded px-1 py-1 text-xs">
               <div className="min-w-0">
-                <div className="truncate font-mono" title={proxy.url}>{maskProxyUrl(proxy.url)}</div>
+                <div className="truncate font-mono" title={maskProxyUrl(proxy.url)}>{maskProxyUrl(proxy.url)}</div>
                 <div className="mt-0.5 flex flex-wrap gap-2 text-muted-foreground">
                   {proxy.observedIp && <span>出口 IP {proxy.observedIp}</span>}
                   {proxy.credentialCount > 0 && <span>绑定 {proxy.credentialCount} 个账号</span>}

@@ -121,7 +121,12 @@ pub async fn post_chat_completions(
 ) -> Response {
     key_ctx.polarity_already_applied |=
         super::middleware::headers_indicate_polarity_applied(&headers);
-    let hide_credits = key_ctx.hide_credit_fields;
+    let hide_credits = key_ctx.hide_credit_fields
+        || state
+            .client_keys
+            .as_ref()
+            .is_some_and(|mgr| mgr.hide_credit_fields_of(key_ctx.key_id));
+    key_ctx.hide_credit_fields = hide_credits;
     let want_stream = req.stream;
     let reasoning_explicitly_disabled = req
         .reasoning_effort
@@ -362,8 +367,10 @@ fn openai_to_anthropic(
                             .and_then(|f| f.get("arguments"))
                             .and_then(|v| v.as_str())
                             .unwrap_or("{}");
-                        let input: Value =
-                            serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+                        let input: Value = match serde_json::from_str(args_str) {
+                            Ok(v @ Value::Object(_)) => v,
+                            _ => json!({}),
+                        };
                         blocks.push(json!({
                             "type": "tool_use",
                             "id": id,

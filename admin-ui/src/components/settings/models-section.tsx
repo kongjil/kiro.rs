@@ -178,23 +178,41 @@ export function ModelsSection() {
   }
 
   const apply = () => {
+    const seenIds = new Set<string>()
     for (let i = 0; i < drafts.length; i++) {
       const m = drafts[i]
-      if (!m.id.trim()) {
+      const trimmedId = m.id.trim()
+      const trimmedBackendId = m.backendId.trim()
+      if (!trimmedId) {
         toast.error(`第 ${i + 1} 条模型的 id 不能为空`)
         return
       }
-      if (!m.backendId.trim()) {
-        toast.error(`第 ${i + 1} 条模型（${m.id || '未命名'}）的 backendId 不能为空`)
+      if (seenIds.has(trimmedId)) {
+        toast.error(`第 ${i + 1} 条模型的 id（${trimmedId}）重复`)
+        return
+      }
+      seenIds.add(trimmedId)
+      if (!trimmedBackendId) {
+        toast.error(`第 ${i + 1} 条模型（${trimmedId}）的 backendId 不能为空`)
+        return
+      }
+      if (m.contextWindow !== undefined && (!Number.isFinite(m.contextWindow) || m.contextWindow <= 0)) {
+        toast.error(`第 ${i + 1} 条模型（${trimmedId}）的上下文窗口需为正整数`)
+        return
+      }
+      if (m.maxTokens !== undefined && (!Number.isFinite(m.maxTokens) || m.maxTokens <= 0)) {
+        toast.error(`第 ${i + 1} 条模型（${trimmedId}）的最大 tokens 需为正整数`)
         return
       }
     }
     const clean = drafts.map((m) => ({
       ...m,
+      id: m.id.trim(),
+      backendId: m.backendId.trim(),
       displayName: m.displayName?.trim() || undefined,
       ownedBy: m.ownedBy?.trim() || undefined,
-      contextWindow: m.contextWindow ?? undefined,
-      maxTokens: m.maxTokens ?? undefined,
+      contextWindow: m.contextWindow !== undefined ? Math.floor(m.contextWindow) : undefined,
+      maxTokens: m.maxTokens !== undefined ? Math.floor(m.maxTokens) : undefined,
     }))
     saveCustom(
       { models: clean },

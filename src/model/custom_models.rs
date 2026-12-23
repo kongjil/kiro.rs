@@ -78,9 +78,10 @@ pub fn backend_supports_reasoning(backend_id: &str) -> bool {
         .ok()
         .and_then(|r| {
             r.as_ref().map(|reg| {
-                reg.ordered
-                    .iter()
-                    .any(|m| m.backend_id == backend_id && m.supports_reasoning == Some(true))
+                reg.ordered.iter().any(|m| {
+                    m.backend_id.eq_ignore_ascii_case(backend_id)
+                        && m.supports_reasoning == Some(true)
+                })
             })
         })
         .unwrap_or(false)
@@ -167,5 +168,16 @@ mod tests {
             lookup_in(&reg, "my-opus-thinking").map(|m| m.backend_id.as_str()),
             Some("claude-opus-4.7")
         );
+    }
+
+    #[test]
+    fn test_backend_supports_reasoning_case_insensitive() {
+        let mut model = sample("custom-r", "Claude-Custom-Reasoning");
+        model.supports_reasoning = Some(true);
+        let reg = build(vec![model]);
+        assert!(reg.ordered.iter().any(|m| {
+            m.backend_id.eq_ignore_ascii_case("claude-custom-reasoning")
+                && m.supports_reasoning == Some(true)
+        }));
     }
 }

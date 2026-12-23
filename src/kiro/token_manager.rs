@@ -1507,6 +1507,8 @@ pub struct MultiTokenManager {
     proxy_direct_fallback_enabled: AtomicBool,
     /// 最近一次统计持久化时间（用于 debounce）
     last_stats_save_at: Mutex<Option<Instant>>,
+    /// 统计缓存文件写入锁，串行化 `kiro_stats.json` 的快照与原子落盘，避免并发写盘互相踩踏。
+    stats_write_lock: Mutex<()>,
     /// 统计数据是否有未落盘更新
     stats_dirty: AtomicBool,
     /// 每个凭据最后一次成功加载的完整模型列表。
@@ -1630,20 +1632,18 @@ pub struct ExternalIdpReloginCredentials {
 /// - 未分组账号按 `default` 处理。
 /// - 请求分组 scope 使用 `|` 分隔；任一请求分组命中账号分组即可调用。
 fn group_matches(cred_groups: &[String], group: Option<&str>) -> bool {
-    let requested: Vec<&str> = group
+    group
         .unwrap_or("default")
         .split('|')
         .map(str::trim)
         .filter(|g| !g.is_empty())
-        .collect();
-    let effective_credentials: Vec<&str> = if cred_groups.is_empty() {
-        vec!["default"]
-    } else {
-        cred_groups.iter().map(String::as_str).collect()
-    };
-    requested
-        .iter()
-        .any(|requested_group| effective_credentials.iter().any(|g| g == requested_group))
+        .any(|requested_group| {
+            if cred_groups.is_empty() {
+                requested_group == "default"
+            } else {
+                cred_groups.iter().any(|g| g == requested_group)
+            }
+        })
 }
 
 /// 计算用于 `min_by_key` 的优先级排序键
@@ -1927,6 +1927,7 @@ impl MultiTokenManager {
             proxy_auto_rotate_enabled: AtomicBool::new(proxy_auto_rotate_enabled),
             proxy_direct_fallback_enabled: AtomicBool::new(proxy_direct_fallback_enabled),
             last_stats_save_at: Mutex::new(None),
+            stats_write_lock: Mutex::new(()),
             stats_dirty: AtomicBool::new(false),
             model_cache: Mutex::new(HashMap::new()),
             refused_models: Mutex::new(HashMap::new()),
@@ -2034,12 +2035,16 @@ impl MultiTokenManager {
             .unwrap_or(0)
     }
 
+    fn clear_refused_models(&self, id: u64) {
+        self.refused_models.lock().remove(&id);
+        self.last_refusal_model_refresh.lock().remove(&id);
+    }
+
     fn invalidate_model_cache(&self, id: u64) {
         let mut generations = self.model_cache_generations.lock();
         *generations.entry(id).or_insert(0) += 1;
         self.model_cache.lock().remove(&id);
-        self.refused_models.lock().remove(&id);
-        self.last_refusal_model_refresh.lock().remove(&id);
+        self.clear_refused_models(id);
     }
 
     fn remove_model_cache(&self, id: u64) {
@@ -2507,6 +2512,27 @@ impl MultiTokenManager {
         self.entry_available_for_request(entry, model, group, now) && !self.concurrency_full(entry)
     }
 
+    /// 单次检查凭据是否可选并返回其模型支持状态，避免 balanced 选号时对每个候选重复加锁查询。
+    fn entry_model_support_if_pickable(
+        &self,
+        entry: &CredentialEntry,
+        model: Option<&str>,
+        group: Option<&str>,
+        now: Instant,
+        need_slot: bool,
+    ) -> Option<CachedModelSupport> {
+        if entry.disabled
+            || entry.throttled_until.is_some_and(|until| until > now)
+            || self.rpm_exceeded(entry, now)
+            || (need_slot && self.concurrency_full(entry))
+            || !group_matches(&entry.credentials.groups, group)
+        {
+            return None;
+        }
+        let support = self.cached_model_support(entry.id, model);
+        (support != CachedModelSupport::Unsupported).then_some(support)
+    }
+
     /// 选号用的可用性判断：`need_slot` 为 false（MCP、Admin 只读查询）时不看并发位。
     fn entry_pickable(
         &self,
@@ -2813,8 +2839,13 @@ impl MultiTokenManager {
                 let mut candidates: Vec<(usize, CachedModelSupport)> = entries
                     .iter()
                     .enumerate()
-                    .filter(|(_, e)| pickable(e))
-                    .map(|(idx, e)| (idx, self.cached_model_support(e.id, model)))
+                    .filter_map(|(idx, e)| {
+                        if skip.is_some_and(|s| s.contains(&e.id)) {
+                            return None;
+                        }
+                        self.entry_model_support_if_pickable(e, model, group, now, need_slot)
+                            .map(|support| (idx, support))
+                    })
                     .collect();
 
                 if candidates.is_empty() {
@@ -3634,13 +3665,15 @@ impl MultiTokenManager {
         tracing::info!("已从缓存加载 {} 条统计数据", stats.len());
     }
 
-    /// 将当前统计数据持久化到磁盘
-    fn save_stats(&self) {
+    /// 将当前统计数据持久化到磁盘（串行 + 原子写盘，避免并发踩踏与文件截断）
+    fn save_stats(&self) -> bool {
         let path = match self.stats_path() {
             Some(p) => p,
-            None => return,
+            None => return false,
         };
 
+        // 持 stats_write_lock 覆盖「快照 + 序列化 + 原子写盘」临界区，锁序恒为 stats_write_lock -> entries.lock
+        let _write_guard = self.stats_write_lock.lock();
         let stats: HashMap<String, StatsEntry> = {
             let entries = self.entries.lock();
             entries
@@ -3660,14 +3693,28 @@ impl MultiTokenManager {
 
         match serde_json::to_string_pretty(&stats) {
             Ok(json) => {
-                if let Err(e) = std::fs::write(&path, json) {
+                let write_atomic = || crate::model::config::atomic_write_file(&path, json.as_bytes());
+                let write_result = match tokio::runtime::Handle::try_current() {
+                    Ok(handle)
+                        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+                    {
+                        tokio::task::block_in_place(write_atomic)
+                    }
+                    _ => write_atomic(),
+                };
+                if let Err(e) = write_result {
                     tracing::warn!("保存统计缓存失败: {}", e);
+                    false
                 } else {
                     *self.last_stats_save_at.lock() = Some(Instant::now());
                     self.stats_dirty.store(false, Ordering::Relaxed);
+                    true
                 }
             }
-            Err(e) => tracing::warn!("序列化统计数据失败: {}", e),
+            Err(e) => {
+                tracing::warn!("序列化统计数据失败: {}", e);
+                false
+            }
         }
     }
 
@@ -3675,16 +3722,27 @@ impl MultiTokenManager {
     fn save_stats_debounced(&self) {
         self.stats_dirty.store(true, Ordering::Relaxed);
 
-        let should_flush = {
-            let last = *self.last_stats_save_at.lock();
-            match last {
+        // 在同一把锁内抢占本周期落盘权，防止并发线程同时越过防抖阈值重复写盘
+        let claimed = {
+            let mut last = self.last_stats_save_at.lock();
+            let due = match *last {
                 Some(last_saved_at) => last_saved_at.elapsed() >= STATS_SAVE_DEBOUNCE,
                 None => true,
+            };
+            if due {
+                let prev = *last;
+                *last = Some(Instant::now());
+                Some(prev)
+            } else {
+                None
             }
         };
 
-        if should_flush {
-            self.save_stats();
+        if let Some(prev) = claimed {
+            if !self.save_stats() {
+                *self.last_stats_save_at.lock() = prev;
+                self.stats_dirty.store(true, Ordering::Relaxed);
+            }
         }
     }
 
@@ -3942,12 +4000,13 @@ impl MultiTokenManager {
             }
             if switch_needed {
                 let now = Instant::now();
+                let invert = self.invert_priority.load(Ordering::Relaxed);
                 if let Some(next) = entries
                     .iter()
                     .filter(|entry| {
                         self.entry_available_for_request(entry, None, None, now)
                     })
-                    .min_by_key(|e| (e.credentials.priority, e.id))
+                    .min_by_key(|e| (priority_key(e.credentials.priority, invert), e.id))
                 {
                     *current_id = next.id;
                     tracing::info!("封号排查：当前凭据已被封禁，已切换到凭据 #{}", next.id);
@@ -4711,6 +4770,7 @@ impl MultiTokenManager {
 
     /// 更新月度额度自动恢复开关，并持久化到 config.json。
     pub fn set_quota_reset_recovery_enabled(&self, enabled: bool) -> anyhow::Result<()> {
+        let _update_guard = self.runtime_config_update_lock.lock();
         let previous = self.quota_reset_recovery_enabled.swap(enabled, Ordering::Relaxed);
         if previous == enabled {
             return Ok(());
@@ -4759,6 +4819,7 @@ impl MultiTokenManager {
             }
             entry.reset_health();
         }
+        self.clear_refused_models(id);
         self.select_highest_priority();
         // 持久化更改
         self.persist_credentials()?;
@@ -4906,6 +4967,7 @@ impl MultiTokenManager {
                             &current_creds,
                             &new_creds,
                         )?;
+                        entry.refresh_failure_count = 0;
                     }
                     if let Err(e) = self.persist_credentials() {
                         tracing::warn!("预探针刷新 Token 后持久化失败（不影响本次探测）: {}", e);
@@ -4987,6 +5049,7 @@ impl MultiTokenManager {
                         let entry = entries.iter_mut().find(|entry| entry.id == id)
                             .ok_or_else(|| anyhow::anyhow!("凭据 #{} 不存在", id))?;
                         merge_refreshed_credentials(&mut entry.credentials, &current_creds, &new_creds)?;
+                        entry.refresh_failure_count = 0;
                     }
                     // 持久化失败只记录警告，不影响本次请求
                     if let Err(e) = self.persist_credentials() {
@@ -5137,6 +5200,7 @@ impl MultiTokenManager {
                     let entry = entries.iter_mut().find(|entry| entry.id == id)
                         .ok_or_else(|| anyhow::anyhow!("凭据 #{} 不存在", id))?;
                     merge_refreshed_credentials(&mut entry.credentials, &current_creds, &new_creds)?;
+                    entry.refresh_failure_count = 0;
                 }
                 // 持久化失败只记录警告，不影响本次请求
                 if let Err(e) = self.persist_credentials() {
@@ -5177,7 +5241,9 @@ impl MultiTokenManager {
         &self,
         id: u64,
     ) -> anyhow::Result<ListAvailableModelsResponse> {
-        self.refresh_model_cache_for(id, true).await
+        let response = self.refresh_model_cache_for(id, true).await?;
+        self.clear_refused_models(id);
+        Ok(response)
     }
 
     /// 使用账号池当前选中的可用凭据实时查询模型列表（Admin 全局模型视图）。
@@ -5193,6 +5259,7 @@ impl MultiTokenManager {
             .await?;
         let id = context.id;
         let response = self.refresh_model_cache_for(id, true).await?;
+        self.clear_refused_models(id);
         Ok((id, response, is_balanced))
     }
 
@@ -5252,6 +5319,7 @@ impl MultiTokenManager {
                         let entry = entries.iter_mut().find(|entry| entry.id == id)
                             .ok_or_else(|| anyhow::anyhow!("凭据 #{} 不存在", id))?;
                         merge_refreshed_credentials(&mut entry.credentials, &current_creds, &new_creds)?;
+                        entry.refresh_failure_count = 0;
                     }
                     if let Err(e) = self.persist_credentials() {
                         tracing::warn!("Token 刷新后持久化失败（不影响本次请求）: {}", e);
@@ -5378,6 +5446,16 @@ impl MultiTokenManager {
             }
         }
 
+        // 在首次 refresh_token 之前冻结 machineId：确保入库持久化的 machineId 与首次
+        // /refreshToken 请求头中发送的设备指纹严格一致，即使上游轮换了 refreshToken。
+        let frozen_machine_id = new_cred
+            .machine_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| machine_id::generate_from_credentials(&new_cred, &self.config));
+
         // 3. 验证凭据有效性（API Key 无需网络刷新）
         let mut validated_cred = if new_cred.is_api_key_credential() {
             new_cred.clone()
@@ -5387,8 +5465,8 @@ impl MultiTokenManager {
             refresh_token(&new_cred, &self.config, effective_proxy.as_ref()).await?
         };
 
-        // 捕获原始输入的去重指纹。刷新可能轮换 refreshToken，且下方 step 5 会把
-        // new_cred 的字段 move 走，故必须在此处（字段尚完整时）取指纹，
+        // 捕获原始输入与刷新后轮换结果的去重指纹。刷新可能轮换 refreshToken，
+        // 且下方 step 5 会把 new_cred 的字段 move 走，故在字段尚完整时同时记录两份指纹，
         // 供插入临界区的权威去重重检使用。
         let dedup_is_api_key = new_cred.is_api_key_credential();
         let dedup_hash: Option<String> = if dedup_is_api_key {
@@ -5399,6 +5477,15 @@ impl MultiTokenManager {
                 .map(sha256_hex)
         } else {
             new_cred.refresh_token.as_deref().map(sha256_hex)
+        };
+        let rotated_dedup_hash: Option<String> = if dedup_is_api_key {
+            None
+        } else {
+            validated_cred
+                .refresh_token
+                .as_deref()
+                .map(sha256_hex)
+                .filter(|h| dedup_hash.as_deref() != Some(h.as_str()))
         };
 
         // 4. 分配新 ID。必须使用单调计数器，不能按当前 entries 最大值重算；
@@ -5412,7 +5499,11 @@ impl MultiTokenManager {
         validated_cred.auth_method = new_cred.auth_method.as_deref().map(|m| {
             crate::kiro::model::credentials::canonicalize_auth_method_value(m).to_string()
         });
-        if new_cred.profile_arn.is_some() {
+        if new_cred
+            .profile_arn
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
             validated_cred.profile_arn = new_cred.profile_arn;
         }
         validated_cred.provider = new_cred.provider;
@@ -5425,18 +5516,7 @@ impl MultiTokenManager {
         validated_cred.region = new_cred.region;
         validated_cred.auth_region = new_cred.auth_region;
         validated_cred.api_region = new_cred.api_region;
-        validated_cred.machine_id = new_cred
-            .machine_id
-            .map(|m| m.trim().to_string())
-            .filter(|m| !m.is_empty());
-        // 运行时新加/导入/OAuth 登录入库的凭据立即冻结并持久化 machineId，
-        // 避免首次 OAuth refreshToken 轮换后派生出完全不同的新硬件设备指纹。
-        if validated_cred.machine_id.is_none() {
-            validated_cred.machine_id = Some(machine_id::generate_from_credentials(
-                &validated_cred,
-                &self.config,
-            ));
-        }
+        validated_cred.machine_id = Some(frozen_machine_id);
         validated_cred.email = new_cred.email;
         validated_cred.proxy_url = new_cred.proxy_url;
         validated_cred.proxy_username = new_cred.proxy_username;
@@ -5476,14 +5556,18 @@ impl MultiTokenManager {
             // add_credential 通过了步骤 2 的预去重并已插入同一凭据。故在持锁的
             // 插入点用原始输入指纹再做一次权威去重，关闭 TOCTOU（如命中则 bail，
             // next_id 即便已自增也只是跳号，无副作用）。
-            if let Some(hash) = &dedup_hash {
+            if dedup_hash.is_some() || rotated_dedup_hash.is_some() {
                 let dup = entries.iter().any(|e| {
                     let entry_hash = if dedup_is_api_key {
                         e.credentials.kiro_api_key.as_deref().map(sha256_hex)
                     } else {
                         e.credentials.refresh_token.as_deref().map(sha256_hex)
                     };
-                    entry_hash.as_deref() == Some(hash.as_str())
+                    let Some(eh) = entry_hash.as_deref() else {
+                        return false;
+                    };
+                    dedup_hash.as_deref() == Some(eh)
+                        || rotated_dedup_hash.as_deref() == Some(eh)
                 });
                 if dup {
                     let msg = if dedup_is_api_key {
@@ -11752,6 +11836,114 @@ mod tests {
             Some("http://10.0.0.254:8080")
         );
         assert!(candidates[1].is_none());
+    }
+
+    #[test]
+    fn batch_mark_suspended_respects_invert_priority() {
+        let mut config = Config::default();
+        config.invert_priority = true;
+        let creds = vec![
+            KiroCredentials {
+                id: Some(1),
+                priority: 100,
+                auth_method: Some("api_key".into()),
+                kiro_api_key: Some("ksk_inv_1".into()),
+                ..Default::default()
+            },
+            KiroCredentials {
+                id: Some(2),
+                priority: 10,
+                auth_method: Some("api_key".into()),
+                kiro_api_key: Some("ksk_inv_2".into()),
+                ..Default::default()
+            },
+            KiroCredentials {
+                id: Some(3),
+                priority: 80,
+                auth_method: Some("api_key".into()),
+                kiro_api_key: Some("ksk_inv_3".into()),
+                ..Default::default()
+            },
+        ];
+        let manager = MultiTokenManager::new(config, creds, None, None, false).unwrap();
+        // invert_priority=true 时初始应选中 priority 最大的 #1
+        assert_eq!(manager.snapshot().current_id, 1);
+
+        let updated = manager.batch_mark_suspended(&[1]).unwrap();
+        assert_eq!(updated, vec![1]);
+        // 切走后应选剩下中 priority 最大的 #3（priority=80），而非 #2（priority=10）
+        assert_eq!(manager.snapshot().current_id, 3);
+    }
+
+    #[tokio::test]
+    async fn reset_and_enable_and_manual_model_refresh_clear_refused_models() {
+        let cred = KiroCredentials {
+            id: Some(1),
+            auth_method: Some("api_key".into()),
+            kiro_api_key: Some("ksk_refusal_clear_test".into()),
+            ..Default::default()
+        };
+        let manager = Arc::new(
+            MultiTokenManager::new(Config::default(), vec![cred], None, None, false).unwrap(),
+        );
+        manager.set_test_models_fetcher(Arc::new(|_id| {
+            Box::pin(async {
+                Ok(ListAvailableModelsResponse {
+                    models: vec![UpstreamModel {
+                        model_id: "claude-opus-4.6".to_string(),
+                        model_name: Some("Claude Opus 4.6".to_string()),
+                        description: None,
+                        token_limits: None,
+                        rate_multiplier: None,
+                        rate_unit: None,
+                        additional_model_request_fields_schema: None,
+                    }],
+                })
+            })
+        }));
+
+        // 1) 运行期拒绝 opus 后，即使重拉过缓存也被局部拒绝表拦截；手动 reset_and_enable 应立即清除
+        manager.report_model_refused_for_request(1, "claude-opus-4.6", None);
+        assert_eq!(
+            manager.cached_model_support(1, Some("claude-opus-4.6")),
+            CachedModelSupport::Unsupported
+        );
+        manager.reset_and_enable(1).unwrap();
+        assert_ne!(
+            manager.cached_model_support(1, Some("claude-opus-4.6")),
+            CachedModelSupport::Unsupported
+        );
+
+        // 2) 再次拒绝 opus 后，手动刷新模型列表（get_available_models_for）成功应清除局部拒绝表
+        manager.report_model_refused_for_request(1, "claude-opus-4.6", None);
+        assert_eq!(
+            manager.cached_model_support(1, Some("claude-opus-4.6")),
+            CachedModelSupport::Unsupported
+        );
+        let resp = manager.get_available_models_for(1).await.unwrap();
+        assert_eq!(resp.models.len(), 1);
+        assert_eq!(
+            manager.cached_model_support(1, Some("claude-opus-4.6")),
+            CachedModelSupport::Confirmed
+        );
+    }
+
+    #[test]
+    fn group_matches_zero_alloc_preserves_exact_semantics() {
+        let empty: Vec<String> = vec![];
+        let vip = vec!["vip".to_string(), "pro".to_string()];
+
+        assert!(group_matches(&empty, None));
+        assert!(group_matches(&empty, Some("default")));
+        assert!(group_matches(&empty, Some(" vip | default ")));
+        assert!(!group_matches(&empty, Some("vip")));
+        assert!(!group_matches(&empty, Some("")));
+        assert!(!group_matches(&empty, Some(" | ")));
+
+        assert!(!group_matches(&vip, None));
+        assert!(group_matches(&vip, Some("pro")));
+        assert!(group_matches(&vip, Some("free|vip")));
+        assert!(!group_matches(&vip, Some("free|basic")));
     }
 }
 

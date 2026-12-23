@@ -62,25 +62,45 @@ pub struct HeaderInterpolationContext<'a> {
 }
 
 impl<'a> HeaderInterpolationContext<'a> {
-    /// 对模板字符串中的占位变量进行替换
+    /// 对模板字符串中的占位变量进行单遍扫描替换（防止二阶模板注入，同时减少中间字符串分配）。
     pub fn interpolate(&self, template: &str) -> String {
-        let mut result = template.to_string();
-        result = result.replace("{trace_id}", self.trace_id);
-        result = result.replace("{request_id}", self.trace_id);
-        result = result.replace("{model}", self.model);
-        if let Some(key_id) = self.key_id {
-            result = result.replace("{key_id}", &key_id.to_string());
-        } else {
-            result = result.replace("{key_id}", "");
+        use std::fmt::Write as _;
+
+        let mut out = String::with_capacity(template.len());
+        let mut rest = template;
+        while let Some(open) = rest.find('{') {
+            out.push_str(&rest[..open]);
+            let after_open = &rest[open + 1..];
+            let Some(close) = after_open.find('}') else {
+                out.push_str(&rest[open..]);
+                return out;
+            };
+            let token = &after_open[..close];
+            match token {
+                "trace_id" | "request_id" => out.push_str(self.trace_id),
+                "model" => out.push_str(self.model),
+                "key_id" => {
+                    if let Some(key_id) = self.key_id {
+                        let _ = write!(out, "{key_id}");
+                    }
+                }
+                "group" => out.push_str(self.group.unwrap_or("")),
+                "credential_id" => {
+                    if let Some(cred_id) = self.credential_id {
+                        let _ = write!(out, "{cred_id}");
+                    }
+                }
+                "client_ip" => out.push_str(self.client_ip.unwrap_or("")),
+                _ => {
+                    out.push('{');
+                    out.push_str(token);
+                    out.push('}');
+                }
+            }
+            rest = &after_open[close + 1..];
         }
-        result = result.replace("{group}", self.group.unwrap_or(""));
-        if let Some(cred_id) = self.credential_id {
-            result = result.replace("{credential_id}", &cred_id.to_string());
-        } else {
-            result = result.replace("{credential_id}", "");
-        }
-        result = result.replace("{client_ip}", self.client_ip.unwrap_or(""));
-        result
+        out.push_str(rest);
+        out
     }
 }
 
@@ -358,5 +378,22 @@ mod tests {
         service.set_custom_headers(request()).unwrap();
         assert_eq!(headers.get_rules(), Config::load(&config_path).unwrap().custom_headers);
         std::fs::remove_file(&config_path).unwrap();
+    }
+
+    #[test]
+    fn interpolate_prevents_second_order_placeholder_injection() {
+        let ctx = HeaderInterpolationContext {
+            trace_id: "trace-1",
+            model: "{credential_id}-{key_id}-{client_ip}-{group}",
+            key_id: Some(99),
+            group: Some("vip"),
+            credential_id: Some(7),
+            client_ip: Some("10.0.0.1"),
+        };
+        let rendered = ctx.interpolate("m={model};id={credential_id};u={unknown}");
+        assert_eq!(
+            rendered,
+            "m={credential_id}-{key_id}-{client_ip}-{group};id=7;u={unknown}"
+        );
     }
 }

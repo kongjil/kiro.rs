@@ -225,7 +225,12 @@ pub async fn post_responses(
 ) -> Response {
     key_ctx.polarity_already_applied |=
         super::middleware::headers_indicate_polarity_applied(&headers);
-    let hide_credits = key_ctx.hide_credit_fields;
+    let hide_credits = key_ctx.hide_credit_fields
+        || state
+            .client_keys
+            .as_ref()
+            .is_some_and(|mgr| mgr.hide_credit_fields_of(key_ctx.key_id));
+    key_ctx.hide_credit_fields = hide_credits;
 
     let operation = match compaction::classify(&req.input) {
         Ok(operation) => operation,
@@ -2112,9 +2117,11 @@ fn responses_streaming_response(
 
 pub(super) fn take_sse_frames(buffer: &mut Vec<u8>) -> Vec<Vec<u8>> {
     let mut frames = Vec::new();
-    loop {
-        let lf = buffer.windows(2).position(|window| window == b"\n\n");
-        let crlf = buffer.windows(4).position(|window| window == b"\r\n\r\n");
+    let mut cursor = 0usize;
+    while cursor < buffer.len() {
+        let slice = &buffer[cursor..];
+        let lf = slice.windows(2).position(|window| window == b"\n\n");
+        let crlf = slice.windows(4).position(|window| window == b"\r\n\r\n");
         let delimiter = match (lf, crlf) {
             (Some(a), Some(b)) if a <= b => Some((a, 2)),
             (Some(_), Some(b)) => Some((b, 4)),
@@ -2125,11 +2132,14 @@ pub(super) fn take_sse_frames(buffer: &mut Vec<u8>) -> Vec<Vec<u8>> {
         let Some((position, length)) = delimiter else {
             break;
         };
-        let frame = buffer.drain(..position).collect::<Vec<_>>();
-        buffer.drain(..length);
+        let frame = &slice[..position];
         if frame.iter().any(|byte| !byte.is_ascii_whitespace()) {
-            frames.push(frame);
+            frames.push(frame.to_vec());
         }
+        cursor += position + length;
+    }
+    if cursor > 0 {
+        buffer.drain(..cursor);
     }
     frames
 }
@@ -3929,5 +3939,15 @@ mod tests {
         assert!(!sse.contains("credit_unit"), "{sse}");
         assert!(sse.contains("\"input_tokens\":8"), "{sse}");
         assert!(sse.contains("\"output_tokens\":4"), "{sse}");
+    }
+
+    #[test]
+    fn take_sse_frames_single_drain_handles_mixed_delimiters_and_partial_tail() {
+        let mut buf = b"event: a\ndata: 1\n\n   \r\n\r\nevent: b\r\ndata: 2\r\n\r\nevent: c\ndata: partial".to_vec();
+        let frames = take_sse_frames(&mut buf);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0], b"event: a\ndata: 1");
+        assert_eq!(frames[1], b"event: b\r\ndata: 2");
+        assert_eq!(buf, b"event: c\ndata: partial");
     }
 }

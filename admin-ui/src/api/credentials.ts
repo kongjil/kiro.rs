@@ -329,7 +329,13 @@ export async function batchImportCredentials(
     let msg = `HTTP ${resp.status}`
     try {
       const body = await resp.json()
-      msg = body?.message || body?.error || msg
+      const errMsg =
+        typeof body?.error === 'string'
+          ? body.error
+          : typeof body?.error?.message === 'string'
+            ? body.error.message
+            : undefined
+      msg = (typeof body?.message === 'string' && body.message) || errMsg || msg
     } catch {
       /* 忽略 JSON 解析失败，回退到状态码 */
     }
@@ -341,32 +347,49 @@ export async function batchImportCredentials(
   const decoder = new TextDecoder()
   let buffer = ''
 
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
+  const processBlock = (raw: string) => {
+    const dataLines = raw
+      .split('\n')
+      .filter((l) => l.startsWith('data:'))
+      .map((l) => l.slice(5).trim())
+    if (dataLines.length === 0) return
+    const jsonStr = dataLines.join('\n').trim()
+    if (!jsonStr) return
+    let ev: Record<string, unknown>
+    try {
+      ev = JSON.parse(jsonStr)
+    } catch {
+      return
+    }
+    if (ev.status === 'summary') {
+      onSummary(ev.summary as BatchImportSummary)
+    } else {
+      onEvent(ev as unknown as BatchImportItemEvent)
+    }
+  }
 
-    // SSE 事件以空行（\n\n）分隔
-    let sep: number
-    while ((sep = buffer.indexOf('\n\n')) !== -1) {
-      const raw = buffer.slice(0, sep)
-      buffer = buffer.slice(sep + 2)
-      const dataLine = raw.split('\n').find((l) => l.startsWith('data:'))
-      if (!dataLine) continue
-      const jsonStr = dataLine.slice(5).trim()
-      if (!jsonStr) continue
-      let ev: Record<string, unknown>
-      try {
-        ev = JSON.parse(jsonStr)
-      } catch {
-        continue
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) {
+        buffer += decoder.decode()
+        break
       }
-      if (ev.status === 'summary') {
-        onSummary(ev.summary as BatchImportSummary)
-      } else {
-        onEvent(ev as unknown as BatchImportItemEvent)
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n')
+
+      // SSE 事件以空行（\n\n）分隔
+      let sep: number
+      while ((sep = buffer.indexOf('\n\n')) !== -1) {
+        const raw = buffer.slice(0, sep)
+        buffer = buffer.slice(sep + 2)
+        processBlock(raw)
       }
     }
+    if (buffer.trim()) {
+      processBlock(buffer.replace(/\r\n/g, '\n'))
+    }
+  } finally {
+    reader.releaseLock()
   }
 }
 
@@ -415,7 +438,11 @@ export interface AuditSuspendedResult {
 export async function auditSuspendedCredentials(
   req?: AuditSuspendedRequest
 ): Promise<AuditSuspendedResult> {
-  const { data } = await api.post<AuditSuspendedResult>('/credentials/audit-suspended', req || {})
+  const { data } = await api.post<AuditSuspendedResult>(
+    '/credentials/audit-suspended',
+    req || {},
+    { timeout: 120_000 },
+  )
   return data
 }
 
@@ -451,7 +478,11 @@ export interface ProbeSuspendedResult {
 export async function probeSuspendedCredentials(
   req?: ProbeSuspendedRequest
 ): Promise<ProbeSuspendedResult> {
-  const { data } = await api.post<ProbeSuspendedResult>('/credentials/probe-suspended', req || {})
+  const { data } = await api.post<ProbeSuspendedResult>(
+    '/credentials/probe-suspended',
+    req || {},
+    { timeout: 300_000 },
+  )
   return data
 }
 
@@ -469,7 +500,11 @@ export interface EnableOverageAllResult {
   failureMessages: string[]
 }
 export async function enableOverageForAllCapable(): Promise<EnableOverageAllResult> {
-  const { data } = await api.post<EnableOverageAllResult>('/credentials/overage/enable-all')
+  const { data } = await api.post<EnableOverageAllResult>(
+    '/credentials/overage/enable-all',
+    undefined,
+    { timeout: 300_000 },
+  )
   return data
 }
 
@@ -540,7 +575,9 @@ export async function checkProxy(id: number): Promise<ProxyCheckResponse> {
 
 // 触发一轮完整巡检：自动检测在用代理 → 健康探测 → 凭据代理自动轮换
 export async function checkAllProxies(): Promise<ProxyCheckAllResponse> {
-  const { data } = await api.post<ProxyCheckAllResponse>('/proxy-pool/check-all')
+  const { data } = await api.post<ProxyCheckAllResponse>('/proxy-pool/check-all', undefined, {
+    timeout: 180_000,
+  })
   return data
 }
 
@@ -555,7 +592,9 @@ export async function setProxyQualityConfig(req: SetProxyQualityConfigRequest): 
 }
 
 export async function runProxyQualityCheck(): Promise<ProxyQualityRunResponse> {
-  const { data } = await api.post<ProxyQualityRunResponse>('/proxy-quality/check')
+  const { data } = await api.post<ProxyQualityRunResponse>('/proxy-quality/check', undefined, {
+    timeout: 300_000,
+  })
   return data
 }
 
@@ -977,13 +1016,17 @@ export async function setUpdateConfig(req: SetUpdateConfigRequest): Promise<Upda
 
 // 拉取配置的 GHCR 镜像
 export async function pullUpdateImage(): Promise<ImageUpdateResponse> {
-  const { data } = await api.post<ImageUpdateResponse>('/system/update/pull')
+  const { data } = await api.post<ImageUpdateResponse>('/system/update/pull', undefined, {
+    timeout: 240_000,
+  })
   return data
 }
 
 // 拉取镜像并通过 Docker Compose 应用更新
 export async function applyImageUpdate(): Promise<ImageUpdateResponse> {
-  const { data } = await api.post<ImageUpdateResponse>('/system/update/apply')
+  const { data } = await api.post<ImageUpdateResponse>('/system/update/apply', undefined, {
+    timeout: 240_000,
+  })
   return data
 }
 

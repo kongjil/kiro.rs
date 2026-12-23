@@ -40,7 +40,11 @@ export interface OptionDraft {
   label: string
 }
 
+let nextDraftRowId = 1
+
 export interface FieldDraft {
+  /** 前端行稳定 key，避免编辑字段 key 时触发整行卸载失焦 */
+  _uid: number
   locked: boolean
   key: string
   title: string
@@ -116,6 +120,7 @@ function schemaToDrafts(schema: CredentialMetadataSchema): FieldDraft[] {
     ...(schema?.properties ?? {}),
   }
   return Object.entries(mergedProperties).map(([key, field]) => ({
+    _uid: nextDraftRowId++,
     locked: ['type', 'saleStatus', 'salePrice'].includes(key),
     key,
     title: field.title,
@@ -247,6 +252,7 @@ export function MetadataSection() {
     setDrafts((current) => [
       ...current,
       {
+        _uid: nextDraftRowId++,
         locked: false,
         key: '',
         title: '',
@@ -360,7 +366,7 @@ export function MetadataSection() {
               const parsedStyle = metadataCssToStyle(field.css)
 
               return (
-                <div key={`field-${field.key || index}`} className="transition-colors">
+                <div key={field._uid} className="transition-colors">
                   {/* 桌面端数据行 */}
                   <div
                     onClick={() => toggleExpand(index)}

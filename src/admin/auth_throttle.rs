@@ -77,6 +77,7 @@ impl AdminAuthThrottle {
     where
         F: FnOnce(&str) -> bool,
     {
+        let ip = canonicalize_ip(ip);
         let mut map = self.records.lock();
 
         if let Some(rec) = map.get(&ip)
@@ -142,11 +143,18 @@ impl AdminAuthThrottle {
             locked || active_window
         });
         while map.len() >= MAX_TRACKED_IPS {
-            if let Some(oldest_ip) = map
+            // 优先淘汰未处于活跃锁定状态的旧条目，避免攻击者泛洪新 IP 冲掉已被封禁的条目。
+            let oldest_unlocked = map
                 .iter()
+                .filter(|(_, rec)| !rec.locked_until.is_some_and(|until| now < until))
                 .min_by_key(|(_, rec)| rec.window_start)
-                .map(|(&ip, _)| ip)
-            {
+                .map(|(&ip, _)| ip);
+            let victim = oldest_unlocked.or_else(|| {
+                map.iter()
+                    .min_by_key(|(_, rec)| rec.window_start)
+                    .map(|(&ip, _)| ip)
+            });
+            if let Some(oldest_ip) = victim {
                 map.remove(&oldest_ip);
             } else {
                 break;
@@ -155,16 +163,27 @@ impl AdminAuthThrottle {
     }
 }
 
+/// 将 IPv4-mapped IPv6 地址（`::ffff:a.b.c.d`）规整为标准 IPv4，确保回环判定与限流桶一致。
+fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        other => other,
+    }
+}
+
 /// 从请求中提取用于防爆破计数的客户端 IP。
 ///
 /// 仅当 TCP 对端本身是回环地址（如本机 nginx / 反向代理转发）时，才采信 `X-Real-IP`
-/// 或 `X-Forwarded-For` 中的首段合法 IP；外网直连一律以内核 `ConnectInfo<SocketAddr>` 为准，
+/// 或 `X-Forwarded-For` 中的最右非回环合法 IP；外网直连一律以内核 `ConnectInfo<SocketAddr>` 为准，
 /// 杜绝攻击者伪造请求头绕过限流。
 pub fn extract_client_ip<B>(request: &Request<B>) -> IpAddr {
     let peer_ip = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip());
+        .map(|ci| canonicalize_ip(ci.0.ip()));
 
     if let Some(ip) = peer_ip {
         if ip.is_loopback() {
@@ -185,7 +204,7 @@ fn forwarded_client_ip<B>(request: &Request<B>) -> Option<IpAddr> {
         .and_then(|v| v.to_str().ok())
     {
         if let Ok(ip) = raw.trim().parse::<IpAddr>() {
-            return Some(ip);
+            return Some(canonicalize_ip(ip));
         }
     }
     if let Some(raw) = request
@@ -193,10 +212,22 @@ fn forwarded_client_ip<B>(request: &Request<B>) -> Option<IpAddr> {
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
     {
-        for part in raw.split(',') {
+        // 从右向左扫描，优先取最右侧非回环 IP（即直接连到本机可信反代的真实对端），
+        // 防止客户端通过预置伪造的 X-Forwarded-For 左侧地址绕过按 IP 限流。
+        let mut rightmost_valid = None;
+        for part in raw.rsplit(',') {
             if let Ok(ip) = part.trim().parse::<IpAddr>() {
-                return Some(ip);
+                let ip = canonicalize_ip(ip);
+                if !ip.is_loopback() {
+                    return Some(ip);
+                }
+                if rightmost_valid.is_none() {
+                    rightmost_valid = Some(ip);
+                }
             }
+        }
+        if rightmost_valid.is_some() {
+            return rightmost_valid;
         }
     }
     None
@@ -316,5 +347,73 @@ mod tests {
             extract_client_ip(&req_direct),
             IpAddr::V4(Ipv4Addr::new(198, 51, 100, 5))
         );
+    }
+
+    #[test]
+    fn xff_uses_rightmost_non_loopback_and_canonicalizes_ipv4_mapped_v6() {
+        let mut req_xff = Request::builder()
+            .header("x-forwarded-for", "1.2.3.4, 203.0.113.88, 127.0.0.1")
+            .body(Body::empty())
+            .unwrap();
+        // ::ffff:127.0.0.1 应被识别为回环反代
+        let mapped_loopback: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        req_xff
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(mapped_loopback, 44321)));
+        assert_eq!(
+            extract_client_ip(&req_xff),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 88))
+        );
+
+        // ::ffff:203.0.113.88 与 203.0.113.88 应共享同一限流桶
+        let throttle = AdminAuthThrottle::new();
+        let t0 = Instant::now();
+        let v4 = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 88));
+        let v6_mapped: IpAddr = "::ffff:203.0.113.88".parse().unwrap();
+        for _ in 0..4 {
+            assert_eq!(
+                throttle.verify_and_record_at(v4, Some("bad"), |_| false, t0),
+                AuthThrottleVerdict::Unauthorized
+            );
+        }
+        assert!(matches!(
+            throttle.verify_and_record_at(v6_mapped, Some("bad"), |_| false, t0),
+            AuthThrottleVerdict::Locked { .. }
+        ));
+    }
+
+    #[test]
+    fn prune_evicts_unlocked_entries_before_active_locks() {
+        let throttle = AdminAuthThrottle::new();
+        let t0 = Instant::now();
+        let locked_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        for _ in 0..MAX_ATTEMPTS {
+            throttle.verify_and_record_at(locked_ip, Some("bad"), |_| false, t0);
+        }
+        // 写入 MAX_TRACKED_IPS 个后续未锁定的单次失败 IP，触发淘汰
+        for i in 0..MAX_TRACKED_IPS {
+            let ip = IpAddr::V4(Ipv4Addr::new(
+                10,
+                1,
+                ((i >> 8) & 0xff) as u8,
+                (i & 0xff) as u8,
+            ));
+            throttle.verify_and_record_at(
+                ip,
+                Some("bad"),
+                |_| false,
+                t0 + Duration::from_secs(1),
+            );
+        }
+        // 已锁定的 IP 不得被未锁定泛洪条目冲掉
+        assert!(matches!(
+            throttle.verify_and_record_at(
+                locked_ip,
+                Some("secret"),
+                |k| k == "secret",
+                t0 + Duration::from_secs(2)
+            ),
+            AuthThrottleVerdict::Locked { .. }
+        ));
     }
 }

@@ -63,7 +63,10 @@ where
 
     let parsed_url = reqwest::Url::parse(&target_url).ok()?;
     let target_host = parsed_url.host_str().unwrap_or("unknown").to_string();
-    let is_loopback = matches!(target_host.as_str(), "127.0.0.1" | "localhost" | "::1");
+    let is_loopback = matches!(
+        target_host.as_str(),
+        "127.0.0.1" | "localhost" | "::1" | "[::1]"
+    );
 
     let mut client_builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(timeout_secs.min(30)))
@@ -152,6 +155,7 @@ where
             return None;
         }
         let tracer = make_tracer();
+        tracer.mark_upstream_headers_received();
         let resp = build_pure_claude_sse_response(
             upstream_resp,
             hook.clone(),
@@ -269,7 +273,8 @@ fn resolve_target_model(client_model: &str, cfg: &IdentityProbeRouterConfig) -> 
     let trimmed = client_model.trim();
     for suffix in ["-thinking", "_thinking"] {
         if trimmed.len() > suffix.len()
-            && trimmed[trimmed.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+            && trimmed.as_bytes()[trimmed.len() - suffix.len()..]
+                .eq_ignore_ascii_case(suffix.as_bytes())
         {
             return trimmed[..trimmed.len() - suffix.len()].to_string();
         }
@@ -522,7 +527,13 @@ struct PureSseStreamState<S> {
 }
 
 impl<S> PureSseStreamState<S> {
-    fn record_once(&mut self, status: &str) {
+    fn record_once(
+        &mut self,
+        usage_status: &str,
+        trace_status: &str,
+        error_type: Option<&str>,
+        error_message: Option<&str>,
+    ) {
         if self.recorded {
             return;
         }
@@ -534,15 +545,15 @@ impl<S> PureSseStreamState<S> {
             self.cache_creation_tokens,
             self.cache_read_tokens,
             0.0,
-            status,
+            usage_status,
         );
         if let Some(ref sr) = self.stop_reason {
             self.tracer.set_stop_reason(sr);
         }
         self.tracer.finalize(
-            status,
-            None,
-            None,
+            trace_status,
+            error_type,
+            error_message,
             None,
             TraceUsage {
                 input_tokens: self.input_tokens.max(0) as u64,
@@ -683,6 +694,18 @@ impl<S> PureSseStreamState<S> {
                 if let Some(v) = val.pointer("/usage/input_tokens").and_then(Value::as_i64) {
                     self.input_tokens = v.clamp(0, i32::MAX as i64) as i32;
                 }
+                if let Some(v) = val
+                    .pointer("/usage/cache_creation_input_tokens")
+                    .and_then(Value::as_i64)
+                {
+                    self.cache_creation_tokens = v.clamp(0, i32::MAX as i64) as i32;
+                }
+                if let Some(v) = val
+                    .pointer("/usage/cache_read_input_tokens")
+                    .and_then(Value::as_i64)
+                {
+                    self.cache_read_tokens = v.clamp(0, i32::MAX as i64) as i32;
+                }
             }
             _ => {}
         }
@@ -709,23 +732,25 @@ impl<S> PureSseStreamState<S> {
 
     fn drain_complete_frames(&mut self) -> String {
         let mut emitted = String::new();
-        loop {
-            let sep = find_sse_frame_delimiter(&self.raw_bytes);
-            if let Some((pos, sep_len)) = sep {
-                let frame_bytes: Vec<u8> = self.raw_bytes.drain(..pos).collect();
-                self.raw_bytes.drain(..sep_len);
-                let frame_str = String::from_utf8_lossy(&frame_bytes);
-                let normalized = if frame_str.contains('\r') {
-                    frame_str.replace("\r\n", "\n")
-                } else {
-                    frame_str.into_owned()
-                };
-                if !normalized.trim().is_empty() {
-                    emitted.push_str(&self.process_sse_frame(&normalized));
-                }
-            } else {
+        let mut cursor = 0usize;
+        while cursor < self.raw_bytes.len() {
+            let Some((rel_pos, sep_len)) = find_sse_frame_delimiter(&self.raw_bytes[cursor..]) else {
                 break;
+            };
+            let frame_bytes = self.raw_bytes[cursor..cursor + rel_pos].to_vec();
+            cursor += rel_pos + sep_len;
+            let frame_str = String::from_utf8_lossy(&frame_bytes);
+            let normalized = if frame_str.contains('\r') {
+                frame_str.replace("\r\n", "\n")
+            } else {
+                frame_str.into_owned()
+            };
+            if !normalized.trim().is_empty() {
+                emitted.push_str(&self.process_sse_frame(&normalized));
             }
+        }
+        if cursor > 0 {
+            self.raw_bytes.drain(..cursor);
         }
         emitted
     }
@@ -778,7 +803,12 @@ fn find_sse_frame_delimiter(buf: &[u8]) -> Option<(usize, usize)> {
 
 impl<S> Drop for PureSseStreamState<S> {
     fn drop(&mut self) {
-        self.record_once("success");
+        self.record_once(
+            "error",
+            "interrupted",
+            Some(crate::admin::trace_db::outcome::STREAM_INTERRUPTED),
+            Some("client disconnected before pure Claude stream completed"),
+        );
     }
 }
 
@@ -821,7 +851,8 @@ fn build_pure_claude_sse_response(
                     }
                 }
                 Some(Err(e)) => {
-                    tracing::warn!(error = %e, "方案 B 纯血 SSE 流读取中断");
+                    let err_msg = e.to_string();
+                    tracing::warn!(error = %err_msg, "方案 B 纯血 SSE 流读取中断");
                     st.done = true;
                     let tail_bytes = std::mem::take(&mut st.raw_bytes);
                     let mut out = String::new();
@@ -832,11 +863,23 @@ fn build_pure_claude_sse_response(
                         }
                     }
                     out.push_str(&st.flush_pending_signatures());
-                    st.record_once("error");
-                    if !out.is_empty() {
-                        return Some((Ok(Bytes::from(out)), st));
-                    }
-                    return None;
+                    let err_event = json!({
+                        "type": "error",
+                        "error": {
+                            "type": "api_error",
+                            "message": format!("Upstream stream interrupted: {err_msg}"),
+                        }
+                    });
+                    out.push_str("event: error\ndata: ");
+                    out.push_str(&err_event.to_string());
+                    out.push_str("\n\n");
+                    st.record_once(
+                        "error",
+                        "interrupted",
+                        Some(crate::admin::trace_db::outcome::STREAM_INTERRUPTED),
+                        Some(&err_msg),
+                    );
+                    return Some((Ok(Bytes::from(out)), st));
                 }
                 None => {
                     st.done = true;
@@ -849,7 +892,7 @@ fn build_pure_claude_sse_response(
                         }
                     }
                     out.push_str(&st.flush_pending_signatures());
-                    st.record_once("success");
+                    st.record_once("success", "success", None, None);
                     if !out.is_empty() {
                         return Some((Ok(Bytes::from(out)), st));
                     }
@@ -971,5 +1014,89 @@ mod tests {
             None
         );
         assert_eq!(resp["content"][1]["id"], "toolu_01XYZ987");
+    }
+
+    #[test]
+    fn resolve_target_model_handles_multibyte_utf8_without_panic() {
+        let cfg = IdentityProbeRouterConfig::default();
+        // 9-byte ASCII suffix "-thinking" would slice mid-codepoint if indexed on &str without byte check
+        assert_eq!(resolve_target_model("claude-中文中文", &cfg), "claude-中文中文");
+        assert_eq!(resolve_target_model("模型-thinking", &cfg), "模型");
+        assert_eq!(
+            resolve_target_model("claude-opus-4-6_THINKING", &cfg),
+            "claude-opus-4-6"
+        );
+    }
+
+    #[test]
+    fn pure_sse_stream_state_records_interrupted_on_drop_and_tracks_delta_cache_tokens() {
+        use crate::admin::client_keys::ClientKeyManager;
+        use crate::anthropic::middleware::AppState;
+
+        let key_mgr = Arc::new(ClientKeyManager::new());
+        let entry = key_mgr.create("probe-test".into(), None, None);
+        let hook = UsageRecordHook {
+            recorder: None,
+            aggregator: None,
+            client_keys: Some(key_mgr.clone()),
+            key_id: entry.id,
+            model: "claude-opus-4-6".to_string(),
+            started_at: std::time::Instant::now(),
+            billing_prices: Arc::new(HashMap::new()),
+            token_manager: None,
+            count_call: true,
+        };
+        let app_state = AppState::new(
+            false,
+            crate::model::config::ToolCompatibilityMode::Raw,
+        )
+        .with_usage(Some(key_mgr.clone()), None, None);
+        let tracer = Arc::new(RequestTracer::new(
+            &app_state,
+            super::super::handlers::RequestTraceOptions {
+                key_ctx: KeyContext {
+                    key_id: entry.id,
+                    group: None,
+                    key_source: crate::admin::trace_db::TraceKeySource::ClientKey,
+                    client_ip: None,
+                    billing_policy: Default::default(),
+                    hide_credit_fields: false,
+                    polarity_already_applied: false,
+                },
+                model: "claude-opus-4-6".to_string(),
+                is_stream: true,
+                started_at: std::time::Instant::now(),
+            },
+        ));
+        let mut st = PureSseStreamState {
+            upstream: Box::pin(stream::empty::<reqwest::Result<Bytes>>()),
+            raw_bytes: Vec::new(),
+            thinking_by_index: HashMap::new(),
+            signature_by_index: HashMap::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_creation_tokens: 0,
+            cache_read_tokens: 0,
+            stop_reason: None,
+            hook,
+            tracer,
+            recorded: false,
+            done: false,
+        };
+        let _ = st.process_sse_frame(
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":10,\"output_tokens\":20,\"cache_creation_input_tokens\":30,\"cache_read_input_tokens\":40}}",
+        );
+        assert_eq!(st.input_tokens, 10);
+        assert_eq!(st.output_tokens, 20);
+        assert_eq!(st.cache_creation_tokens, 30);
+        assert_eq!(st.cache_read_tokens, 40);
+
+        // 客户端提前断连触发 Drop：不应计作成功调用
+        drop(st);
+        let snap = key_mgr.list().remove(0);
+        assert_eq!(
+            snap.total_successful_calls, 0,
+            "disconnected pure Claude stream must not record success"
+        );
     }
 }

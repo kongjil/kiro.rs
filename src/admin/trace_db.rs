@@ -363,6 +363,8 @@ impl TraceStore {
             }
         }
         let conn = Connection::open(&path)?;
+        // 等待并发写入者释放锁，避免多连接/WAL checkpoint 时直接返回 SQLITE_BUSY
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         // WAL：并发读不阻塞写；synchronous=NORMAL：写吞吐与崩溃安全的平衡
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -443,7 +445,8 @@ impl TraceStore {
             "CREATE INDEX IF NOT EXISTS idx_traces_session ON traces(session_id);
              CREATE INDEX IF NOT EXISTS idx_traces_client_ip ON traces(client_ip);
              CREATE INDEX IF NOT EXISTS idx_traces_thinking_match ON traces(thinking_match);
-             CREATE INDEX IF NOT EXISTS idx_traces_stop_reason ON traces(stop_reason);",
+             CREATE INDEX IF NOT EXISTS idx_traces_stop_reason ON traces(stop_reason);
+             CREATE INDEX IF NOT EXISTS idx_attempts_cred_outcome ON trace_attempts(credential_id, outcome);",
         )?;
         // 老库 key_source 列首次添加后，按 key_id 语义回填：master apiKey (key_id=0) 之外都视为客户端 Key。
         if key_source_added {
@@ -775,24 +778,42 @@ impl TraceStore {
         })?;
         let mut records: Vec<TraceRecord> = rows.collect::<rusqlite::Result<_>>()?;
 
-        // 批量取每条 trace 的 attempts
-        let mut attempt_stmt = conn.prepare(
-            "SELECT attempt, credential_id, endpoint, http_status, outcome, error_snippet, \
-             duration_ms FROM trace_attempts WHERE trace_id = ? ORDER BY attempt ASC",
-        )?;
-        for rec in &mut records {
-            let attempts = attempt_stmt.query_map([&rec.trace_id], |row| {
-                Ok(TraceAttempt {
-                    attempt: row.get::<_, i64>(0)? as u32,
-                    credential_id: row.get::<_, i64>(1)? as u64,
-                    endpoint: row.get(2)?,
-                    http_status: row.get::<_, Option<i64>>(3)?.map(|v| v as u16),
-                    outcome: row.get(4)?,
-                    error_snippet: row.get(5)?,
-                    duration_ms: row.get::<_, i64>(6)? as u64,
-                })
-            })?;
-            rec.attempts = attempts.collect::<rusqlite::Result<_>>()?;
+        // 批量分块取本页所有 trace 的 attempts（消除 N+1 查询，降低全局锁持有时间）
+        if !records.is_empty() {
+            const CHUNK_SIZE: usize = 200;
+            let mut attempts_by_trace: std::collections::HashMap<String, Vec<TraceAttempt>> =
+                std::collections::HashMap::with_capacity(records.len());
+            for chunk in records.chunks(CHUNK_SIZE) {
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                let attempt_sql = format!(
+                    "SELECT trace_id, attempt, credential_id, endpoint, http_status, outcome, \
+                     error_snippet, duration_ms FROM trace_attempts \
+                     WHERE trace_id IN ({placeholders}) ORDER BY trace_id, attempt ASC"
+                );
+                let mut stmt = conn.prepare(&attempt_sql)?;
+                let id_params: Vec<&dyn rusqlite::ToSql> = chunk
+                    .iter()
+                    .map(|r| &r.trace_id as &dyn rusqlite::ToSql)
+                    .collect();
+                let mut rows = stmt.query(id_params.as_slice())?;
+                while let Some(row) = rows.next()? {
+                    let trace_id: String = row.get(0)?;
+                    attempts_by_trace.entry(trace_id).or_default().push(TraceAttempt {
+                        attempt: row.get::<_, i64>(1)? as u32,
+                        credential_id: row.get::<_, i64>(2)? as u64,
+                        endpoint: row.get(3)?,
+                        http_status: row.get::<_, Option<i64>>(4)?.map(|v| v as u16),
+                        outcome: row.get(5)?,
+                        error_snippet: row.get(6)?,
+                        duration_ms: row.get::<_, i64>(7)? as u64,
+                    });
+                }
+            }
+            for rec in &mut records {
+                if let Some(attempts) = attempts_by_trace.remove(&rec.trace_id) {
+                    rec.attempts = attempts;
+                }
+            }
         }
         Ok((records, total as usize))
     }
@@ -1004,6 +1025,7 @@ CREATE TABLE IF NOT EXISTS trace_attempts (
     PRIMARY KEY (trace_id, attempt)
 );
 CREATE INDEX IF NOT EXISTS idx_attempts_trace ON trace_attempts(trace_id);
+CREATE INDEX IF NOT EXISTS idx_attempts_cred_outcome ON trace_attempts(credential_id, outcome);
 ";
 
 #[cfg(test)]
@@ -1816,5 +1838,64 @@ mod tests {
         assert_eq!(rows[0].trace_id, "fallback-ok");
         assert_eq!(rows[0].fallback_model.as_deref(), Some("claude-opus-4.8"));
         assert_eq!(rows[0].refusal_detail.as_deref(), Some("CYBER: blocked"));
+    }
+
+    #[test]
+    fn batched_attempts_query_attaches_ordered_attempts_per_trace() {
+        let store = TraceStore::open_in_memory().unwrap();
+        for idx in 1..=3u64 {
+            let mut rec = sample(TraceSample {
+                trace_id: &format!("batch-{idx}"),
+                status: "success",
+                credential_id: idx,
+                model: "claude-sonnet-4-6",
+            });
+            rec.attempts = vec![
+                TraceAttempt {
+                    attempt: 1,
+                    credential_id: idx * 10,
+                    endpoint: "ide".to_string(),
+                    http_status: Some(429),
+                    outcome: outcome::ACCOUNT_THROTTLED.to_string(),
+                    error_snippet: Some("throttled".to_string()),
+                    duration_ms: 120,
+                },
+                TraceAttempt {
+                    attempt: 2,
+                    credential_id: idx,
+                    endpoint: "ide".to_string(),
+                    http_status: Some(200),
+                    outcome: outcome::SUCCESS.to_string(),
+                    error_snippet: None,
+                    duration_ms: 340,
+                },
+            ];
+            store.insert(&rec);
+        }
+
+        let (rows, total) = store.query_paged(&TraceQuery {
+            limit: 10,
+            ..Default::default()
+        });
+        assert_eq!(total, 3);
+        assert_eq!(rows.len(), 3);
+        for rec in &rows {
+            assert_eq!(rec.attempts.len(), 2);
+            assert_eq!(rec.attempts[0].attempt, 1);
+            assert_eq!(rec.attempts[1].attempt, 2);
+            assert_eq!(rec.attempts[1].credential_id, rec.final_credential_id);
+        }
+
+        // 确认 migrate/SCHEMA 已创建 idx_attempts_cred_outcome 索引
+        let has_idx: i64 = store
+            .conn
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_attempts_cred_outcome'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_idx, 1);
     }
 }

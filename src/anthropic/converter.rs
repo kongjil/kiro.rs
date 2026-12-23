@@ -437,10 +437,12 @@ fn native_reasoning_requested(req: &MessagesRequest, model_id: &str) -> bool {
             .is_some_and(|t| t.thinking_type == "adaptive");
     }
     req.thinking.as_ref().is_some_and(|t| t.is_enabled())
-        || req
-            .output_config
-            .as_ref()
-            .is_some_and(|oc| !oc.effort.trim().is_empty())
+        || req.output_config.as_ref().is_some_and(|oc| {
+            let effort = oc.effort.trim();
+            !effort.is_empty()
+                && (!effort.eq_ignore_ascii_case("none")
+                    || model_uses_gpt_reasoning_effort(model_id))
+        })
 }
 
 /// 由 Anthropic `thinking.budget_tokens` 推导 effort 档位。
@@ -1161,6 +1163,7 @@ pub fn convert_request_with_mode(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn convert_request_with_shield(
     req: &MessagesRequest,
     tool_compatibility_mode: ToolCompatibilityMode,
@@ -8956,5 +8959,41 @@ mod native_history_reasoning_tests {
             _ => panic!("expected history[0]"),
         };
         assert!(h0_win.contains("C:\\Users\\tenantA\\secret-proj"));
+    }
+
+    #[test]
+    fn none_effort_without_thinking_omits_additional_fields_for_claude_and_grok_but_keeps_gpt() {
+        let make_req = |model: &str| -> MessagesRequest {
+            serde_json::from_value(serde_json::json!({
+                "model": model,
+                "max_tokens": 1024,
+                "output_config": { "effort": "none" },
+                "messages": [{ "role": "user", "content": "test" }]
+            }))
+            .unwrap()
+        };
+        for model in [
+            "claude-sonnet-4-6",
+            "claude-opus-4-7",
+            "claude-opus-4-8",
+            "grok-4.7",
+        ] {
+            let req = make_req(model);
+            let res = convert_request(&req).unwrap();
+            assert!(
+                res.additional_model_request_fields.is_none(),
+                "{model} with effort=none and thinking=None must not silently upgrade to effort=high"
+            );
+            assert_eq!(res.upstream_thinking, "none");
+        }
+
+        // GPT-5.6 原生支持 reasoning.effort="none"，仍保持透传。
+        let gpt_req = make_req("gpt-5.6-sol");
+        let gpt_res = convert_request(&gpt_req).unwrap();
+        let fields = gpt_res
+            .additional_model_request_fields
+            .expect("gpt-5.6-sol must preserve reasoning.effort=none");
+        assert_eq!(fields.reasoning.unwrap().effort, "none");
+        assert!(fields.output_config.is_none());
     }
 }
