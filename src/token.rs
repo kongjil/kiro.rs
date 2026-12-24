@@ -121,7 +121,7 @@ pub(crate) fn count_all_tokens_ref(
                 {
                     tokio::task::block_in_place(|| {
                         handle.block_on(call_remote_count_tokens(
-                            api_url, config, model, system, messages, tools,
+                            api_url, config, model, system, messages, tools, true,
                         ))
                     })
                 }
@@ -130,8 +130,9 @@ pub(crate) fn count_all_tokens_ref(
                         let rt = tokio::runtime::Builder::new_current_thread()
                             .enable_all()
                             .build()?;
+                        // 临时单线程运行时在调用结束后即销毁，不得把其底层 hyper 连接池缓存进全局 OnceLock
                         rt.block_on(call_remote_count_tokens(
-                            api_url, config, model, system, messages, tools,
+                            api_url, config, model, system, messages, tools, false,
                         ))
                     })
                     .join()
@@ -185,14 +186,19 @@ async fn call_remote_count_tokens(
     system: Option<&[SystemMessage]>,
     messages: &[Message],
     tools: Option<&[Tool]>,
+    use_shared_client: bool,
 ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-    let client = match COUNT_TOKENS_CLIENT.get() {
-        Some(cached) => cached.clone(),
-        None => {
-            let built = build_client(config.proxy.as_ref(), 300, config.tls_backend)?;
-            let _ = COUNT_TOKENS_CLIENT.set(built.clone());
-            built
+    let client = if use_shared_client {
+        match COUNT_TOKENS_CLIENT.get() {
+            Some(cached) => cached.clone(),
+            None => {
+                let built = build_client(config.proxy.as_ref(), 300, config.tls_backend)?;
+                let _ = COUNT_TOKENS_CLIENT.set(built.clone());
+                built
+            }
         }
+    } else {
+        build_client(config.proxy.as_ref(), 300, config.tls_backend)?
     };
 
     let request = CountTokensRequestRef {
@@ -312,23 +318,26 @@ fn count_all_tokens_local(
 
 /// 估算输出 tokens
 pub(crate) fn estimate_output_tokens(content: &[serde_json::Value]) -> i32 {
-    let mut total = 0;
+    let mut total: i32 = 0;
 
     for block in content {
         if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
-            total += count_tokens(text) as i32;
+            let delta = i32::try_from(count_tokens(text)).unwrap_or(i32::MAX);
+            total = total.saturating_add(delta);
         }
         if let Some(thinking) = block.get("thinking").and_then(|v| v.as_str()) {
-            total += count_tokens(thinking) as i32;
+            let delta = i32::try_from(count_tokens(thinking)).unwrap_or(i32::MAX);
+            total = total.saturating_add(delta);
         }
         if block.get("type").and_then(|v| v.as_str()) == Some("redacted_thinking") {
-            total += 8;
+            total = total.saturating_add(8);
         }
         if block.get("type").and_then(|v| v.as_str()) == Some("tool_use") {
             // 工具调用开销
             if let Some(input) = block.get("input") {
                 let input_str = serde_json::to_string(input).unwrap_or_default();
-                total += count_tokens(&input_str) as i32;
+                let delta = i32::try_from(count_tokens(&input_str)).unwrap_or(i32::MAX);
+                total = total.saturating_add(delta);
             }
         }
     }

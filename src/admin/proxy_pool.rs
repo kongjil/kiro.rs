@@ -866,14 +866,6 @@ impl ProxyPoolManager {
         Ok(())
     }
 
-    fn persist_quality_config(&self) -> anyhow::Result<()> {
-        let Some(path) = &self.quality_config_path else { return Ok(()) };
-        let config = self.quality_config.lock();
-        let json = serde_json::to_string_pretty(&*config)?;
-        crate::model::config::atomic_write_file(path, json.as_bytes())?;
-        Ok(())
-    }
-
     pub fn quality_config(&self) -> ProxyQualityConfig {
         self.quality_config.lock().clone()
     }
@@ -882,8 +874,12 @@ impl ProxyPoolManager {
         let config = config.normalized();
         validate_quality_endpoint_url(&config.ip_echo_url, "ipEchoUrl")?;
         validate_quality_endpoint_url(&config.quality_url, "qualityUrl")?;
-        *self.quality_config.lock() = config.clone();
-        self.persist_quality_config()?;
+        let mut guard = self.quality_config.lock();
+        if let Some(path) = &self.quality_config_path {
+            let json = serde_json::to_string_pretty(&config)?;
+            crate::model::config::atomic_write_file(path, json.as_bytes())?;
+        }
+        *guard = config.clone();
         Ok(config)
     }
 

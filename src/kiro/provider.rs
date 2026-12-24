@@ -233,12 +233,6 @@ pub struct KiroProvider {
     endpoints: HashMap<String, Arc<dyn KiroEndpoint>>,
     /// 默认端点名称（凭据未指定 endpoint 时使用）
     default_endpoint: String,
-    /// 已尝试过 profileArn 解析的凭据 ID（进程内）。
-    ///
-    /// 避免对「无 Enterprise profile」的账号（如纯 BuilderID）在每次请求都重复调用
-    /// `ListAvailableProfiles`。命中真实 ARN 的账号会把 ARN 持久化进凭据，之后
-    /// 通过 `streaming_profile_arn()` 直接命中，不再进入解析路径。
-    profile_resolution_attempted: Mutex<HashSet<u64>>,
     /// 每凭据 `GET /featureConfiguration` 灰度实验缓存（决定是否切走 `POST /v1/responses`）。
     feature_flags: Arc<responses_api::FeatureConfigCache>,
 }
@@ -286,6 +280,16 @@ impl KiroProvider {
         )
         .expect("创建 HTTP 客户端失败");
         let client_cache = ClientCache::new(proxy.clone(), initial_client, CLIENT_CACHE_CAP);
+        let feature_flags = Arc::new(responses_api::FeatureConfigCache::new());
+        let weak_flags = Arc::downgrade(&feature_flags);
+        token_manager.register_credential_eviction_hook(move |id| {
+            if let Some(flags) = weak_flags.upgrade() {
+                flags.remove_credential(id);
+                true
+            } else {
+                false
+            }
+        });
 
         Self {
             token_manager,
@@ -294,9 +298,14 @@ impl KiroProvider {
             tls_backend,
             endpoints,
             default_endpoint,
-            profile_resolution_attempted: Mutex::new(HashSet::new()),
-            feature_flags: Arc::new(responses_api::FeatureConfigCache::new()),
+            feature_flags,
         }
+    }
+
+    /// 显式清理已删除或已淘汰凭据在 Provider 侧持有的缓存槽位（如 `featureConfiguration` 实验标记）。
+    #[allow(dead_code)]
+    pub fn evict_credential(&self, id: u64) {
+        self.feature_flags.remove_credential(id);
     }
 
     #[cfg(test)]
@@ -359,12 +368,8 @@ impl KiroProvider {
     ///
     /// 流式端点强制要求 profileArn；Enterprise / IdC 账号必须先把 BuilderID
     /// 占位符解析为真实 ARN，纯 BuilderID 账号则回退占位符。
-    /// 仅对「OAuth 凭据 + profileArn 缺失或为占位符」的账号触发一次上游
-    /// `ListAvailableProfiles` 查询（进程内去重）：
-    /// - 命中真实 ARN → 写回 `ctx.credentials.profile_arn` 并由 token_manager 持久化；
-    ///   之后该凭据的 `streaming_profile_arn()` 直接命中，不再进入此路径。
-    /// - 无 Enterprise profile（纯 BuilderID 等）→ 保持占位符回退逻辑，并标记已尝试，
-    ///   避免每次请求重复查询。
+    /// 按凭据单飞去重与已尝试状态均由 `MultiTokenManager::resolve_profile_arn_for` 统一维护，
+    /// 避免并发冷启动风暴并在删除/重新登录凭据时自动回收状态。
     async fn ensure_profile_arn(
         &self,
         ctx: &mut crate::kiro::token_manager::CallContext,
@@ -381,11 +386,6 @@ impl KiroProvider {
         if !needs {
             return Ok(());
         }
-        // 进程内去重：仅在「拿到上游确定结果」后才标记已尝试，避免一次网络抖动
-        // 把账号永久卡在占位符上（重启前不再重试）。
-        if self.profile_resolution_attempted.lock().contains(&ctx.id) {
-            return Ok(());
-        }
         match self
             .token_manager
             .resolve_profile_arn_for(ctx.id, &ctx.token)
@@ -393,18 +393,13 @@ impl KiroProvider {
         {
             Ok(Some(arn)) => {
                 ctx.credentials.profile_arn = Some(arn);
-                self.profile_resolution_attempted.lock().insert(ctx.id);
             }
-            Ok(None) => {
-                // 上游确认该账号无 Enterprise profile（纯 BuilderID 等）：标记已尝试，
-                // 后续请求回退到占位符逻辑，不再重复查询。
-                self.profile_resolution_attempted.lock().insert(ctx.id);
-            }
+            Ok(None) => {}
             Err(e) => {
                 if is_rate_limit_error(&e) {
                     return Err(e);
                 }
-                // 网络/瞬态错误：不标记，下次请求再试；本次按原 profileArn 继续
+                // 网络/瞬态错误：下次请求再试；本次按原 profileArn 继续
                 tracing::warn!("凭据 #{} 解析真实 profileArn 失败（按原 profileArn 继续）: {}", ctx.id, e);
             }
         }
@@ -646,6 +641,13 @@ impl KiroProvider {
             let client = match self.client_for(&ctx.credentials) {
                 Ok(client) => client,
                 Err(e) => {
+                    tracing::warn!(
+                        "凭据 #{} 构建 MCP HTTP 客户端失败（尝试 {}/{}）: {}",
+                        ctx.id,
+                        attempt + 1,
+                        max_retries,
+                        e
+                    );
                     Self::emit_attempt(
                         sink,
                         attempt,
@@ -656,6 +658,25 @@ impl KiroProvider {
                         Some(&e.to_string()),
                         attempt_start,
                     );
+                    let has_own_proxy = ctx
+                        .credentials
+                        .proxy_url
+                        .as_deref()
+                        .is_some_and(|u| !u.trim().is_empty());
+                    if has_own_proxy {
+                        let has_available = self
+                            .token_manager
+                            .report_failure_for_request(ctx.id, None, group);
+                        if !has_available {
+                            return Err(NoAvailableCredentialsError::new(format!(
+                                "MCP API 请求失败（所有凭据已用尽）: {}",
+                                e
+                            ))
+                            .into());
+                        }
+                        last_error = Some(e);
+                        continue;
+                    }
                     return Err(e);
                 }
             };
@@ -2038,7 +2059,7 @@ impl KiroProvider {
                 ) {
                     Ok(converted) => (
                         true,
-                        format!("{}/v1/responses", self.feature_flags.runtime_base_url(&rctx)),
+                        responses_api::build_responses_url(&self.feature_flags.runtime_base_url(&rctx)),
                         converted,
                     ),
                     Err(_) => (
@@ -3407,6 +3428,15 @@ mod history_reasoning_retry_tests {
         assert_eq!(suspended.status, SuspensionProbeStatus::Suspended);
         assert_eq!(suspended.http_status, Some(403));
         assert_eq!(responses_hits.load(Ordering::SeqCst), 2);
+
+        // 3) 显式驱逐与删除凭据自动 eviction hook 均可释放 FeatureConfigCache 槽位
+        assert_eq!(provider.feature_flags.slot_count(), 1);
+        provider.evict_credential(11);
+        assert_eq!(provider.feature_flags.slot_count(), 0);
+        let _ = provider.probe_credential_suspension(11).await;
+        assert_eq!(provider.feature_flags.slot_count(), 1);
+        provider.token_manager().delete_credential(11).unwrap();
+        assert_eq!(provider.feature_flags.slot_count(), 0);
 
         server.abort();
     }

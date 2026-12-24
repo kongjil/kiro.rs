@@ -13,9 +13,10 @@
 //! - **高可用静默降级**：外部纯血连接失败、超时或返回非 2xx（首字节发出前）时，返回 `None`
 //!   无缝回退到本地 Kiro + 方案 A（`V3-1 ~ V3-6`），绝不影响主链路可用性。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
-use std::sync::Arc;
+use std::net::IpAddr;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::{
@@ -26,17 +27,168 @@ use axum::{
 };
 use bytes::Bytes;
 use futures::{StreamExt, stream};
+use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 
-use crate::model::config::{IdentityProbeAuthType, IdentityProbeRouterConfig};
+use crate::http_client::{ProxyConfig, escape_percent};
+use crate::model::config::{IdentityProbeAuthType, IdentityProbeRouterConfig, TlsBackend};
 
 use super::handlers::{RequestTracer, TraceUsage, UsageRecordHook, UsageSource, attach_custom_headers};
 use super::ids;
 use super::middleware::KeyContext;
 use super::types::{MessagesRequest, Tool};
 
-/// 非流式响应体读取上限（64 MB）
+/// 非流式响应体及单条 SSE 帧读取上限（64 MB）
 const MAX_PURE_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// 方案 B 纯血路由共享 HTTP Client 缓存容量上限（防止动态热更配置导致连接池无限增长）。
+const PROBE_CLIENT_CACHE_CAP: usize = 32;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ProbeClientKey {
+    is_loopback: bool,
+    timeout_secs: u64,
+    proxy: Option<ProxyConfig>,
+    tls_backend: TlsBackend,
+}
+
+impl ProbeClientKey {
+    fn new(
+        is_loopback: bool,
+        timeout_secs: u64,
+        proxy: Option<ProxyConfig>,
+        tls_backend: TlsBackend,
+    ) -> Self {
+        Self {
+            is_loopback,
+            timeout_secs,
+            // 回环目标强制直连（no_proxy），归一化 proxy 为 None 避免冗余缓存槽。
+            proxy: if is_loopback { None } else { proxy },
+            tls_backend,
+        }
+    }
+}
+
+struct ProbeClientPool {
+    map: HashMap<ProbeClientKey, reqwest::Client>,
+    order: VecDeque<ProbeClientKey>,
+    cap: usize,
+}
+
+impl ProbeClientPool {
+    fn with_cap(cap: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    fn get(&self, key: &ProbeClientKey) -> Option<reqwest::Client> {
+        self.map.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: ProbeClientKey, client: reqwest::Client) -> reqwest::Client {
+        if let Some(existing) = self.map.get(&key).cloned() {
+            return existing;
+        }
+        while self.order.len() >= self.cap {
+            if let Some(evict) = self.order.pop_front() {
+                self.map.remove(&evict);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, client.clone());
+        client
+    }
+}
+
+static PROBE_CLIENTS: OnceLock<Mutex<ProbeClientPool>> = OnceLock::new();
+
+fn build_probe_client(key: &ProbeClientKey) -> anyhow::Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .pool_idle_timeout(Some(Duration::from_secs(90)))
+        .pool_max_idle_per_host(8)
+        .connect_timeout(Duration::from_secs(key.timeout_secs.min(30)))
+        .read_timeout(Duration::from_secs(key.timeout_secs.max(30)));
+
+    match key.tls_backend {
+        TlsBackend::Rustls => {
+            builder = builder.use_rustls_tls();
+        }
+        TlsBackend::NativeTls => {
+            #[cfg(feature = "native-tls")]
+            {
+                builder = builder.use_native_tls();
+            }
+            #[cfg(not(feature = "native-tls"))]
+            {
+                anyhow::bail!("此构建版本未包含 native-tls 后端，请在配置中改用 rustls");
+            }
+        }
+    }
+
+    if key.is_loopback {
+        builder = builder.no_proxy();
+    } else if let Some(proxy_cfg) = &key.proxy {
+        let mut proxy = reqwest::Proxy::all(&proxy_cfg.url)?;
+        if let (Some(username), Some(password)) = (&proxy_cfg.username, &proxy_cfg.password) {
+            proxy = proxy.basic_auth(&escape_percent(username), &escape_percent(password));
+        }
+        builder = builder.proxy(proxy);
+    }
+
+    Ok(builder.build()?)
+}
+
+/// 按 `(is_loopback, timeout_secs, proxy, tls_backend)` 复用持久化 HTTP Client，
+/// 避免每次方案 B 命中都重新构建连接池并重新做 TCP+TLS 握手。
+fn shared_probe_client(key: ProbeClientKey) -> anyhow::Result<reqwest::Client> {
+    let pool = PROBE_CLIENTS.get_or_init(|| Mutex::new(ProbeClientPool::with_cap(PROBE_CLIENT_CACHE_CAP)));
+    if let Some(client) = pool.lock().get(&key) {
+        return Ok(client);
+    }
+    let built = build_probe_client(&key)?;
+    Ok(pool.lock().insert(key, built))
+}
+
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+fn is_loopback_url(parsed_url: &reqwest::Url) -> bool {
+    if let Some(domain) = parsed_url.domain() {
+        let d = domain.trim_end_matches('.');
+        if d.eq_ignore_ascii_case("localhost")
+            || (d.len() > ".localhost".len()
+                && d.as_bytes()[d.len() - ".localhost".len()..]
+                    .eq_ignore_ascii_case(b".localhost"))
+        {
+            return true;
+        }
+        if let Ok(ip) = d.parse::<IpAddr>() {
+            return is_loopback_ip(ip);
+        }
+        return false;
+    }
+    let Some(host_str) = parsed_url.host_str() else {
+        return false;
+    };
+    let unbracketed = host_str
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_str);
+    unbracketed.parse::<IpAddr>().is_ok_and(is_loopback_ip)
+}
 
 /// 尝试将命中高置信对抗身份探针的请求转发至外置纯血 Claude 上游。
 ///
@@ -50,6 +202,7 @@ pub(super) async fn try_forward_probe_to_pure_claude<F>(
     hook: &UsageRecordHook,
     make_tracer: F,
     custom_headers: Option<&crate::model::custom_headers::CustomHeadersManager>,
+    tls_backend: TlsBackend,
 ) -> Option<Response>
 where
     F: FnOnce() -> Arc<RequestTracer>,
@@ -63,21 +216,17 @@ where
 
     let parsed_url = reqwest::Url::parse(&target_url).ok()?;
     let target_host = parsed_url.host_str().unwrap_or("unknown").to_string();
-    let is_loopback = matches!(
-        target_host.as_str(),
-        "127.0.0.1" | "localhost" | "::1" | "[::1]"
-    );
+    let is_loopback = is_loopback_url(&parsed_url);
 
-    let mut client_builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(timeout_secs.min(30)))
-        .read_timeout(Duration::from_secs(timeout_secs.max(30)));
-    if is_loopback {
-        client_builder = client_builder.no_proxy();
-    }
-    let client = match client_builder.build() {
+    let client = match shared_probe_client(ProbeClientKey::new(
+        is_loopback,
+        timeout_secs,
+        None,
+        tls_backend,
+    )) {
         Ok(c) => c,
         Err(e) => {
-            tracing::warn!(host = %target_host, error = %e, "方案 B 纯血路由构建 HTTP 客户端失败，静默降级至本地方案 A");
+            tracing::warn!(host = %target_host, error = %e, "方案 B 纯血路由获取共享 HTTP 客户端失败，静默降级至本地方案 A");
             return None;
         }
     };
@@ -166,18 +315,32 @@ where
         return Some(resp);
     }
 
-    // 非流式 JSON 响应
-    let bytes = match upstream_resp.bytes().await {
-        Ok(b) if b.len() <= MAX_PURE_RESPONSE_BYTES => b,
-        Ok(b) => {
+    // 非流式 JSON 响应：逐块流式读取并前置体积与超时上限，防止上游大包 OOM
+    let bytes = match read_bounded_response_body(
+        upstream_resp,
+        MAX_PURE_RESPONSE_BYTES,
+        Duration::from_secs(timeout_secs),
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(BoundedReadError::TooLarge(seen)) => {
             tracing::warn!(
                 host = %target_host,
-                bytes = b.len(),
+                bytes = seen,
                 "方案 B 外置纯血响应超过体积上限，静默降级至本地方案 A"
             );
             return None;
         }
-        Err(e) => {
+        Err(BoundedReadError::Timeout) => {
+            tracing::warn!(
+                host = %target_host,
+                timeout_secs = timeout_secs,
+                "方案 B 读取外置纯血响应体超时，静默降级至本地方案 A"
+            );
+            return None;
+        }
+        Err(BoundedReadError::Transport(e)) => {
             tracing::warn!(
                 host = %target_host,
                 error = %e,
@@ -212,6 +375,8 @@ where
     rewrite_pure_claude_non_stream_body(&mut parsed);
 
     let tracer = make_tracer();
+    tracer.mark_upstream_headers_received();
+    tracer.mark_first_token();
     let (input_tokens, output_tokens, cache_creation, cache_read) = extract_usage_counts(&parsed);
     let stop_reason = parsed
         .get("stop_reason")
@@ -257,6 +422,51 @@ where
         &tracer.header_context(None, key_ctx.group.as_deref()),
     );
     Some(resp)
+}
+
+enum BoundedReadError {
+    TooLarge(usize),
+    Timeout,
+    Transport(reqwest::Error),
+}
+
+async fn read_bounded_response_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    deadline: Duration,
+) -> Result<Vec<u8>, BoundedReadError> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(BoundedReadError::TooLarge(
+            len.min(usize::MAX as u64) as usize
+        ));
+    }
+    tokio::time::timeout(deadline, async {
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(BoundedReadError::Transport)? {
+            let next_len = buf.len().saturating_add(chunk.len());
+            if next_len > max_bytes {
+                return Err(BoundedReadError::TooLarge(next_len));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(buf)
+    })
+    .await
+    .map_err(|_| BoundedReadError::Timeout)?
+}
+
+/// 将请求中携带的 effort 规范化为外置纯血 Claude Messages API 接受的枚举值。
+/// OpenAI/Responses 协议可能透传 `none` / `minimal` / `xhigh`，直接发往纯血会触发 HTTP 400。
+fn normalize_effort_for_pure_claude(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low" | "minimal" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "max" | "xhigh" | "x-high" | "x_high" => Some("max"),
+        _ => None,
+    }
 }
 
 fn resolve_target_model(client_model: &str, cfg: &IdentityProbeRouterConfig) -> String {
@@ -363,8 +573,8 @@ pub(crate) fn build_pure_claude_request_json(
 
     if let Some(oc) = &payload.output_config {
         let mut oc_obj = Map::new();
-        if !oc.effort.trim().is_empty() {
-            oc_obj.insert("effort".to_string(), Value::String(oc.effort.clone()));
+        if let Some(effort) = normalize_effort_for_pure_claude(&oc.effort) {
+            oc_obj.insert("effort".to_string(), Value::String(effort.to_string()));
         }
         if let Some(fmt) = &oc.format {
             let mut fmt_obj = Map::new();
@@ -520,6 +730,9 @@ struct PureSseStreamState<S> {
     cache_creation_tokens: i32,
     cache_read_tokens: i32,
     stop_reason: Option<String>,
+    saw_message_stop: bool,
+    saw_error: Option<(String, String)>,
+    marked_first_token: bool,
     hook: UsageRecordHook,
     tracer: Arc<RequestTracer>,
     recorded: bool,
@@ -527,6 +740,13 @@ struct PureSseStreamState<S> {
 }
 
 impl<S> PureSseStreamState<S> {
+    fn mark_first_token_once(&mut self) {
+        if !self.marked_first_token {
+            self.marked_first_token = true;
+            self.tracer.mark_first_token();
+        }
+    }
+
     fn record_once(
         &mut self,
         usage_status: &str,
@@ -616,6 +836,7 @@ impl<S> PureSseStreamState<S> {
                 }
             }
             Some("content_block_start") => {
+                self.mark_first_token_once();
                 if let Some(cb) = val.get_mut("content_block")
                     && cb.get("type").and_then(Value::as_str) == Some("tool_use")
                     && let Some(id) = cb.get("id").and_then(Value::as_str)
@@ -628,6 +849,7 @@ impl<S> PureSseStreamState<S> {
                 }
             }
             Some("content_block_delta") => {
+                self.mark_first_token_once();
                 let idx = val.get("index").and_then(Value::as_i64).unwrap_or(0);
                 if let Some(delta) = val.get_mut("delta") {
                     match delta.get("type").and_then(Value::as_str) {
@@ -707,7 +929,37 @@ impl<S> PureSseStreamState<S> {
                     self.cache_read_tokens = v.clamp(0, i32::MAX as i64) as i32;
                 }
             }
-            _ => {}
+            Some("message_stop") => {
+                self.saw_message_stop = true;
+            }
+            Some("error") => {
+                let err_type = val
+                    .pointer("/error/type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("api_error")
+                    .to_string();
+                let err_msg = val
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("pure Claude SSE stream returned error event")
+                    .to_string();
+                self.saw_error = Some((err_type, err_msg));
+            }
+            _ => {
+                if event_line.as_deref() == Some("error") && self.saw_error.is_none() {
+                    let err_type = val
+                        .pointer("/error/type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("api_error")
+                        .to_string();
+                    let err_msg = val
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("pure Claude SSE stream returned error event")
+                        .to_string();
+                    self.saw_error = Some((err_type, err_msg));
+                }
+            }
         }
 
         if !modified {
@@ -732,27 +984,65 @@ impl<S> PureSseStreamState<S> {
 
     fn drain_complete_frames(&mut self) -> String {
         let mut emitted = String::new();
+        let mut buf = std::mem::take(&mut self.raw_bytes);
         let mut cursor = 0usize;
-        while cursor < self.raw_bytes.len() {
-            let Some((rel_pos, sep_len)) = find_sse_frame_delimiter(&self.raw_bytes[cursor..]) else {
+        while cursor < buf.len() {
+            let Some((rel_pos, sep_len)) = find_sse_frame_delimiter(&buf[cursor..]) else {
                 break;
             };
-            let frame_bytes = self.raw_bytes[cursor..cursor + rel_pos].to_vec();
+            let frame_bytes = &buf[cursor..cursor + rel_pos];
             cursor += rel_pos + sep_len;
-            let frame_str = String::from_utf8_lossy(&frame_bytes);
+            let frame_str = String::from_utf8_lossy(frame_bytes);
             let normalized = if frame_str.contains('\r') {
-                frame_str.replace("\r\n", "\n")
+                std::borrow::Cow::Owned(frame_str.replace("\r\n", "\n"))
             } else {
-                frame_str.into_owned()
+                frame_str
             };
             if !normalized.trim().is_empty() {
                 emitted.push_str(&self.process_sse_frame(&normalized));
             }
         }
         if cursor > 0 {
-            self.raw_bytes.drain(..cursor);
+            buf.drain(..cursor);
         }
+        self.raw_bytes = buf;
         emitted
+    }
+
+    fn finalize_on_eof(&mut self) -> String {
+        self.done = true;
+        let tail_bytes = std::mem::take(&mut self.raw_bytes);
+        let mut out = String::new();
+        if !tail_bytes.is_empty() {
+            let tail = String::from_utf8_lossy(&tail_bytes).replace("\r\n", "\n");
+            if !tail.trim().is_empty() {
+                out.push_str(&self.process_sse_frame(tail.trim()));
+            }
+        }
+        out.push_str(&self.flush_pending_signatures());
+        if let Some((err_type, err_msg)) = self.saw_error.take() {
+            self.record_once("error", "error", Some(&err_type), Some(&err_msg));
+        } else if !self.saw_message_stop {
+            let err_event = json!({
+                "type": "error",
+                "error": {
+                    "type": "api_error",
+                    "message": "Upstream stream ended unexpectedly before message_stop",
+                }
+            });
+            out.push_str("event: error\ndata: ");
+            out.push_str(&err_event.to_string());
+            out.push_str("\n\n");
+            self.record_once(
+                "error",
+                "interrupted",
+                Some(crate::admin::trace_db::outcome::STREAM_INTERRUPTED),
+                Some("pure Claude SSE stream ended before message_stop"),
+            );
+        } else {
+            self.record_once("success", "success", None, None);
+        }
+        out
     }
 
     fn flush_pending_signatures(&mut self) -> String {
@@ -831,6 +1121,9 @@ fn build_pure_claude_sse_response(
         cache_creation_tokens: 0,
         cache_read_tokens: 0,
         stop_reason: None,
+        saw_message_stop: false,
+        saw_error: None,
+        marked_first_token: false,
         hook,
         tracer,
         recorded: false,
@@ -844,6 +1137,33 @@ fn build_pure_claude_sse_response(
         loop {
             match st.upstream.next().await {
                 Some(Ok(chunk)) => {
+                    if st.raw_bytes.len().saturating_add(chunk.len()) > MAX_PURE_RESPONSE_BYTES {
+                        tracing::warn!(
+                            buffered = st.raw_bytes.len(),
+                            chunk = chunk.len(),
+                            "方案 B 纯血 SSE 帧缓冲超过体积上限，中止流"
+                        );
+                        st.done = true;
+                        st.raw_bytes.clear();
+                        let mut out = st.flush_pending_signatures();
+                        let err_event = json!({
+                            "type": "error",
+                            "error": {
+                                "type": "api_error",
+                                "message": "Upstream SSE frame exceeded maximum size limit",
+                            }
+                        });
+                        out.push_str("event: error\ndata: ");
+                        out.push_str(&err_event.to_string());
+                        out.push_str("\n\n");
+                        st.record_once(
+                            "error",
+                            "interrupted",
+                            Some(crate::admin::trace_db::outcome::STREAM_INTERRUPTED),
+                            Some("pure Claude SSE frame exceeded maximum size limit"),
+                        );
+                        return Some((Ok::<Bytes, Infallible>(Bytes::from(out)), st));
+                    }
                     st.raw_bytes.extend_from_slice(&chunk);
                     let out = st.drain_complete_frames();
                     if !out.is_empty() {
@@ -882,17 +1202,7 @@ fn build_pure_claude_sse_response(
                     return Some((Ok(Bytes::from(out)), st));
                 }
                 None => {
-                    st.done = true;
-                    let tail_bytes = std::mem::take(&mut st.raw_bytes);
-                    let mut out = String::new();
-                    if !tail_bytes.is_empty() {
-                        let tail = String::from_utf8_lossy(&tail_bytes).replace("\r\n", "\n");
-                        if !tail.trim().is_empty() {
-                            out.push_str(&st.process_sse_frame(tail.trim()));
-                        }
-                    }
-                    out.push_str(&st.flush_pending_signatures());
-                    st.record_once("success", "success", None, None);
+                    let out = st.finalize_on_eof();
                     if !out.is_empty() {
                         return Some((Ok(Bytes::from(out)), st));
                     }
@@ -1078,6 +1388,9 @@ mod tests {
             cache_creation_tokens: 0,
             cache_read_tokens: 0,
             stop_reason: None,
+            saw_message_stop: false,
+            saw_error: None,
+            marked_first_token: false,
             hook,
             tracer,
             recorded: false,
@@ -1098,5 +1411,192 @@ mod tests {
             snap.total_successful_calls, 0,
             "disconnected pure Claude stream must not record success"
         );
+    }
+
+    #[test]
+    fn probe_client_pool_caches_by_key_and_evicts_at_cap() {
+        let mut pool = ProbeClientPool::with_cap(2);
+        let k1 = ProbeClientKey::new(true, 30, Some(ProxyConfig::new("http://127.0.0.1:7890")), TlsBackend::Rustls);
+        // 回环 key 应忽略 proxy 字段以便复用同一槽位
+        assert!(k1.proxy.is_none());
+        let k1_same = ProbeClientKey::new(true, 30, None, TlsBackend::Rustls);
+        assert_eq!(k1, k1_same);
+
+        let c1 = build_probe_client(&k1).unwrap();
+        pool.insert(k1.clone(), c1);
+        assert!(pool.get(&k1_same).is_some());
+
+        let k2 = ProbeClientKey::new(false, 60, None, TlsBackend::Rustls);
+        let c2 = build_probe_client(&k2).unwrap();
+        pool.insert(k2.clone(), c2);
+        assert_eq!(pool.map.len(), 2);
+
+        let k3 = ProbeClientKey::new(false, 90, Some(ProxyConfig::new("http://127.0.0.1:7890")), TlsBackend::Rustls);
+        let c3 = build_probe_client(&k3).unwrap();
+        pool.insert(k3.clone(), c3);
+        assert_eq!(pool.map.len(), 2);
+        assert!(pool.get(&k1).is_none(), "oldest client must be evicted at cap");
+        assert!(pool.get(&k2).is_some());
+        assert!(pool.get(&k3).is_some());
+    }
+
+    #[test]
+    fn is_loopback_url_handles_ipv4_range_ipv6_and_localhost_case() {
+        for url in [
+            "http://127.0.0.1:8080/v1/messages",
+            "http://127.1.2.3:8080/v1/messages",
+            "http://LOCALHOST:3000/v1/messages",
+            "http://sub.localhost./v1/messages",
+            "http://[::1]:8080/v1/messages",
+            "http://[::ffff:127.0.0.1]:8080/v1/messages",
+        ] {
+            let parsed = reqwest::Url::parse(url).unwrap();
+            assert!(is_loopback_url(&parsed), "expected loopback for {url}");
+        }
+        for url in [
+            "https://api.anthropic.com/v1/messages",
+            "https://10.0.0.1/v1/messages",
+            "http://localhost.example.com/v1/messages",
+        ] {
+            let parsed = reqwest::Url::parse(url).unwrap();
+            assert!(!is_loopback_url(&parsed), "expected non-loopback for {url}");
+        }
+    }
+
+    #[test]
+    fn build_pure_claude_request_sanitizes_output_config_effort() {
+        use crate::anthropic::types::OutputConfig;
+        let cfg = IdentityProbeRouterConfig::default();
+
+        let req_none = MessagesRequest {
+            model: "claude-opus-4-6".to_string(),
+            max_tokens: 128,
+            output_config: Some(OutputConfig {
+                effort: "none".to_string(),
+                format: None,
+            }),
+            ..MessagesRequest::default()
+        };
+        let body_none = build_pure_claude_request_json(&req_none, &cfg);
+        assert!(body_none.get("output_config").is_none());
+
+        let req_xhigh = MessagesRequest {
+            model: "claude-opus-4-6".to_string(),
+            max_tokens: 128,
+            output_config: Some(OutputConfig {
+                effort: "xhigh".to_string(),
+                format: None,
+            }),
+            ..MessagesRequest::default()
+        };
+        assert_eq!(
+            build_pure_claude_request_json(&req_xhigh, &cfg)["output_config"]["effort"],
+            "max"
+        );
+
+        let req_minimal = MessagesRequest {
+            model: "claude-opus-4-6".to_string(),
+            max_tokens: 128,
+            output_config: Some(OutputConfig {
+                effort: "minimal".to_string(),
+                format: None,
+            }),
+            ..MessagesRequest::default()
+        };
+        assert_eq!(
+            build_pure_claude_request_json(&req_minimal, &cfg)["output_config"]["effort"],
+            "low"
+        );
+    }
+
+    #[test]
+    fn pure_sse_eof_distinguishes_message_stop_error_and_premature_close() {
+        use crate::admin::client_keys::ClientKeyManager;
+        use crate::anthropic::middleware::AppState;
+
+        let make_state = || {
+            let key_mgr = Arc::new(ClientKeyManager::new());
+            let entry = key_mgr.create("eof-test".into(), None, None);
+            let hook = UsageRecordHook {
+                recorder: None,
+                aggregator: None,
+                client_keys: Some(key_mgr.clone()),
+                key_id: entry.id,
+                model: "claude-opus-4-6".to_string(),
+                started_at: std::time::Instant::now(),
+                billing_prices: Arc::new(HashMap::new()),
+                token_manager: None,
+                count_call: true,
+            };
+            let app_state = AppState::new(false, crate::model::config::ToolCompatibilityMode::Raw)
+                .with_usage(Some(key_mgr.clone()), None, None);
+            let tracer = Arc::new(RequestTracer::new(
+                &app_state,
+                super::super::handlers::RequestTraceOptions {
+                    key_ctx: KeyContext {
+                        key_id: entry.id,
+                        group: None,
+                        key_source: crate::admin::trace_db::TraceKeySource::ClientKey,
+                        client_ip: None,
+                        billing_policy: Default::default(),
+                        hide_credit_fields: false,
+                        polarity_already_applied: false,
+                    },
+                    model: "claude-opus-4-6".to_string(),
+                    is_stream: true,
+                    started_at: std::time::Instant::now(),
+                },
+            ));
+            let st = PureSseStreamState {
+                upstream: Box::pin(stream::empty::<reqwest::Result<Bytes>>()),
+                raw_bytes: Vec::new(),
+                thinking_by_index: HashMap::new(),
+                signature_by_index: HashMap::new(),
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_creation_tokens: 0,
+                cache_read_tokens: 0,
+                stop_reason: None,
+                saw_message_stop: false,
+                saw_error: None,
+                marked_first_token: false,
+                hook,
+                tracer,
+                recorded: false,
+                done: false,
+            };
+            (st, key_mgr)
+        };
+
+        // 1. In-band SSE error must not record success
+        let (mut st_err, mgr_err) = make_state();
+        st_err.raw_bytes.extend_from_slice(
+            b"event: error\r\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\r\n\r\n",
+        );
+        let _ = st_err.drain_complete_frames();
+        let tail = st_err.finalize_on_eof();
+        assert!(tail.is_empty());
+        assert_eq!(mgr_err.list()[0].total_successful_calls, 0);
+
+        // 2. Premature EOF without message_stop emits error frame and does not record success
+        let (mut st_trunc, mgr_trunc) = make_state();
+        st_trunc.raw_bytes.extend_from_slice(
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n",
+        );
+        let _ = st_trunc.drain_complete_frames();
+        let tail = st_trunc.finalize_on_eof();
+        assert!(tail.contains("event: error"));
+        assert!(tail.contains("message_stop"));
+        assert_eq!(mgr_trunc.list()[0].total_successful_calls, 0);
+
+        // 3. Complete stream ending with message_stop records success
+        let (mut st_ok, mgr_ok) = make_state();
+        st_ok.raw_bytes.extend_from_slice(
+            b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        );
+        let _ = st_ok.drain_complete_frames();
+        let tail = st_ok.finalize_on_eof();
+        assert!(tail.is_empty());
+        assert_eq!(mgr_ok.list()[0].total_successful_calls, 1);
     }
 }

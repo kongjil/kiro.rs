@@ -12,13 +12,14 @@
 
 use std::net::TcpListener;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::sync::{oneshot, watch};
 
-use crate::http_client::{ProxyConfig, build_client, build_client_no_redirect};
+use crate::http_client::{ProxyConfig, shared_management_client_no_redirect};
 use crate::kiro::auth::idc;
 use crate::kiro::model::credentials::external_idp_endpoint_family;
 use crate::kiro::model::token_refresh::{
@@ -598,10 +599,11 @@ pub async fn oidc_discover(
         "{}/.well-known/openid-configuration",
         issuer_url.trim().trim_end_matches('/')
     );
-    let client = build_client_no_redirect(proxy, 30, config.tls_backend)?;
+    let client = shared_management_client_no_redirect(proxy, config.tls_backend)?;
     let resp = client
         .get(&doc_url)
         .header("Accept", "application/json")
+        .timeout(Duration::from_secs(30))
         .send()
         .await?;
 
@@ -648,9 +650,11 @@ pub fn build_external_idp_authorize_url(
     state: &str,
     login_hint: &str,
 ) -> String {
+    let sep = if auth_endpoint.contains('?') { '&' } else { '?' };
     let mut url = format!(
-        "{}?client_id={}&response_type=code&redirect_uri={}&scope={}&code_challenge={}&code_challenge_method=S256&response_mode=query&state={}",
+        "{}{}client_id={}&response_type=code&redirect_uri={}&scope={}&code_challenge={}&code_challenge_method=S256&response_mode=query&state={}",
         auth_endpoint,
+        sep,
         urlencoding::encode(client_id),
         urlencoding::encode(redirect_uri),
         urlencoding::encode(scopes),
@@ -678,7 +682,7 @@ pub async fn exchange_external_idp_code(
     external_idp_endpoint_family(token_endpoint)
         .map_err(|e| anyhow::anyhow!("External IdP token_endpoint 被拒绝: {}", e))?;
 
-    let client = build_client(proxy, 30, config.tls_backend)?;
+    let client = shared_management_client_no_redirect(proxy, config.tls_backend)?;
     let mut form: Vec<(&str, &str)> = vec![
         ("client_id", client_id),
         ("grant_type", "authorization_code"),
@@ -693,6 +697,7 @@ pub async fn exchange_external_idp_code(
     let resp = client
         .post(token_endpoint)
         .header("Accept", "application/json")
+        .timeout(Duration::from_secs(30))
         .form(&form)
         .send()
         .await?;
@@ -817,7 +822,7 @@ pub async fn exchange_code_for_token(
 ) -> anyhow::Result<SocialCreateTokenResponse> {
     let base = auth_endpoint.trim().trim_end_matches('/');
     let url = format!("{}/oauth/token", base);
-    let client = build_client(proxy, 30, config.tls_backend)?;
+    let client = shared_management_client_no_redirect(proxy, config.tls_backend)?;
 
     let body = SocialCreateTokenRequest {
         code: code.to_string(),
@@ -832,7 +837,8 @@ pub async fn exchange_code_for_token(
     let mut req = client
         .post(&url)
         .header("Content-Type", "application/json")
-        .header("User-Agent", &user_agent);
+        .header("User-Agent", &user_agent)
+        .timeout(Duration::from_secs(30));
     if let Ok(parsed) = reqwest::Url::parse(&url)
         && let Some(host) = parsed.host_str()
     {
@@ -1013,5 +1019,21 @@ mod tests {
         assert_eq!(decoded.len(), 32);
         assert_ne!(&decoded[..16], &decoded[16..]);
         assert!(!challenge.is_empty());
+    }
+
+    #[test]
+    fn test_build_external_idp_authorize_url_preserves_existing_query() {
+        let url = build_external_idp_authorize_url(
+            "https://login.microsoftonline.com/t/oauth2/v2.0/authorize?prompt=login",
+            "cid",
+            "http://localhost:3128/oauth/callback",
+            "openid",
+            "chal",
+            "st",
+            "",
+        );
+        assert!(url.starts_with(
+            "https://login.microsoftonline.com/t/oauth2/v2.0/authorize?prompt=login&client_id=cid"
+        ));
     }
 }

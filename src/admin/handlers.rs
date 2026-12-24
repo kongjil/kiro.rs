@@ -15,7 +15,7 @@ use futures::StreamExt;
 use std::sync::Arc;
 
 use super::{
-    client_keys::mask_client_key,
+    client_keys::{CreateClientKeyOptions, UpdateClientKeyPatch, mask_client_key},
     middleware::AdminState,
     trace_db::TraceQuery,
     types::{
@@ -31,7 +31,7 @@ use super::{
         SetGlobalProxyRequest,
         SetCacheMeteringConfigRequest, SetSessionAffinityConfigRequest,
         SetLoadBalancingModeRequest, SetLoadFactorRequest, SetLogGovernanceConfigRequest, SetPriorityRequest,
-        SetModelApiRetryConfigRequest, SetProxyFailoverConfigRequest,
+        SetModelApiRetryConfigRequest, SetProxyEnabledRequest, SetProxyFailoverConfigRequest,
         SetQuotaResetRecoveryConfigRequest,
         SetRefusalFallbackConfigRequest,
         SetIdentityShieldConfigRequest,
@@ -73,7 +73,7 @@ pub async fn set_credential_metadata_schema(
 ) -> impl IntoResponse {
     match state.service.set_credential_metadata_schema(payload) {
         Ok(response) => Json(response).into_response(),
-        Err(error) => (error.status_code(), Json(error.into_response())).into_response(),
+        Err(error) => error.into_http_response(),
     }
 }
 
@@ -180,7 +180,7 @@ pub async fn clear_throttle(
 ) -> impl IntoResponse {
     match state.service.clear_throttle(id) {
         Ok(_) => Json(SuccessResponse::new(format!("凭据 #{} 限流冷却已解除", id))).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -246,7 +246,7 @@ pub async fn audit_suspended_credentials(
     let service = state.service.clone();
     match tokio::task::spawn_blocking(move || service.audit_suspended_credentials(req)).await {
         Ok(Ok(result)) => Json(result).into_response(),
-        Ok(Err(e)) => (e.status_code(), Json(e.into_response())).into_response(),
+        Ok(Err(e)) => e.into_http_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(super::types::AdminErrorResponse::internal_error(format!(
@@ -443,7 +443,7 @@ pub async fn delete_credential(
 ) -> impl IntoResponse {
     match state.service.delete_credential(id) {
         Ok(_) => Json(SuccessResponse::new(format!("凭据 #{} 已删除", id))).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -474,7 +474,7 @@ pub async fn update_credential(
             }
             Json(SuccessResponse::new(format!("凭据 #{} 已更新", id))).into_response()
         }
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -491,7 +491,7 @@ pub async fn update_refresh_token(
             id
         )))
         .into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -520,7 +520,7 @@ pub async fn reset_all_success_count(State(state): State<AdminState>) -> impl In
             count
         )))
         .into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -536,7 +536,7 @@ pub async fn reset_success_count(
             id
         )))
         .into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -555,7 +555,7 @@ pub async fn add_proxy(
 ) -> impl IntoResponse {
     match state.service.add_proxy(payload.url, payload.label) {
         Ok(entry) => Json(entry).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -582,7 +582,7 @@ pub async fn delete_proxy(
 ) -> impl IntoResponse {
     match state.service.delete_proxy(id) {
         Ok(_) => Json(SuccessResponse::new(format!("代理 #{} 已删除", id))).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -591,12 +591,9 @@ pub async fn delete_proxy(
 pub async fn set_proxy_enabled(
     State(state): State<AdminState>,
     Path(id): Path<u64>,
-    Json(payload): Json<serde_json::Value>,
+    Json(payload): Json<SetProxyEnabledRequest>,
 ) -> impl IntoResponse {
-    let enabled = payload
-        .get("enabled")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+    let enabled = payload.enabled;
     match state.service.set_proxy_enabled(id, enabled) {
         Ok(_) => Json(SuccessResponse::new(format!(
             "代理 #{} 已{}",
@@ -604,7 +601,7 @@ pub async fn set_proxy_enabled(
             if enabled { "启用" } else { "禁用" }
         )))
         .into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -617,7 +614,7 @@ pub async fn assign_proxy_to_credential(
 ) -> impl IntoResponse {
     match state.service.assign_proxy_to_credential(id, payload) {
         Ok(_) => Json(SuccessResponse::new(format!("凭据 #{} 代理已更新", id))).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -629,7 +626,7 @@ pub async fn check_proxy(
 ) -> impl IntoResponse {
     match state.service.check_proxy(id).await {
         Ok(resp) => Json(resp).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -651,7 +648,7 @@ pub async fn set_proxy_quality_config(
 ) -> impl IntoResponse {
     match state.service.set_proxy_quality_config(payload) {
         Ok(response) => Json(response).into_response(),
-        Err(error) => (error.status_code(), Json(error.into_response())).into_response(),
+        Err(error) => error.into_http_response(),
     }
 }
 
@@ -680,7 +677,7 @@ pub async fn set_proxy_failover_config(
 ) -> impl IntoResponse {
     match state.service.set_proxy_failover_config(payload) {
         Ok(resp) => Json(resp).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -695,7 +692,7 @@ pub async fn assign_proxies_round_robin(
         .assign_proxies_round_robin(payload.credential_ids)
     {
         Ok(resp) => Json(resp).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -714,7 +711,7 @@ pub async fn set_load_balancing_mode(
 ) -> impl IntoResponse {
     match state.service.set_load_balancing_mode(payload) {
         Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -732,7 +729,7 @@ pub async fn set_api_domain(
 ) -> impl IntoResponse {
     match state.service.set_api_domain(payload) {
         Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -746,7 +743,7 @@ pub async fn set_tool_compatibility_mode(
 ) -> impl IntoResponse {
     match state.service.set_tool_compatibility_mode(payload) {
         Ok(response) => Json(response).into_response(),
-        Err(error) => (error.status_code(), Json(error.into_response())).into_response(),
+        Err(error) => error.into_http_response(),
     }
 }
 
@@ -764,7 +761,7 @@ pub async fn set_identity_shield_config(
 ) -> impl IntoResponse {
     match state.service.set_identity_shield_config(payload) {
         Ok(response) => Json(response).into_response(),
-        Err(error) => (error.status_code(), Json(error.into_response())).into_response(),
+        Err(error) => error.into_http_response(),
     }
 }
 
@@ -782,7 +779,7 @@ pub async fn set_account_throttle_config(
 ) -> impl IntoResponse {
     match state.service.set_account_throttle_config(payload) {
         Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -800,7 +797,7 @@ pub async fn set_model_api_retry_config(
 ) -> impl IntoResponse {
     match state.service.set_model_api_retry_config(payload) {
         Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -818,7 +815,7 @@ pub async fn set_account_rpm_limit_config(
 ) -> impl IntoResponse {
     match state.service.set_account_rpm_limit_config(payload) {
         Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -838,7 +835,7 @@ pub async fn set_account_concurrency_config(
 ) -> impl IntoResponse {
     match state.service.set_account_concurrency_config(payload) {
         Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -854,7 +851,7 @@ pub async fn set_billing_prices(
 ) -> impl IntoResponse {
     match state.service.set_billing_prices(payload) {
         Ok(response) => Json(response).into_response(),
-        Err(error) => (error.status_code(), Json(error.into_response())).into_response(),
+        Err(error) => error.into_http_response(),
     }
 }
 
@@ -870,7 +867,7 @@ pub async fn set_quota_reset_recovery_config(
 ) -> impl IntoResponse {
     match state.service.set_quota_reset_recovery_config(payload) {
         Ok(response) => Json(response).into_response(),
-        Err(error) => (error.status_code(), Json(error.into_response())).into_response(),
+        Err(error) => error.into_http_response(),
     }
 }
 
@@ -888,7 +885,7 @@ pub async fn set_self_heal_config(
 ) -> impl IntoResponse {
     match state.service.set_self_heal_config(payload) {
         Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -906,7 +903,7 @@ pub async fn set_log_governance_config(
 ) -> impl IntoResponse {
     match state.service.set_log_governance_config(payload) {
         Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -924,7 +921,7 @@ pub async fn set_cache_metering_config(
 ) -> impl IntoResponse {
     match state.service.set_cache_metering_config(payload) {
         Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -942,7 +939,7 @@ pub async fn set_session_affinity_config(
 ) -> impl IntoResponse {
     match state.service.set_session_affinity_config(payload) {
         Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -954,7 +951,7 @@ pub async fn start_idc_login(
 ) -> impl IntoResponse {
     match state.service.start_idc_login(payload).await {
         Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -966,7 +963,7 @@ pub async fn poll_idc_login(
 ) -> impl IntoResponse {
     match state.service.poll_idc_login(&session_id).await {
         Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -978,7 +975,7 @@ pub async fn start_social_login(
 ) -> impl IntoResponse {
     match state.service.start_social_login(payload).await {
         Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -990,7 +987,7 @@ pub async fn poll_social_login(
 ) -> impl IntoResponse {
     match state.service.poll_social_login(&session_id).await {
         Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -1009,7 +1006,7 @@ pub async fn complete_social_login(
         .await
     {
         Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -1030,7 +1027,7 @@ pub async fn set_global_proxy(
         .set_global_proxy(payload.proxy_url, payload.proxy_username, payload.proxy_password)
     {
         Ok(_) => Json(SuccessResponse::new("全局代理已更新")).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -1048,7 +1045,7 @@ pub async fn set_custom_models(
 ) -> impl IntoResponse {
     match state.service.set_custom_models(payload) {
         Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -1066,7 +1063,7 @@ pub async fn set_refusal_fallback_config(
 ) -> impl IntoResponse {
     match state.service.set_refusal_fallback_config(payload) {
         Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -1084,7 +1081,7 @@ pub async fn set_custom_headers(
 ) -> impl IntoResponse {
     match state.service.set_custom_headers(payload) {
         Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -1102,7 +1099,7 @@ pub async fn set_update_config(
 ) -> impl IntoResponse {
     match state.service.set_update_config(payload) {
         Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -1111,7 +1108,7 @@ pub async fn set_update_config(
 pub async fn pull_update_image(State(state): State<AdminState>) -> impl IntoResponse {
     match state.service.pull_update_image().await {
         Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -1120,7 +1117,7 @@ pub async fn pull_update_image(State(state): State<AdminState>) -> impl IntoResp
 pub async fn apply_image_update(State(state): State<AdminState>) -> impl IntoResponse {
     match state.service.apply_image_update().await {
         Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -1129,7 +1126,7 @@ pub async fn apply_image_update(State(state): State<AdminState>) -> impl IntoRes
 pub async fn rollback_image_update(State(state): State<AdminState>) -> impl IntoResponse {
     match state.service.rollback_image_update().await {
         Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -1164,7 +1161,7 @@ pub async fn start_social_relogin(
 ) -> impl IntoResponse {
     match state.service.start_social_relogin(id, payload).await {
         Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -1176,7 +1173,7 @@ pub async fn poll_social_relogin(
 ) -> impl IntoResponse {
     match state.service.poll_social_login(&session_id).await {
         Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -1193,7 +1190,7 @@ pub async fn complete_social_relogin(
         .await
     {
         Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -1206,7 +1203,7 @@ pub async fn start_idc_relogin(
 ) -> impl IntoResponse {
     match state.service.start_idc_relogin(id, payload).await {
         Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -1218,7 +1215,7 @@ pub async fn poll_idc_relogin(
 ) -> impl IntoResponse {
     match state.service.poll_idc_login(&session_id).await {
         Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -1503,44 +1500,24 @@ pub async fn create_client_key(
         Some(valid_groups.clone()),
         None,
     ));
-    let entry = state.client_keys.create(
+    let entry = state.client_keys.create_configured(
         name.to_string(),
         payload
             .description
             .map(|d| d.trim().to_string())
             .filter(|d| !d.is_empty()),
         group_scope,
+        CreateClientKeyOptions {
+            billing_mode: payload.billing_mode,
+            max_calls: payload.max_calls,
+            max_credits: payload.max_credits,
+            billing_policy: billing.as_ref(),
+            sell_multiplier: payload.sell_multiplier,
+            hide_credit_fields: payload.hide_credit_fields,
+            identity_shield: payload.identity_shield,
+        },
     );
     state.groups.ensure_registered(&valid_groups);
-    // 创建后若指定了上限则应用
-    state.client_keys.update_meta(
-        entry.id,
-        None,
-        None,
-        None,
-        Some((payload.billing_mode, payload.max_calls)),
-    );
-    if let Some(v) = payload.max_credits {
-        state.client_keys.set_max_credits(entry.id, Some(v));
-    }
-    if let Some(policy) = &billing {
-        state.client_keys.set_billing_policy(entry.id, policy);
-    }
-    if payload.sell_multiplier.is_some() {
-        state
-            .client_keys
-            .set_sell_multiplier(entry.id, payload.sell_multiplier);
-    }
-    if let Some(hide_credit_fields) = payload.hide_credit_fields {
-        state
-            .client_keys
-            .set_hide_credit_fields(entry.id, hide_credit_fields);
-    }
-    if let Some(identity_shield) = payload.identity_shield {
-        state
-            .client_keys
-            .set_identity_shield(entry.id, Some(identity_shield));
-    }
     Json(CreateClientKeyResponse {
         id: entry.id,
         key: entry.key,
@@ -1661,9 +1638,14 @@ pub async fn update_client_key(
                 .into_response();
         }
     };
-    let description = payload
-        .description
-        .map(|d| if d.is_empty() { None } else { Some(d) });
+    let description = payload.description.map(|d| {
+        let trimmed = d.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    });
     let (group, valid_groups_opt) = if payload.groups.is_some() || payload.group.is_some() {
         let valid_groups =
             match validate_requested_groups(payload.groups.as_deref(), payload.group.as_deref()) {
@@ -1681,36 +1663,26 @@ pub async fn update_client_key(
     } else {
         (None, None)
     };
-    if state
-        .client_keys
-        .update_meta(
-            id,
-            normalized_name,
+    let identity_shield_patch = if payload.reset_identity_shield.unwrap_or(false) {
+        Some(None)
+    } else {
+        payload.identity_shield.map(Some)
+    };
+    if state.client_keys.update_configured(
+        id,
+        UpdateClientKeyPatch {
+            name: normalized_name,
             description,
             group,
-            payload.billing_mode.map(|mode| (mode, payload.max_calls)),
-        )
-    {
+            billing: payload.billing_mode.map(|mode| (mode, payload.max_calls)),
+            billing_policy: billing.as_ref(),
+            sell_multiplier: payload.sell_multiplier,
+            hide_credit_fields: payload.hide_credit_fields,
+            identity_shield: identity_shield_patch,
+        },
+    ) {
         if let Some(valid_groups) = &valid_groups_opt {
             state.groups.ensure_registered(valid_groups);
-        }
-        if let Some(policy) = &billing {
-            state.client_keys.set_billing_policy(id, policy);
-        }
-        if let Some(sell_multiplier) = payload.sell_multiplier {
-            state.client_keys.set_sell_multiplier(id, sell_multiplier);
-        }
-        if let Some(hide_credit_fields) = payload.hide_credit_fields {
-            state
-                .client_keys
-                .set_hide_credit_fields(id, hide_credit_fields);
-        }
-        if payload.reset_identity_shield.unwrap_or(false) {
-            state.client_keys.set_identity_shield(id, None);
-        } else if let Some(identity_shield) = payload.identity_shield {
-            state
-                .client_keys
-                .set_identity_shield(id, Some(identity_shield));
         }
         Json(SuccessResponse::new(format!("Key #{} 已更新", id))).into_response()
     } else {
@@ -2252,7 +2224,11 @@ pub async fn list_traces(
                 "outputTokens": r.output_tokens,
                 "cacheCreationTokens": r.cache_creation_tokens,
                 "cacheReadTokens": r.cache_read_tokens,
-                "totalTokens": r.input_tokens + r.output_tokens + r.cache_creation_tokens + r.cache_read_tokens,
+                "totalTokens": r
+                    .input_tokens
+                    .saturating_add(r.output_tokens)
+                    .saturating_add(r.cache_creation_tokens)
+                    .saturating_add(r.cache_read_tokens),
                 "credits": r.credits,
                 "rawInputTokens": r.raw_input_tokens,
                 "rawOutputTokens": r.raw_output_tokens,
@@ -2427,6 +2403,26 @@ pub async fn update_group(
             .into_response();
     }
 
+    // 前置校验负载均衡模式，防止改名级联完成后才因模式非法返回 400 导致半更新
+    let reset_lbm = payload.reset_load_balancing_mode.unwrap_or(false);
+    if !reset_lbm
+        && let Some(raw_mode) = payload
+            .load_balancing_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && !matches!(raw_mode, "priority" | "balanced")
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(super::types::AdminErrorResponse::invalid_request(format!(
+                "不支持的负载均衡模式: {}",
+                raw_mode
+            ))),
+        )
+            .into_response();
+    }
+
     // 1. 改名（先校验目标名再级联）
     let mut current_name = name.clone();
     if let Some(new_name) = payload.new_name.as_deref() {
@@ -2489,7 +2485,6 @@ pub async fn update_group(
     }
 
     // 3. 改调度策略（负载均衡模式与优先级反转）
-    let reset_lbm = payload.reset_load_balancing_mode.unwrap_or(false);
     let reset_inv = payload.reset_invert_priority.unwrap_or(false);
     let dispatch_changed = payload.load_balancing_mode.is_some()
         || reset_lbm

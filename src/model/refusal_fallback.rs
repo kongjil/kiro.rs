@@ -127,11 +127,33 @@ impl RefusalFallbackManager {
                 anyhow::bail!("存在重复的源模型规则（规范化后冲突）: {}", src_trim);
             }
         }
-        // 避免简单环路（A -> B 且 B -> A）
-        for (src_key, dst_key) in &normalized_pairs {
-            if normalized_pairs.get(dst_key) == Some(src_key) {
-                anyhow::bail!("回退映射不能存在循环指向: {} <-> {}", src_key, dst_key);
+        // 检测任意长度的环路（含 2-hop A -> B -> A 以及 3+ hop A -> B -> C -> A）
+        let mut globally_safe: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for start in normalized_pairs.keys() {
+            if globally_safe.contains(start.as_str()) {
+                continue;
             }
+            let mut path: Vec<&str> = Vec::new();
+            let mut in_path: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            let mut cur = start.as_str();
+            while let Some(next) = normalized_pairs.get(cur) {
+                if !in_path.insert(cur) {
+                    let cycle_start = path.iter().position(|&n| n == cur).unwrap_or(0);
+                    let chain = path[cycle_start..]
+                        .iter()
+                        .copied()
+                        .chain(std::iter::once(cur))
+                        .collect::<Vec<_>>()
+                        .join(" -> ");
+                    anyhow::bail!("回退映射不能存在循环指向: {}", chain);
+                }
+                path.push(cur);
+                if globally_safe.contains(next.as_str()) {
+                    break;
+                }
+                cur = next.as_str();
+            }
+            globally_safe.extend(path);
         }
         Ok(())
     }
@@ -435,6 +457,27 @@ mod tests {
             session_ttl_secs: 900,
         };
         assert!(RefusalFallbackManager::validate_config(&cycle).is_err());
+
+        let three_hop_cycle = RefusalFallbackConfig {
+            enabled: true,
+            models: HashMap::from([
+                ("claude-opus-5.5".into(), "claude-opus-4.8".into()),
+                ("claude-opus-4.8".into(), "claude-sonnet-4.5".into()),
+                ("claude-sonnet-4.5".into(), "claude-opus-5-5".into()),
+            ]),
+            session_ttl_secs: 900,
+        };
+        assert!(RefusalFallbackManager::validate_config(&three_hop_cycle).is_err());
+
+        let valid_chain = RefusalFallbackConfig {
+            enabled: true,
+            models: HashMap::from([
+                ("claude-opus-5.5".into(), "claude-opus-4.8".into()),
+                ("claude-opus-4.8".into(), "claude-sonnet-4.5".into()),
+            ]),
+            session_ttl_secs: 900,
+        };
+        assert!(RefusalFallbackManager::validate_config(&valid_chain).is_ok());
 
         let too_long = RefusalFallbackConfig {
             enabled: true,

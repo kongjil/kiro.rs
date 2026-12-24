@@ -25,7 +25,7 @@ import { useGroupOptions } from '@/hooks/use-groups'
 import { listClientKeys } from '@/api/client-keys'
 import { GroupMultiSelect } from '@/components/group-select'
 import type { ClientKeyItem, ClientKeyBillingMode, CreateClientKeyResponse, ClientKeyQueryParams, SortDir } from '@/types/api'
-import { extractErrorMessage, formatCredits } from '@/lib/utils'
+import { copyToClipboard, extractErrorMessage, formatCredits } from '@/lib/utils'
 import { useConfirm } from '@/components/ui/confirm-dialog'
 import { ConsoleTable, type ConsoleColumn } from '@/components/console/data-table'
 import { BulkBar } from '@/components/console/bulk-bar'
@@ -55,10 +55,11 @@ function parseMaxCreditsInput(raw: string): number | null | 'invalid' {
   return n
 }
 
-function parseSellMultiplier(raw: string): number | undefined {
-  if (!raw.trim()) return undefined
-  const n = Number(raw)
-  return Number.isFinite(n) && n >= 0 ? n : undefined
+function parseSellMultiplier(raw: string): number | null | 'invalid' {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  const n = Number(trimmed)
+  return Number.isFinite(n) && n >= 0 ? n : 'invalid'
 }
 
 function parseMaxCallsInput(raw: string): number | null | 'invalid' {
@@ -139,6 +140,7 @@ function CreditsUsage({ used, max }: { used: number; max?: number }) {
 function formatRelative(ts?: string): string {
   if (!ts) return '从未使用'
   const t = new Date(ts).getTime()
+  if (Number.isNaN(t)) return ts
   const diff = Date.now() - t
   if (diff < 60_000) return '刚刚'
   if (diff < 3600_000) return `${Math.floor(diff / 60_000)} 分钟前`
@@ -252,6 +254,11 @@ export function ClientKeysPage() {
       toast.error(err instanceof Error ? err.message : String(err))
       return
     }
+    const sellMultiplier = parseSellMultiplier(createSellMultiplier)
+    if (sellMultiplier === 'invalid') {
+      toast.error('卖出倍率必须是非负数字')
+      return
+    }
     try {
       const res = await createKey.mutateAsync({
         name,
@@ -261,7 +268,7 @@ export function ClientKeysPage() {
         billingMode: createBillingMode,
         maxCalls: maxCalls ?? undefined,
         billing,
-        sellMultiplier: parseSellMultiplier(createSellMultiplier) ?? 1,
+        sellMultiplier: sellMultiplier ?? 1,
         hideCreditFields: createHideCreditFields,
         identityShield: createIdentityShield === 'inherit' ? undefined : createIdentityShield === 'on',
       })
@@ -392,6 +399,11 @@ export function ClientKeysPage() {
         return
       }
     }
+    const sellMultiplier = parseSellMultiplier(editSellMultiplier)
+    if (sellMultiplier === 'invalid') {
+      toast.error('卖出倍率必须是非负数字')
+      return
+    }
     try {
       await updateKey.mutateAsync({
         id: editTarget.id,
@@ -402,7 +414,7 @@ export function ClientKeysPage() {
           billingMode: editBillingMode,
           maxCalls,
           billing,
-          sellMultiplier: parseSellMultiplier(editSellMultiplier) ?? null,
+          sellMultiplier,
           hideCreditFields: editHideCreditFields,
           identityShield: editIdentityShield === 'inherit' ? undefined : editIdentityShield === 'on',
           resetIdentityShield: editIdentityShield === 'inherit' ? true : undefined,
@@ -421,12 +433,9 @@ export function ClientKeysPage() {
   }
 
   const copyText = async (text: string) => {
-    try {
-      await navigator.clipboard.writeText(text)
-      toast.success('已复制')
-    } catch {
-      toast.error('复制失败')
-    }
+    const ok = await copyToClipboard(text)
+    if (ok) toast.success('已复制')
+    else toast.error('复制失败')
   }
 
   const [selectedIds, setSelectedIds] = useState<Set<number | string>>(new Set())
@@ -473,9 +482,17 @@ export function ClientKeysPage() {
         case 'totalCredits':
           cmp = a.totalCredits - b.totalCredits
           break
-        case 'lastUsedAt':
-          cmp = (a.lastUsedAt ? Date.parse(a.lastUsedAt) : 0) - (b.lastUsedAt ? Date.parse(b.lastUsedAt) : 0)
+        case 'lastUsedAt': {
+          const ta = a.lastUsedAt ? Date.parse(a.lastUsedAt) : Number.NaN
+          const tb = b.lastUsedAt ? Date.parse(b.lastUsedAt) : Number.NaN
+          const aMissing = Number.isNaN(ta)
+          const bMissing = Number.isNaN(tb)
+          if (aMissing && bMissing) return a.id - b.id
+          if (aMissing) return 1
+          if (bMissing) return -1
+          cmp = ta - tb
           break
+        }
         case 'createdAt':
           cmp = Date.parse(a.createdAt) - Date.parse(b.createdAt)
           break

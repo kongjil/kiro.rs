@@ -509,8 +509,12 @@ async fn main() {
     };
 
     // 启动服务器
-    let addr = format!("{}:{}", config.host, config.port);
-    tracing::info!("启动 Anthropic API 端点: {}", addr);
+    let display_addr = if config.host.contains(':') && !config.host.starts_with('[') {
+        format!("[{}]:{}", config.host, config.port)
+    } else {
+        format!("{}:{}", config.host, config.port)
+    };
+    tracing::info!("启动 Anthropic API 端点: {}", display_addr);
     tracing::info!("可用 API:");
     tracing::info!("  GET  /v1/models");
     tracing::info!("  POST /v1/messages");
@@ -524,7 +528,13 @@ async fn main() {
     tracing::info!("Admin UI:");
     tracing::info!("  GET  /admin");
 
-    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
+    let listener = match tokio::net::TcpListener::bind((config.host.as_str(), config.port)).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            tracing::error!(addr = %display_addr, %error, "监听地址绑定失败");
+            std::process::exit(1);
+        }
+    };
     // with_connect_info：把 TCP 对端地址注入请求扩展，直连部署下作为客户端 IP 的兜底
     let (stopping, stopped) = tokio::sync::oneshot::channel();
     let server = async move {
@@ -552,6 +562,7 @@ async fn main() {
         && let Err(error) = store.shutdown().await {
             tracing::error!(%error, "成本账本未能完成停机排空");
     }
+    client_key_manager.flush_pending_usage();
 }
 
 async fn shutdown_signal() {
@@ -615,7 +626,10 @@ fn ensure_config_files(config_path: &str, credentials_path: &str) {
         });
         match serde_json::to_string_pretty(&default)
             .map_err(anyhow::Error::from)
-            .and_then(|s| std::fs::write(config_p, s).map_err(anyhow::Error::from))
+            .and_then(|s| {
+                model::config::atomic_write_file(config_p, s.as_bytes())
+                    .map_err(anyhow::Error::from)
+            })
         {
             Ok(_) => {
                 tracing::info!("已生成默认配置: {}", config_p.display());
@@ -636,7 +650,7 @@ fn ensure_config_files(config_path: &str, credentials_path: &str) {
                 }
             }
         }
-        if let Err(e) = std::fs::write(cred_p, "[]\n") {
+        if let Err(e) = model::config::atomic_write_file(cred_p, b"[]\n") {
             tracing::warn!("写入空凭证文件失败 {}: {}", cred_p.display(), e);
         } else {
             tracing::info!(

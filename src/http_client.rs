@@ -19,17 +19,19 @@ struct ManagementClientPool {
 }
 
 static MANAGEMENT_CLIENTS: OnceLock<Mutex<ManagementClientPool>> = OnceLock::new();
+static MANAGEMENT_CLIENTS_NO_REDIRECT: OnceLock<Mutex<ManagementClientPool>> = OnceLock::new();
 
-/// 按 `(有效代理, TLS 后端)` 复用持久化的管理接口 HTTP Client（60 秒超时）。
-///
-/// 避免每次 `refreshToken` / `getUsageLimits` / `ListAvailableModels` / `featureConfiguration`
-/// 新建并立刻销毁 Client，导致每次都重新 TCP+SOCKS5+TLS 握手并在 HTTP/2 上发 `GOAWAY(NO_ERROR)`。
-pub fn shared_management_client(
+fn get_or_insert_management_client<F>(
+    cell: &'static OnceLock<Mutex<ManagementClientPool>>,
     proxy: Option<&ProxyConfig>,
     tls_backend: TlsBackend,
-) -> anyhow::Result<Client> {
+    build_fn: F,
+) -> anyhow::Result<Client>
+where
+    F: FnOnce(Option<&ProxyConfig>, TlsBackend) -> anyhow::Result<Client>,
+{
     let key = (proxy.cloned(), tls_backend);
-    let pool = MANAGEMENT_CLIENTS.get_or_init(|| {
+    let pool = cell.get_or_init(|| {
         Mutex::new(ManagementClientPool {
             map: HashMap::new(),
             order: VecDeque::new(),
@@ -39,7 +41,7 @@ pub fn shared_management_client(
         return Ok(client);
     }
 
-    let client = build_client(proxy, 60, tls_backend)?;
+    let client = build_fn(proxy, tls_backend)?;
     let mut guard = pool.lock();
     if let Some(existing) = guard.map.get(&key).cloned() {
         return Ok(existing);
@@ -54,6 +56,35 @@ pub fn shared_management_client(
     guard.order.push_back(key.clone());
     guard.map.insert(key, client.clone());
     Ok(client)
+}
+
+/// 按 `(有效代理, TLS 后端)` 复用持久化的管理接口 HTTP Client（60 秒超时）。
+///
+/// 避免每次 `refreshToken` / `getUsageLimits` / `ListAvailableModels` / `featureConfiguration`
+/// 新建并立刻销毁 Client，导致每次都重新 TCP+SOCKS5+TLS 握手并在 HTTP/2 上发 `GOAWAY(NO_ERROR)`。
+pub fn shared_management_client(
+    proxy: Option<&ProxyConfig>,
+    tls_backend: TlsBackend,
+) -> anyhow::Result<Client> {
+    get_or_insert_management_client(&MANAGEMENT_CLIENTS, proxy, tls_backend, |p, tls| {
+        build_client(p, 60, tls)
+    })
+}
+
+/// 按 `(有效代理, TLS 后端)` 复用持久化的禁用重定向 HTTP Client（60 秒超时）。
+///
+/// 用于 OIDC discovery、授权码换 Token 以及外部 IdP `refreshToken` 刷新，
+/// 防止 307/308 自动跳转把 `refresh_token` / `code` / `client_secret` 泄露到非白名单主机。
+pub fn shared_management_client_no_redirect(
+    proxy: Option<&ProxyConfig>,
+    tls_backend: TlsBackend,
+) -> anyhow::Result<Client> {
+    get_or_insert_management_client(
+        &MANAGEMENT_CLIENTS_NO_REDIRECT,
+        proxy,
+        tls_backend,
+        |p, tls| build_client_no_redirect(p, 60, tls),
+    )
 }
 
 /// 代理配置
@@ -81,8 +112,10 @@ pub(crate) fn mask_proxy_url(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
     };
-    match rest.rsplit_once('@') {
-        Some((_, host)) => format!("{scheme}://***@{host}"),
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, suffix) = rest.split_at(authority_end);
+    match authority.rsplit_once('@') {
+        Some((_, host)) => format!("{scheme}://***@{host}{suffix}"),
         None => url.to_string(),
     }
 }
@@ -453,5 +486,51 @@ mod tests {
             .await
             .expect_err("overall deadline must still cut the stream");
         assert!(err.is_timeout(), "expected a timeout, got: {err}");
+    }
+
+    #[test]
+    fn mask_proxy_url_only_masks_authority_userinfo() {
+        assert_eq!(
+            mask_proxy_url("http://user:pass@127.0.0.1:7890"),
+            "http://***@127.0.0.1:7890"
+        );
+        assert_eq!(
+            mask_proxy_url("http://user:p@ss@127.0.0.1:7890/p@th?k=v@1"),
+            "http://***@127.0.0.1:7890/p@th?k=v@1"
+        );
+        assert_eq!(
+            mask_proxy_url("http://127.0.0.1:7890/a@b?q=c@d"),
+            "http://127.0.0.1:7890/a@b?q=c@d"
+        );
+        assert_eq!(
+            mask_proxy_url("socks5://127.0.0.1:1080"),
+            "socks5://127.0.0.1:1080"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_management_client_no_redirect_does_not_follow_307() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:1/steal\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+
+        let client = shared_management_client_no_redirect(None, TlsBackend::Rustls).unwrap();
+        let resp = client
+            .post(format!("http://{addr}/token"))
+            .body("refresh_token=secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
     }
 }

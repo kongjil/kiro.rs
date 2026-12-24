@@ -32,7 +32,11 @@ const MAX_TOTAL_URL_IMAGE_BYTES_PER_REQUEST: usize = 64 * 1024 * 1024;
 const MAX_TEXT_CHARS: usize = 100_000;
 /// 最多跟随的重定向次数。
 const MAX_REDIRECTS: usize = 5;
+/// 初始 URL 及每一跳重定向目标 URL 的最大字节长度。
+const MAX_URL_LEN: usize = 8192;
 const REQUEST_TIMEOUT_SECS: u64 = 30;
+/// 单跳 DNS 解析超时，防止异常 DNS 服务器无限阻塞工作线程。
+const DNS_LOOKUP_TIMEOUT_SECS: u64 = 10;
 const USER_AGENT: &str = "kiro-rs-webfetch/1.0";
 
 /// 是否是 Anthropic 原生的 web_fetch 工具（`web_fetch_20250910` 等）。
@@ -261,7 +265,7 @@ async fn fetch_text_with_options(
     policy: &WebFetchPolicy,
     allow_loopback: bool,
 ) -> Result<(String, String, String, bool), &'static str> {
-    if raw_url.len() > 8192 {
+    if raw_url.len() > MAX_URL_LEN {
         return Err("url_too_long");
     }
 
@@ -306,6 +310,9 @@ async fn fetch_text_with_options(
         current = resolve_redirect_url(&hop.url, location)
             .map_err(|_| "url_not_accessible")?
             .to_string();
+        if current.len() > MAX_URL_LEN {
+            return Err("url_too_long");
+        }
     };
 
     if !response.status().is_success() {
@@ -329,14 +336,16 @@ async fn fetch_text_with_options(
 
     let mut body = Vec::new();
     let mut response = response;
+    let mut truncated_by_size = false;
     while let Some(chunk) = response.chunk().await.map_err(|_| "url_not_accessible")? {
-        body.extend_from_slice(&chunk);
-        if body.len() >= MAX_BODY_BYTES {
+        let remaining = MAX_BODY_BYTES.saturating_sub(body.len());
+        if chunk.len() > remaining {
+            body.extend_from_slice(&chunk[..remaining]);
+            truncated_by_size = true;
             break;
         }
+        body.extend_from_slice(&chunk);
     }
-    let truncated_by_size = body.len() >= MAX_BODY_BYTES;
-    body.truncate(MAX_BODY_BYTES);
 
     let text = if is_pdf {
         super::pdf_text::extract_pdf_text(&body).ok_or("unavailable")?
@@ -357,6 +366,9 @@ async fn fetch_text_with_options(
 
 fn normalize_url(raw: &str) -> Result<String, &'static str> {
     let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("url_not_accessible");
+    }
     if trimmed
         .get(..7)
         .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
@@ -368,6 +380,22 @@ fn normalize_url(raw: &str) -> Result<String, &'static str> {
     }
     if trimmed.contains("://") {
         return Err("url_not_accessible");
+    }
+    // 拦截无 `://` 的非 HTTP URI 协议（如 `javascript:`、`data:`、`file:/etc/passwd`、`about:blank`），
+    // 同时放行 `localhost:8080/path`、`example.com:8080/path`、`example.com/a:b` 等无协议头主机写法。
+    if let Some((prefix, rest)) = trimmed.split_once(':') {
+        let looks_like_scheme = !prefix.is_empty()
+            && prefix.as_bytes()[0].is_ascii_alphabetic()
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-'));
+        let looks_like_port = rest
+            .split(['/', '?', '#'])
+            .next()
+            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+        if looks_like_scheme && !looks_like_port {
+            return Err("url_not_accessible");
+        }
     }
     // 没写协议的按 https 处理
     Ok(format!("https://{trimmed}"))
@@ -472,9 +500,13 @@ async fn resolve_and_check_hop(
         ParsedHost::Domain(domain) => {
             let domain_owned = domain.to_string();
             let port = parsed.port_or_known_default().unwrap_or(443);
-            let resolved = tokio::net::lookup_host((domain_owned.as_str(), port))
-                .await
-                .map_err(|_| HopCheckError::DnsFailed)?;
+            let resolved = tokio::time::timeout(
+                Duration::from_secs(DNS_LOOKUP_TIMEOUT_SECS),
+                tokio::net::lookup_host((domain_owned.as_str(), port)),
+            )
+            .await
+            .map_err(|_| HopCheckError::DnsFailed)?
+            .map_err(|_| HopCheckError::DnsFailed)?;
             let mut checked_addrs = Vec::new();
             for addr in resolved {
                 if is_disallowed(addr.ip()) {
@@ -564,6 +596,16 @@ fn is_blocked_ip(ip: IpAddr) -> bool {
             let is_nat64_local = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001;
             // 6to4 2002::/16（内嵌任意 IPv4）
             let is_6to4 = seg[0] == 0x2002;
+            // Teredo 2001:0000::/32（内嵌任意 IPv4）
+            let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
+            // 文档保留段 2001:db8::/32（与 IPv4 is_documentation 对齐）
+            let is_v6_doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
+            // 已废弃的站点本地段 fec0::/10
+            let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
+            // IPv4-translated ::ffff:0:0/96（SIIT）
+            let is_v4_translated = seg[0..4] == [0; 4] && seg[4] == 0xffff && seg[5] == 0;
+            // Discard-only 100::/64（RFC 6666）
+            let is_discard = seg[0] == 0x0100 && seg[1..4] == [0; 3];
             // 已废弃的 IPv4-compatible ::/96（含 :: 与 ::1）
             let is_v4_compat = seg[0..6] == [0; 6];
 
@@ -575,13 +617,18 @@ fn is_blocked_ip(ip: IpAddr) -> bool {
                 || is_nat64_wkp
                 || is_nat64_local
                 || is_6to4
+                || is_teredo
+                || is_v6_doc
+                || is_site_local
+                || is_v4_translated
+                || is_discard
                 || is_v4_compat
         }
     }
 }
 
 fn is_blocked_v4(v4: Ipv4Addr) -> bool {
-    let [a, b, _, _] = v4.octets();
+    let [a, b, c, _] = v4.octets();
     v4.is_private()
         || v4.is_loopback()
         || v4.is_link_local()
@@ -590,6 +637,8 @@ fn is_blocked_v4(v4: Ipv4Addr) -> bool {
         || v4.is_documentation()
         || v4.is_multicast()
         || a == 0
+        // 192.0.0.0/24：IETF 协议保留段（RFC 6890）
+        || (a == 192 && b == 0 && c == 0)
         // 240.0.0.0/4：Class E 保留网段
         || a >= 240
         // 100.64.0.0/10：运营商级 NAT，常被用作内网跳板
@@ -606,15 +655,34 @@ fn find_bytes_ignore_ascii_case(haystack: &[u8], closing: &[u8]) -> Option<usize
         .position(|w| w.eq_ignore_ascii_case(closing))
 }
 
+/// 查找 HTML 闭合标签（如 `</script>` 或带空白的 `</script >` / `</script\n>`），返回闭合 `>` 之后的字节偏移。
+fn find_closing_tag_end(haystack: &[u8], closing_prefix: &[u8]) -> Option<usize> {
+    let mut offset = 0usize;
+    while offset + closing_prefix.len() <= haystack.len() {
+        let rel = find_bytes_ignore_ascii_case(&haystack[offset..], closing_prefix)?;
+        let tag_start = offset + rel;
+        let after_name = tag_start + closing_prefix.len();
+        let next = haystack.get(after_name).copied();
+        if matches!(next, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'\x0c')) {
+            if let Some(gt_rel) = haystack[after_name..].iter().position(|&b| b == b'>') {
+                return Some(after_name + gt_rel + 1);
+            }
+            return None;
+        }
+        offset = after_name;
+    }
+    None
+}
+
 /// 极简 HTML 转文本：去掉脚本 / 样式 / 注释与标签，压缩空白，还原常见实体。
 ///
 /// 全程基于原始字节切片与 ASCII 大小写不敏感窗口匹配，零临时堆分配，避免在多字节 CJK
 /// 文本上退化为 `O(N^2)` 拷贝风暴。
 fn html_to_text(html: &str) -> String {
     const SKIP_SECTIONS: &[(&[u8], &[u8])] = &[
-        (b"<script", b"</script>"),
-        (b"<style", b"</style>"),
-        (b"<noscript", b"</noscript>"),
+        (b"<script", b"</script"),
+        (b"<style", b"</style"),
+        (b"<noscript", b"</noscript"),
     ];
     const BLOCK_TAGS: &[&[u8]] = &[
         b"<br", b"<p", b"<div", b"<li", b"<tr", b"<h1", b"<h2", b"<h3", b"<h4", b"<h5", b"<h6",
@@ -650,18 +718,20 @@ fn html_to_text(html: &str) -> String {
                             .is_none_or(|b| !b.is_ascii_alphanumeric())
                 })
                 .map(|(_, closing)| *closing);
-            if let Some(closing) = skip_to {
-                let consumed = find_bytes_ignore_ascii_case(rest_bytes, closing)
-                    .map(|pos| pos + closing.len())
+            if let Some(closing_prefix) = skip_to {
+                let consumed = find_closing_tag_end(rest_bytes, closing_prefix)
                     .unwrap_or(rest_bytes.len());
                 index += consumed;
                 out.push(' ');
                 continue;
             }
 
-            let is_block = BLOCK_TAGS
-                .iter()
-                .any(|tag| starts_with_ignore_ascii_case(head, tag));
+            let is_block = BLOCK_TAGS.iter().any(|tag| {
+                starts_with_ignore_ascii_case(head, tag)
+                    && head
+                        .get(tag.len())
+                        .is_none_or(|b| !b.is_ascii_alphanumeric())
+            });
             let tag_end = rest_bytes
                 .iter()
                 .position(|&b| b == b'>')
@@ -794,7 +864,7 @@ async fn fetch_image_as_base64_with_policy(
     if trimmed.is_empty() {
         return Err("image.source.url must not be empty".to_string());
     }
-    if trimmed.len() > 8192 {
+    if trimmed.len() > MAX_URL_LEN {
         return Err("image.source.url exceeds maximum length".to_string());
     }
 
@@ -841,6 +911,9 @@ async fn fetch_image_as_base64_with_policy(
                 }
             })?
             .to_string();
+        if current.len() > MAX_URL_LEN {
+            return Err("image.source.url exceeds maximum length".to_string());
+        }
     };
 
     if !response.status().is_success() {
@@ -1379,5 +1452,99 @@ mod tests {
             .expect_err("more than 32 URL images must be rejected");
         assert_eq!(err.error.error_type, "invalid_request_error");
         assert!(err.error.message.contains("32"), "{}", err.error.message);
+    }
+
+    #[test]
+    fn is_blocked_ip_covers_teredo_site_local_v6_docs_v4_translated_discard_and_ietf_v4() {
+        for blocked in [
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2", // Teredo
+            "2001:db8::1",                          // IPv6 documentation
+            "fec0::1",                              // deprecated site-local
+            "::ffff:0:127.0.0.1",                   // IPv4-translated
+            "100::1",                               // RFC 6666 discard-only
+            "192.0.0.1",                            // IETF protocol assignments
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(is_blocked_ip(ip), "expected {blocked} to be blocked");
+        }
+        // Public addresses must remain allowed
+        for allowed in ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(!is_blocked_ip(ip), "expected {allowed} to be allowed");
+        }
+    }
+
+    #[test]
+    fn normalize_url_rejects_non_http_schemes_and_keeps_host_ports() {
+        for bad in [
+            "",
+            "   ",
+            "javascript:alert(1)",
+            "DATA:text/html,hi",
+            "file:/etc/passwd",
+            "about:blank",
+            "ftp://example.com/a",
+        ] {
+            assert_eq!(
+                normalize_url(bad),
+                Err("url_not_accessible"),
+                "expected {bad:?} to be rejected"
+            );
+        }
+        assert_eq!(
+            normalize_url("example.com:8080/a:b"),
+            Ok("https://example.com:8080/a:b".to_string())
+        );
+        assert_eq!(
+            normalize_url("localhost:8080/test"),
+            Ok("https://localhost:8080/test".to_string())
+        );
+    }
+
+    #[test]
+    fn html_to_text_closes_whitespace_script_tags_and_respects_block_boundaries() {
+        let html = "<script>const fake = '</scripting>';</script >\
+                    <style>body{color:red}</style\n>\
+                    <p>Alpha</p><picture>Beta</picture><link>Gamma</link><track>Delta</track>";
+        let text = html_to_text(html);
+        assert!(text.contains("Alpha"), "{text}");
+        assert!(text.contains("Beta"), "{text}");
+        assert!(text.contains("Gamma"), "{text}");
+        assert!(text.contains("Delta"), "{text}");
+        assert!(!text.contains("fake"), "{text}");
+        assert!(!text.contains("color:red"), "{text}");
+        // `<picture>` / `<link>` / `<track>` 不应触发 `<p`/`<li`/`<tr` 块级换行
+        assert!(
+            text.contains("Beta Gamma Delta"),
+            "non-block tags must not inject newlines: {text:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_text_rejects_oversized_redirect_target_url() {
+        use axum::{Router, http::StatusCode, response::IntoResponse, routing::get};
+
+        let huge_target = format!("/{}", "a".repeat(MAX_URL_LEN + 64));
+        let app = Router::new().route(
+            "/hop",
+            get(move || {
+                let target = huge_target.clone();
+                async move { (StatusCode::FOUND, [("location", target)]).into_response() }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let res = fetch_text_with_options(
+            &format!("http://{addr}/hop"),
+            &WebFetchPolicy::default(),
+            true,
+        )
+        .await;
+        assert_eq!(res.unwrap_err(), "url_too_long");
+        server.abort();
     }
 }

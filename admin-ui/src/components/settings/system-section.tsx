@@ -230,7 +230,7 @@ function GithubTokenRow({
           <Button
             size="sm"
             variant="ghost"
-            disabled={pending}
+            disabled={disabled || pending}
             onClick={() => {
               onCommit('')
               setDraft('')

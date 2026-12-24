@@ -1462,6 +1462,7 @@ pub(super) async fn post_messages_with_native_reasoning(
                     probe_tracer
                 },
                 state.custom_headers.as_ref(),
+                provider.token_manager().config().tls_backend,
             )
             .await
             {
@@ -3177,8 +3178,9 @@ async fn execute_non_stream_request_inner(
             tool_name_map,
         )
         .await;
-        // 响应体已读完：归还账号并发位，回退或续写请求会重新占位
+        // 响应体已读完：归还账号并发位与在途守卫，回退或续写请求会重新占位
         drop(call_result.permit);
+        drop(call_result._in_flight);
         let mut result = match first_read {
             Ok(attempt) => attempt,
             Err((error, failure)) => {
@@ -3281,6 +3283,7 @@ async fn execute_non_stream_request_inner(
             )
             .await;
             drop(call.permit);
+            drop(call._in_flight);
             match read {
                 Ok(next) => {
                     continuations.push(crate::kiro::model::events::strip_tool_use_xml_leaks(
@@ -3882,6 +3885,7 @@ pub async fn post_messages_cc(
                     probe_tracer
                 },
                 state.custom_headers.as_ref(),
+                provider.token_manager().config().tls_backend,
             )
             .await
             {

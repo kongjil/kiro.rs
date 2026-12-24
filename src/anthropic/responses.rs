@@ -887,8 +887,7 @@ fn image_url_to_block(raw_url: &str) -> Option<Value> {
             }
         }));
     }
-    let rest = url.strip_prefix("data:")?;
-    let (media_type, data) = rest.split_once(";base64,")?;
+    let (media_type, data) = super::openai::parse_base64_data_url(url)?;
     Some(json!({
         "type": "image",
         "source": {
@@ -1455,10 +1454,12 @@ impl ResponsesStreamContext {
                 if let Some(usage) = data.get("usage") {
                     self.update_usage(usage);
                 }
-                self.stop_reason = data
+                if let Some(reason) = data
                     .pointer("/delta/stop_reason")
                     .and_then(Value::as_str)
-                    .map(str::to_string);
+                {
+                    self.stop_reason = Some(reason.to_string());
+                }
                 Vec::new()
             }
             "message_stop" => {
@@ -1489,30 +1490,65 @@ impl ResponsesStreamContext {
         };
         let block = data.get("content_block").unwrap_or(&Value::Null);
         let block_type = block.get("type").and_then(Value::as_str).unwrap_or("");
-        let state = match block_type {
-            "text" => StreamingBlock::Text {
-                item_id: new_msg_id(),
-                output_index: None,
-                text: String::new(),
-            },
-            "thinking" => StreamingBlock::Reasoning {
-                item_id: new_rs_id(),
-                output_index: None,
-                text: String::new(),
-            },
-            "tool_use" => StreamingBlock::Tool {
-                call_id: block
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                flat_name: block
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                arguments: String::new(),
-            },
+        match block_type {
+            "text" => {
+                self.blocks.insert(
+                    index,
+                    StreamingBlock::Text {
+                        item_id: new_msg_id(),
+                        output_index: None,
+                        text: String::new(),
+                    },
+                );
+                let initial = block.get("text").and_then(Value::as_str).unwrap_or("");
+                if !initial.is_empty() {
+                    return self.handle_text_delta(index, initial);
+                }
+                Vec::new()
+            }
+            "thinking" => {
+                self.blocks.insert(
+                    index,
+                    StreamingBlock::Reasoning {
+                        item_id: new_rs_id(),
+                        output_index: None,
+                        text: String::new(),
+                    },
+                );
+                let initial = block.get("thinking").and_then(Value::as_str).unwrap_or("");
+                if !initial.is_empty() {
+                    return self.handle_reasoning_delta(index, initial);
+                }
+                Vec::new()
+            }
+            "tool_use" => {
+                let initial_arguments = match block.get("input") {
+                    Some(Value::Object(map)) if !map.is_empty() => {
+                        serde_json::to_string(&Value::Object(map.clone())).unwrap_or_default()
+                    }
+                    Some(other) if !other.is_null() && !other.is_object() => {
+                        serde_json::to_string(other).unwrap_or_default()
+                    }
+                    _ => String::new(),
+                };
+                self.blocks.insert(
+                    index,
+                    StreamingBlock::Tool {
+                        call_id: block
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        flat_name: block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        arguments: initial_arguments,
+                    },
+                );
+                Vec::new()
+            }
             "server_tool_use"
                 if block.get("name").and_then(Value::as_str) == Some("web_search") =>
             {
@@ -1541,15 +1577,16 @@ impl ResponsesStreamContext {
                         output_index,
                     },
                 );
-                return vec![self.emit(
+                vec![self.emit(
                     "response.output_item.added",
                     json!({ "output_index": output_index, "item": added }),
-                )];
+                )]
             }
-            _ => StreamingBlock::Ignored,
-        };
-        self.blocks.insert(index, state);
-        Vec::new()
+            _ => {
+                self.blocks.insert(index, StreamingBlock::Ignored);
+                Vec::new()
+            }
+        }
     }
 
     fn handle_block_delta(&mut self, data: &Value) -> Vec<Bytes> {
@@ -2160,14 +2197,26 @@ pub(super) fn parse_sse_frame(frame: &[u8]) -> Result<Option<(String, Value)>, S
             data_lines.push(value.trim_start());
         }
     }
-    let Some(event) = event else {
+    if event.as_deref() == Some("ping") {
+        return Ok(Some(("ping".to_string(), json!({ "type": "ping" }))));
+    }
+    if data_lines.is_empty() {
         return Ok(None);
+    }
+    let data = serde_json::from_str::<Value>(&data_lines.join("\n")).map_err(|error| {
+        let label = event.as_deref().unwrap_or("<unnamed>");
+        format!("failed to parse upstream SSE event {label}: {error}")
+    })?;
+    let event = match event {
+        Some(ev) if !ev.is_empty() => ev,
+        _ => match data.get("type").and_then(Value::as_str) {
+            Some(ty) if !ty.is_empty() => ty.to_string(),
+            _ => return Ok(None),
+        },
     };
     if event == "ping" {
         return Ok(Some((event, json!({ "type": "ping" }))));
     }
-    let data = serde_json::from_str::<Value>(&data_lines.join("\n"))
-        .map_err(|error| format!("failed to parse upstream SSE event {event}: {error}"))?;
     Ok(Some((event, data)))
 }
 
@@ -3949,5 +3998,91 @@ mod tests {
         assert_eq!(frames[0], b"event: a\ndata: 1");
         assert_eq!(frames[1], b"event: b\r\ndata: 2");
         assert_eq!(buf, b"event: c\ndata: partial");
+    }
+
+    #[test]
+    fn streaming_handles_initial_block_payloads_sticky_stop_reason_and_data_only_sse() {
+        // 1. data-only SSE frame infers event type from JSON `type`
+        let (ev, val) = parse_sse_frame(b"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}")
+            .unwrap()
+            .expect("data-only frame must not be dropped");
+        assert_eq!(ev, "content_block_delta");
+        assert_eq!(val["delta"]["text"], "hi");
+
+        // 2. Pre-populated text / thinking / tool_use.input on content_block_start + sticky stop_reason
+        let mut ctx = ResponsesStreamContext::new(
+            "gpt-5.6-sol".into(),
+            kinds_of(&[("lookup", DeclaredToolKind::Function)]),
+            ResponsesResponseConfig::default(),
+        );
+        ctx.initial_events();
+        let thinking_sse = feed_event(
+            &mut ctx,
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": { "type": "thinking", "thinking": "initial thought" }
+            }),
+        );
+        assert!(thinking_sse.contains("response.reasoning_summary_text.delta"), "{thinking_sse}");
+        assert!(thinking_sse.contains("initial thought"), "{thinking_sse}");
+        feed_event(&mut ctx, "content_block_stop", json!({ "type": "content_block_stop", "index": 0 }));
+
+        let text_sse = feed_event(
+            &mut ctx,
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": { "type": "text", "text": "hello " }
+            }),
+        );
+        assert!(text_sse.contains("response.output_text.delta"), "{text_sse}");
+        assert!(text_sse.contains("hello "), "{text_sse}");
+        feed_event(&mut ctx, "content_block_stop", json!({ "type": "content_block_stop", "index": 1 }));
+
+        feed_event(
+            &mut ctx,
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": 2,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "call_prefill",
+                    "name": "lookup",
+                    "input": { "q": "rust" }
+                }
+            }),
+        );
+        let tool_done = feed_event(
+            &mut ctx,
+            "content_block_stop",
+            json!({ "type": "content_block_stop", "index": 2 }),
+        );
+        assert!(tool_done.contains("\\\"q\\\":\\\"rust\\\""), "{tool_done}");
+
+        // First message_delta sets stop_reason = max_tokens; second usage-only message_delta must NOT clear it
+        feed_event(
+            &mut ctx,
+            "message_delta",
+            json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": "max_tokens" },
+                "usage": { "output_tokens": 5 }
+            }),
+        );
+        feed_event(
+            &mut ctx,
+            "message_delta",
+            json!({
+                "type": "message_delta",
+                "delta": {},
+                "usage": { "output_tokens": 6 }
+            }),
+        );
+        let end_sse = feed_event(&mut ctx, "message_stop", json!({ "type": "message_stop" }));
+        assert!(end_sse.contains("event: response.incomplete"), "{end_sse}");
     }
 }

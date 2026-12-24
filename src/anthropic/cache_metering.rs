@@ -1068,6 +1068,7 @@ impl CacheMeter {
         let json = match serde_json::to_vec(&snapshot) {
             Ok(b) => b,
             Err(e) => {
+                self.inner.lock().dirty = true;
                 tracing::warn!("CacheMeter 序列化失败: {}", e);
                 return;
             }
@@ -1087,11 +1088,13 @@ impl CacheMeter {
         );
         let tmp_path = path.with_file_name(tmp_name);
         if let Err(e) = std::fs::write(&tmp_path, &json) {
+            self.inner.lock().dirty = true;
             tracing::warn!("CacheMeter 写入临时快照失败 {}: {}", tmp_path.display(), e);
             return;
         }
         if let Err(e) = std::fs::rename(&tmp_path, &path) {
             let _ = std::fs::remove_file(&tmp_path);
+            self.inner.lock().dirty = true;
             tracing::warn!("CacheMeter 原子落盘失败 {}: {}", path.display(), e);
         }
     }

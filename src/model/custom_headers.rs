@@ -76,6 +76,14 @@ impl<'a> HeaderInterpolationContext<'a> {
                 return out;
             };
             let token = &after_open[..close];
+            if let Some(nested_open) = token.find('{') {
+                // 遇到未闭合的外层 `{`（如 `{{trace_id}}` 或 `{foo {model}`），
+                // 原样保留外层前缀并从内层 `{` 重新匹配，避免吞掉合法占位符。
+                out.push('{');
+                out.push_str(&token[..nested_open]);
+                rest = &after_open[nested_open..];
+                continue;
+            }
             match token {
                 "trace_id" | "request_id" => out.push_str(self.trace_id),
                 "model" => out.push_str(self.model),
@@ -394,6 +402,23 @@ mod tests {
         assert_eq!(
             rendered,
             "m={credential_id}-{key_id}-{client_ip}-{group};id=7;u={unknown}"
+        );
+    }
+
+    #[test]
+    fn interpolate_handles_nested_and_unmatched_open_braces() {
+        let ctx = HeaderInterpolationContext {
+            trace_id: "t-42",
+            model: "claude-sonnet-4.5",
+            key_id: Some(3),
+            group: None,
+            credential_id: None,
+            client_ip: None,
+        };
+        assert_eq!(ctx.interpolate("{{trace_id}}"), "{t-42}");
+        assert_eq!(
+            ctx.interpolate("{prefix {model} {key_id}}"),
+            "{prefix claude-sonnet-4.5 3}"
         );
     }
 }

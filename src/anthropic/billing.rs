@@ -185,7 +185,8 @@ impl BillingPolicy {
             if let Some(share) = self.creation_share {
                 return unit(share);
             }
-            let non_read = raw.uncached_input_tokens + raw.cache_write_input_tokens;
+            let non_read =
+                i64::from(raw.uncached_input_tokens) + i64::from(raw.cache_write_input_tokens);
             if non_read > 0 {
                 raw.cache_write_input_tokens as f64 / non_read as f64
             } else {

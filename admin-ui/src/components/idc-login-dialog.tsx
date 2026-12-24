@@ -14,7 +14,9 @@ import { Input } from '@/components/ui/input'
 import { RegionSelect } from '@/components/region-select'
 import { startIdcLogin, pollIdcLogin } from '@/api/credentials'
 import type { StartIdcLoginResponse } from '@/types/api'
-import { extractErrorMessage } from '@/lib/utils'
+import { copyToClipboard, extractErrorMessage, isSafeHttpUrl } from '@/lib/utils'
+
+const MAX_CONSECUTIVE_POLL_ERRORS = 5
 
 interface IdcLoginDialogProps {
   open: boolean
@@ -48,7 +50,11 @@ export function IdcLoginDialog({ open, onOpenChange, onSuccess, mode = 'builder-
     }
   }
 
-  // 清理轮询定时器
+  // 清理轮询定时器（组件卸载或父级关闭时均停止）
+  useEffect(() => {
+    if (!open) stopPolling()
+  }, [open])
+
   useEffect(() => {
     return () => {
       stopPolling()
@@ -71,12 +77,12 @@ export function IdcLoginDialog({ open, onOpenChange, onSuccess, mode = 'builder-
   /** 复制验证链接到剪贴板（无痕模式下让用户手动在无痕窗口打开） */
   const copyVerificationUrl = async (resp: StartIdcLoginResponse) => {
     const url = resp.verificationUriComplete ?? resp.verificationUri
-    try {
-      await navigator.clipboard.writeText(url)
+    const ok = await copyToClipboard(url)
+    if (ok) {
       setLinkCopied(true)
       setTimeout(() => setLinkCopied(false), 2000)
       toast.success('登录链接已复制，请在无痕窗口粘贴打开')
-    } catch {
+    } else {
       toast.error('复制失败，请手动复制链接')
     }
   }
@@ -103,7 +109,7 @@ export function IdcLoginDialog({ open, onOpenChange, onSuccess, mode = 'builder-
         await copyVerificationUrl(resp)
       }
       stopPolling()
-      schedulePoll(resp.sessionId, resp.pollInterval, pollGenRef.current)
+      schedulePoll(resp.sessionId, resp.pollInterval, pollGenRef.current, 0)
     } catch (e) {
       toast.error('发起登录失败：' + extractErrorMessage(e))
     } finally {
@@ -111,14 +117,14 @@ export function IdcLoginDialog({ open, onOpenChange, onSuccess, mode = 'builder-
     }
   }
 
-  const schedulePoll = (sessionId: string, interval: number, gen: number) => {
+  const schedulePoll = (sessionId: string, interval: number, gen: number, consecutiveErrors: number) => {
     pollTimerRef.current = setTimeout(async () => {
       if (pollGenRef.current !== gen) return
       try {
         const result = await pollIdcLogin(sessionId)
         if (pollGenRef.current !== gen) return
         if (result.status === 'pending') {
-          schedulePoll(sessionId, interval, gen)
+          schedulePoll(sessionId, interval, gen, 0)
         } else if (result.status === 'success') {
           setCredentialId(result.credentialId)
           setStep('done')
@@ -131,16 +137,26 @@ export function IdcLoginDialog({ open, onOpenChange, onSuccess, mode = 'builder-
         }
       } catch (e) {
         if (pollGenRef.current !== gen) return
-        toast.error('轮询状态失败：' + extractErrorMessage(e))
-        schedulePoll(sessionId, interval, gen)
+        const nextErrors = consecutiveErrors + 1
+        if (nextErrors >= MAX_CONSECUTIVE_POLL_ERRORS) {
+          toast.error(`连续轮询失败 ${nextErrors} 次，已停止等待：${extractErrorMessage(e)}`)
+          setStep('form')
+          setSession(null)
+          return
+        }
+        if (nextErrors === 1) {
+          toast.error('轮询状态失败，正在重试：' + extractErrorMessage(e))
+        }
+        schedulePoll(sessionId, interval, gen, nextErrors)
       }
     }, interval * 1000)
   }
 
-  const copyCode = () => {
+  const copyCode = async () => {
     if (!session) return
-    navigator.clipboard.writeText(session.userCode)
-    toast.success('验证码已复制')
+    const ok = await copyToClipboard(session.userCode)
+    if (ok) toast.success('验证码已复制')
+    else toast.error('复制失败，请手动复制验证码')
   }
 
   return (
@@ -265,15 +281,17 @@ export function IdcLoginDialog({ open, onOpenChange, onSuccess, mode = 'builder-
               ) : (
                 <>
                   <p className="text-sm text-muted-foreground">在浏览器中访问以下地址并输入验证码</p>
-                  <a
-                    href={session.verificationUriComplete ?? session.verificationUri}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 text-sm font-medium text-primary hover:underline"
-                  >
-                    {session.verificationUri}
-                    <ExternalLink className="h-3.5 w-3.5" />
-                  </a>
+                  {isSafeHttpUrl(session.verificationUriComplete ?? session.verificationUri) && (
+                    <a
+                      href={session.verificationUriComplete ?? session.verificationUri}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 text-sm font-medium text-primary hover:underline"
+                    >
+                      {session.verificationUri}
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    </a>
+                  )}
                 </>
               )}
               <div className="flex items-center justify-center gap-2">

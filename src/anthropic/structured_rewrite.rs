@@ -87,17 +87,19 @@ pub(super) fn rewrite_sse_events(
     }
 
     let mut text_blocks = std::collections::HashSet::new();
+    let mut text = String::new();
     for event in &events {
         if event.event == "content_block_start"
             && event.data["content_block"]["type"] == "text"
             && let Some(index) = block_index(event)
         {
             text_blocks.insert(index);
-        }
-    }
-    let mut text = String::new();
-    for event in &events {
-        if event.event == "content_block_delta"
+            if let Some(initial) = event.data["content_block"]["text"].as_str()
+                && !initial.is_empty()
+            {
+                text.push_str(initial);
+            }
+        } else if event.event == "content_block_delta"
             && event.data["delta"]["type"] == "text_delta"
             && block_index(event).is_some_and(|index| text_blocks.contains(&index))
             && let Some(piece) = event.data["delta"]["text"].as_str()
@@ -373,5 +375,17 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].event, "message_start");
         assert_eq!(held.len(), 1);
+    }
+
+    #[test]
+    fn rewrite_sse_events_collects_initial_text_in_content_block_start() {
+        let mut events = vec![
+            start(0, json!({"type": "text", "text": "prefix {\"ok\": true, "})),
+            delta(0, json!({"type": "text_delta", "text": "\"reason\": \"ok\"}"})),
+            stop(0),
+        ];
+        events.extend(tail());
+        let out = rewrite_sse_events(events, &goal_schema(), "m");
+        assert_eq!(out[1].data["delta"]["text"], "{\"ok\":true,\"reason\":\"ok\"}");
     }
 }

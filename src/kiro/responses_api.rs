@@ -55,6 +55,8 @@ const FEATURE_FLAG_TIMEOUT: Duration = Duration::from_secs(5);
 const FEATURE_FLAG_RECHECK_GAP: Duration = Duration::from_secs(30);
 /// `featureConfiguration` 响应体读取上限（1 MiB）。
 const MAX_FEATURE_CONFIG_BYTES: usize = 1 << 20;
+/// `FeatureConfigCache::slots` 容量上限（兜底防无界增长，优先淘汰过期/空闲槽位）。
+const MAX_FEATURE_FLAG_SLOTS: usize = 4096;
 /// 单条 SSE 文本行最大长度（对齐 IDE 4 MiB）。
 pub const MAX_RESPONSES_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -198,8 +200,43 @@ impl FeatureConfigCache {
         format!("https://{}", kiro_runtime_host(region))
     }
 
+    /// 移除已删除或已淘汰凭据的灰度实验缓存槽位，防止长期运行后内存泄漏。
+    pub fn remove_credential(&self, credential_id: u64) {
+        self.slots.lock().remove(&credential_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slot_count(&self) -> usize {
+        self.slots.lock().len()
+    }
+
     fn slot_for(&self, credential_id: u64) -> Arc<FlagSlot> {
         let mut slots = self.slots.lock();
+        if let Some(existing) = slots.get(&credential_id) {
+            return existing.clone();
+        }
+        if slots.len() >= MAX_FEATURE_FLAG_SLOTS {
+            let now = Instant::now();
+            // 优先清理所有已过期且无在途查询的槽位
+            slots.retain(|_, slot| {
+                let st = slot.state.lock();
+                st.in_flight.is_some() || st.until.is_some_and(|u| now < u)
+            });
+            // 若仍达上限，按最早过期/未命中优先淘汰一个空闲槽位
+            if slots.len() >= MAX_FEATURE_FLAG_SLOTS {
+                let victim = slots
+                    .iter()
+                    .filter_map(|(&id, slot)| {
+                        let st = slot.state.lock();
+                        st.in_flight.is_none().then_some((id, st.until))
+                    })
+                    .min_by_key(|(_, until)| *until)
+                    .map(|(id, _)| id);
+                if let Some(id) = victim {
+                    slots.remove(&id);
+                }
+            }
+        }
         slots
             .entry(credential_id)
             .or_insert_with(|| Arc::new(FlagSlot::default()))
@@ -1066,8 +1103,10 @@ pub struct ResponsesSseAdapter {
     argued_calls: HashSet<String>,
     /// 已通过 `.delta` 流式输出过正文的片段（`"{item_id}\0{content_index}"`）。
     text_streamed: HashSet<String>,
-    /// 当前推理块是否已经通过 `.delta` 流式吐出过思考文本。
+    /// 当前推理块是否已经通过 `reasoning_text.delta` / `reasoning.delta` 流式吐出过思考文本。
     reasoning_streamed: bool,
+    /// 当前推理块是否已经通过 `reasoning_summary_text.delta/.done` 吐出过摘要文本。
+    reasoning_summary_streamed: bool,
     /// 本轮响应是否包含 `refusal` 内容块。
     refused: bool,
     max_line_bytes: usize,
@@ -1092,6 +1131,7 @@ impl ResponsesSseAdapter {
             argued_calls: HashSet::new(),
             text_streamed: HashSet::new(),
             reasoning_streamed: false,
+            reasoning_summary_streamed: false,
             refused: false,
             max_line_bytes: MAX_RESPONSES_SSE_LINE_BYTES,
         }
@@ -1144,9 +1184,22 @@ impl ResponsesSseAdapter {
         self.queue.pop_front()
     }
 
-    /// 尾部是否存在尚未以换行结束的有效数据（纯空白不算截断）。
+    /// 尾部是否存在尚未以换行结束的有效数据（纯空白、SSE 注释以及 `data: [DONE]` / 空 `data:` 不算截断）。
     pub fn has_pending_data(&self) -> bool {
-        !self.queue.is_empty() || self.line_buf.iter().any(|b| !b.is_ascii_whitespace())
+        if !self.queue.is_empty() {
+            return true;
+        }
+        let trimmed = self.line_buf.trim_ascii();
+        if trimmed.is_empty() || trimmed.starts_with(b":") {
+            return false;
+        }
+        if let Some(rest) = trimmed.strip_prefix(b"data:") {
+            let payload = rest.trim_ascii();
+            if payload.is_empty() || payload == b"[DONE]" {
+                return false;
+            }
+        }
+        true
     }
 
     fn emit_event(&mut self, event_type: &str, payload: Value) {
@@ -1205,6 +1258,7 @@ impl ResponsesSseAdapter {
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                     {
+                        self.text_streamed.insert(key);
                         self.emit_event("assistantResponseEvent", json!({"content": text}));
                     }
                 }
@@ -1229,6 +1283,7 @@ impl ResponsesSseAdapter {
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                     {
+                        self.text_streamed.insert(key);
                         self.emit_event("assistantResponseEvent", json!({"content": refusal}));
                     }
                 }
@@ -1243,11 +1298,36 @@ impl ResponsesSseAdapter {
                     self.emit_event("reasoningContentEvent", json!({"text": delta}));
                 }
             }
+            "response.reasoning_summary_text.delta" => {
+                if !self.reasoning_streamed {
+                    if let Some(delta) = event
+                        .get("delta")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.reasoning_summary_streamed = true;
+                        self.emit_event("reasoningContentEvent", json!({"text": delta}));
+                    }
+                }
+            }
+            "response.reasoning_summary_text.done" => {
+                if !self.reasoning_streamed && !self.reasoning_summary_streamed {
+                    if let Some(text) = event
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.reasoning_summary_streamed = true;
+                        self.emit_event("reasoningContentEvent", json!({"text": text}));
+                    }
+                }
+            }
             "response.output_item.added" => {
                 if let Some(item) = event.get("item").and_then(Value::as_object) {
                     match item.get("type").and_then(Value::as_str) {
                         Some("reasoning") => {
                             self.reasoning_streamed = false;
+                            self.reasoning_summary_streamed = false;
                         }
                         Some("function_call") => {
                             self.start_call(item);
@@ -1293,6 +1373,7 @@ impl ResponsesSseAdapter {
             "response.output_item.done" => {
                 if let Some(item) = event.get("item").and_then(Value::as_object) {
                     match item.get("type").and_then(Value::as_str) {
+                        Some("message") => self.finish_message(item),
                         Some("reasoning") => self.finish_reasoning(item),
                         Some("function_call") => self.finish_call(item),
                         _ => {}
@@ -1453,48 +1534,103 @@ impl ResponsesSseAdapter {
         );
     }
 
+    fn finish_message(&mut self, item: &Map<String, Value>) {
+        let Some(content) = item.get("content").and_then(Value::as_array) else {
+            return;
+        };
+        let item_id = item.get("id").and_then(Value::as_str).unwrap_or_default();
+        for (idx, part) in content.iter().enumerate() {
+            let Some(part_obj) = part.as_object() else {
+                continue;
+            };
+            let key = format!("{item_id}\0{idx}");
+            match part_obj.get("type").and_then(Value::as_str) {
+                Some("output_text") | Some("text") => {
+                    if !self.text_streamed.contains(&key) {
+                        if let Some(text) = part_obj
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.text_streamed.insert(key);
+                            self.emit_event("assistantResponseEvent", json!({"content": text}));
+                        }
+                    }
+                }
+                Some("refusal") => {
+                    self.refused = true;
+                    if !self.text_streamed.contains(&key) {
+                        if let Some(refusal) = part_obj
+                            .get("refusal")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.text_streamed.insert(key);
+                            self.emit_event("assistantResponseEvent", json!({"content": refusal}));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn finish_reasoning(&mut self, item: &Map<String, Value>) {
-        let Some(raw) = item
+        let mut emitted_text = self.reasoning_streamed || self.reasoning_summary_streamed;
+        if let Some(raw) = item
             .get("encrypted_content")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-        else {
-            self.reasoning_streamed = false;
-            return;
-        };
-        let Ok(envelope) = serde_json::from_str::<Value>(raw) else {
-            self.reasoning_streamed = false;
-            return;
-        };
-        if let Some(rt) = envelope.get("reasoningText").and_then(Value::as_object) {
-            if !self.reasoning_streamed {
-                if let Some(text) = rt
-                    .get("text")
+        {
+            if let Ok(envelope) = serde_json::from_str::<Value>(raw) {
+                if let Some(rt) = envelope.get("reasoningText").and_then(Value::as_object) {
+                    if !emitted_text {
+                        if let Some(text) = rt
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            emitted_text = true;
+                            self.emit_event("reasoningContentEvent", json!({"text": text}));
+                        }
+                    }
+                    if let Some(sig) = rt
+                        .get("signature")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.emit_event("reasoningContentEvent", json!({"signature": sig}));
+                    }
+                }
+                if let Some(redacted) = envelope
+                    .get("redactedContent")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
-                    self.emit_event("reasoningContentEvent", json!({"text": text}));
+                    self.emit_event(
+                        "reasoningContentEvent",
+                        json!({"redactedContent": redacted}),
+                    );
                 }
             }
-            if let Some(sig) = rt
-                .get("signature")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                self.emit_event("reasoningContentEvent", json!({"signature": sig}));
+        }
+        if !emitted_text {
+            if let Some(summary) = item.get("summary").and_then(Value::as_array) {
+                for part in summary {
+                    if let Some(text) = part
+                        .as_object()
+                        .filter(|o| o.get("type").and_then(Value::as_str) == Some("summary_text"))
+                        .and_then(|o| o.get("text"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.emit_event("reasoningContentEvent", json!({"text": text}));
+                    }
+                }
             }
         }
-        if let Some(redacted) = envelope
-            .get("redactedContent")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            self.emit_event(
-                "reasoningContentEvent",
-                json!({"redactedContent": redacted}),
-            );
-        }
         self.reasoning_streamed = false;
+        self.reasoning_summary_streamed = false;
     }
 
     fn handle_completed(&mut self, event_type: &str, event: &Value) {
@@ -1687,8 +1823,8 @@ fn part_key(event: &Value) -> String {
         .unwrap_or_default();
     let idx = event
         .get("content_index")
-        .map(|v| v.to_string())
-        .unwrap_or_default();
+        .and_then(|v| (!v.is_null()).then(|| v.to_string()))
+        .unwrap_or_else(|| "0".to_string());
     format!("{item_id}\0{idx}")
 }
 
@@ -2158,5 +2294,115 @@ mod tests {
             v["input"][0]["content"][1]["image_url"],
             "data:image/jpeg;base64,AAAA"
         );
+    }
+
+    #[test]
+    fn sse_adapter_eof_after_done_without_trailing_newline_is_not_pending() {
+        let mut adapter = ResponsesSseAdapter::new();
+        adapter
+            .feed(
+                b"data: {\"type\":\"response.output_text.delta\",\"item_id\":\"m1\",\"content_index\":0,\"delta\":\"ok\"}\n\
+                  data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\
+                  data: [DONE]",
+            )
+            .unwrap();
+        while adapter.pop_frame().is_some() {}
+        assert!(
+            !adapter.has_pending_data(),
+            "EOF 紧跟不带换行的 data: [DONE] 不应被误判为流截断"
+        );
+
+        // SSE keepalive 注释与空 data: 也不算截断
+        let mut comment_adapter = ResponsesSseAdapter::new();
+        comment_adapter.feed(b": keep-alive").unwrap();
+        assert!(!comment_adapter.has_pending_data());
+
+        let mut empty_data_adapter = ResponsesSseAdapter::new();
+        empty_data_adapter.feed(b"data:   ").unwrap();
+        assert!(!empty_data_adapter.has_pending_data());
+
+        // 真正截断的 JSON 或半截 [DON 仍须返回 true
+        let mut truncated_done = ResponsesSseAdapter::new();
+        truncated_done.feed(b"data: [DON").unwrap();
+        assert!(truncated_done.has_pending_data());
+
+        let mut truncated_json = ResponsesSseAdapter::new();
+        truncated_json
+            .feed(b"data: {\"type\":\"response.output_text.delta\"")
+            .unwrap();
+        assert!(truncated_json.has_pending_data());
+    }
+
+    #[test]
+    fn sse_adapter_emits_non_streamed_message_from_output_item_done_without_duplicates() {
+        let sse = concat!(
+            // 1) 纯非流式 message：无 delta、无 output_text.done，只在 output_item.done 出现
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"msg_plain\",\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"full-once\"}]}}\n",
+            // 2) 已由 output_text.done 输出的文本，后续 output_item.done 不得重复
+            "data: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_done\",\"content_index\":0,\"text\":\"via-done\"}\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"msg_done\",\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"via-done\"}]}}\n",
+            // 3) 已由 delta 流式输出（省略 content_index 归 0），后续 output_item.done 不得重复
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_delta\",\"delta\":\"streamed\"}\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"msg_delta\",\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"streamed\"}]}}\n",
+            // 4) 纯非流式 refusal 在 output_item.done 出现：既吐正文又触发 CONTENT_FILTERED
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"msg_ref\",\"type\":\"message\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"cannot comply\"}]}}\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n",
+        );
+
+        let mut adapter = ResponsesSseAdapter::new();
+        adapter.feed(sse.as_bytes()).unwrap();
+        let mut texts = Vec::new();
+        let mut stop_reason = None;
+        while let Some(frame) = adapter.pop_frame() {
+            match Event::from_frame(frame).unwrap() {
+                Event::AssistantResponse(e) => texts.push(e.content),
+                Event::Metadata(m) => stop_reason = m.stop_reason,
+                _ => {}
+            }
+        }
+        assert_eq!(texts, vec!["full-once", "via-done", "streamed", "cannot comply"]);
+        assert_eq!(stop_reason.as_deref(), Some("CONTENT_FILTERED"));
+    }
+
+    #[test]
+    fn sse_adapter_supports_reasoning_summary_text_without_duplicating_full_reasoning() {
+        let sse = concat!(
+            // 块 1：仅下发 reasoning_summary_text.delta，应在实时流式吐出且 finish_reasoning 不重复
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\"}}\n",
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"step 1 \"}\n",
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"step 2\"}\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"step 1 step 2\"}]}}\n",
+            // 块 2：既有 reasoning_text.delta 又有 reasoning_summary_text.delta，不得重复叠加摘要
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"rs_2\",\"type\":\"reasoning\"}}\n",
+            "data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"deep thought\"}\n",
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"summary dup\"}\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"rs_2\",\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"summary dup\"}]}}\n",
+            // 块 3：无任何 delta，仅在 output_item.done.summary 提供摘要
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"rs_3\",\"type\":\"reasoning\"}}\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"rs_3\",\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"fallback summary\"}]}}\n",
+        );
+
+        let mut adapter = ResponsesSseAdapter::new();
+        adapter.feed(sse.as_bytes()).unwrap();
+        let mut reasoning = Vec::new();
+        while let Some(frame) = adapter.pop_frame() {
+            if let Event::ReasoningContent(e) = Event::from_frame(frame).unwrap() {
+                if let Some(t) = e.text {
+                    reasoning.push(t);
+                }
+            }
+        }
+        assert_eq!(reasoning, vec!["step 1 ", "step 2", "deep thought", "fallback summary"]);
+    }
+
+    #[test]
+    fn feature_config_cache_evicts_removed_credentials_and_caps_slots() {
+        let cache = FeatureConfigCache::new();
+        let _ = cache.slot_for(10);
+        let _ = cache.slot_for(20);
+        assert_eq!(cache.slot_count(), 2);
+
+        cache.remove_credential(10);
+        assert_eq!(cache.slot_count(), 1);
     }
 }

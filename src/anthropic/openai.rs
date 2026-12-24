@@ -592,8 +592,7 @@ fn image_block(part: &Value) -> Option<Value> {
             }
         }));
     }
-    let rest = url.strip_prefix("data:")?;
-    let (media_type, data) = rest.split_once(";base64,")?;
+    let (media_type, data) = parse_base64_data_url(url)?;
     Some(json!({
         "type": "image",
         "source": {
@@ -602,6 +601,26 @@ fn image_block(part: &Value) -> Option<Value> {
             "data": data,
         }
     }))
+}
+
+/// 大小写不敏感解析 `data:<media_type>[;param=...];base64,<data>` URL。
+pub(super) fn parse_base64_data_url(url: &str) -> Option<(&str, &str)> {
+    let trimmed = url.trim();
+    if trimmed.len() < 5 || !trimmed.as_bytes()[..5].eq_ignore_ascii_case(b"data:") {
+        return None;
+    }
+    let rest = &trimmed[5..];
+    let (meta, data) = rest.split_once(',')?;
+    let mut parts = meta.split(';');
+    let media_type = parts.next()?.trim();
+    if media_type.is_empty() {
+        return None;
+    }
+    let is_base64 = parts.any(|part| part.trim().eq_ignore_ascii_case("base64"));
+    if !is_base64 {
+        return None;
+    }
+    Some((media_type, data))
 }
 
 pub(super) fn convert_tools(tools: &[Value]) -> Vec<Tool> {
@@ -1746,5 +1765,18 @@ mod tests {
         assert!(!text.contains("credit_unit"), "{text}");
         assert!(text.contains("\"prompt_tokens\":5"), "{text}");
         assert!(text.contains("\"completion_tokens\":3"), "{text}");
+    }
+
+    #[test]
+    fn parse_base64_data_url_is_case_insensitive_and_supports_params() {
+        assert_eq!(
+            parse_base64_data_url("DATA:image/png;charset=utf-8;BASE64,QUJD"),
+            Some(("image/png", "QUJD"))
+        );
+        assert_eq!(
+            parse_base64_data_url("data:image/jpeg;base64,+/9k="),
+            Some(("image/jpeg", "+/9k="))
+        );
+        assert_eq!(parse_base64_data_url("data:image/png,raw"), None);
     }
 }

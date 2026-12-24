@@ -2625,6 +2625,61 @@ pub fn ablate_claude_identity_in_system(client_system: &str) -> String {
     out
 }
 
+/// 零大串拼接检查 `req.system` 分块列表是否显式定义了非 Claude 的自定义专名角色 Persona。
+///
+/// 与 `client_has_custom_non_claude_persona(&blocks.join("\n"))` 语义严格一致，但避免在热路径把几十 KB 的
+/// 客户端 system 提示词整块拼接成临时 `String`。
+pub fn client_system_blocks_have_custom_non_claude_persona(
+    blocks: &[super::types::SystemMessage],
+) -> bool {
+    match blocks {
+        [] => false,
+        [single] => client_has_custom_non_claude_persona(&single.text),
+        many => {
+            for b in many {
+                let s = b.text.as_str();
+                if contains_ascii_case_insensitive(s.as_bytes(), b"you are claude")
+                    || s.contains("你是 Claude")
+                    || s.contains("你是Claude")
+                    || s.contains("你叫 Claude")
+                    || s.contains("你叫Claude")
+                {
+                    return false;
+                }
+            }
+            let mut head = String::new();
+            let mut count = 0usize;
+            let mut started = false;
+            for (idx, b) in many.iter().enumerate() {
+                if idx > 0 && started {
+                    if count >= 360 {
+                        break;
+                    }
+                    head.push('\n');
+                    count += 1;
+                }
+                for ch in b.text.chars() {
+                    if !started {
+                        if ch.is_whitespace() {
+                            continue;
+                        }
+                        started = true;
+                    }
+                    if count >= 360 {
+                        break;
+                    }
+                    head.push(ch);
+                    count += 1;
+                }
+                if count >= 360 {
+                    break;
+                }
+            }
+            client_has_custom_non_claude_persona(&head)
+        }
+    }
+}
+
 /// 检查客户端 `system` 是否已经显式定义了非 Claude 的自定义专名角色 Persona。
 pub fn client_has_custom_non_claude_persona(client_system: &str) -> bool {
     let trimmed = client_system.trim();

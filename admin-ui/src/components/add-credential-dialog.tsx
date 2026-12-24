@@ -56,7 +56,7 @@ function AddCredentialDialogInner({ open, onOpenChange, metadataSchema }: AddCre
   const [sourceChannel, setSourceChannel] = useState('')
   const [accountCostCny, setAccountCostCny] = useState('')
   const [costMultiplier, setCostMultiplier] = useState('1')
-  const [loadFactor, setLoadFactor] = useState<number>(10)
+  const [loadFactor, setLoadFactor] = useState('10')
   const [metadata, setMetadata] = useState<CredentialMetadata>({
     type: 'normal',
     saleStatus: 'not_for_sale',
@@ -92,7 +92,7 @@ function AddCredentialDialogInner({ open, onOpenChange, metadataSchema }: AddCre
     setSourceChannel('')
     setAccountCostCny('')
     setCostMultiplier('1')
-    setLoadFactor(10)
+    setLoadFactor('10')
     setMetadata(metadataDefaults(metadataSchema))
   }
 
@@ -125,6 +125,22 @@ function AddCredentialDialogInner({ open, onOpenChange, metadataSchema }: AddCre
       }
     }
 
+    const parsedCostCny = accountCostCny.trim() === '' ? undefined : Number(accountCostCny.trim())
+    if (parsedCostCny !== undefined && (!Number.isFinite(parsedCostCny) || parsedCostCny < 0)) {
+      toast.error('账号成本需为大于等于 0 的数字')
+      return
+    }
+    const parsedCostMultiplier = costMultiplier.trim() === '' ? undefined : Number(costMultiplier.trim())
+    if (parsedCostMultiplier !== undefined && (!Number.isFinite(parsedCostMultiplier) || parsedCostMultiplier < 0)) {
+      toast.error('成本倍率需为大于等于 0 的数字')
+      return
+    }
+    const parsedLoadFactor = loadFactor.trim() === '' ? 10 : Number(loadFactor.trim())
+    if (!Number.isInteger(parsedLoadFactor) || parsedLoadFactor < 1) {
+      toast.error('负载因子需为大于等于 1 的整数')
+      return
+    }
+
     mutate(
       {
         authMethod,
@@ -145,9 +161,9 @@ function AddCredentialDialogInner({ open, onOpenChange, metadataSchema }: AddCre
         endpoint: endpoint.trim() || undefined,
         groups: groups,
         sourceChannel: sourceChannel.trim() || undefined,
-        accountCostCny: accountCostCny.trim() ? Number(accountCostCny) : undefined,
-        costMultiplier: costMultiplier.trim() ? Number(costMultiplier) : undefined,
-        loadFactor: Number.isFinite(loadFactor) && loadFactor >= 1 ? loadFactor : 10,
+        accountCostCny: parsedCostCny,
+        costMultiplier: parsedCostMultiplier,
+        loadFactor: parsedLoadFactor,
         metadata,
       },
       {
@@ -492,11 +508,10 @@ function AddCredentialDialogInner({ open, onOpenChange, metadataSchema }: AddCre
                 id="loadFactor"
                 type="number"
                 min="1"
+                step="1"
                 placeholder="默认 10"
                 value={loadFactor}
-                onChange={(e) =>
-                  setLoadFactor(Math.max(1, parseInt(e.target.value, 10) || 10))
-                }
+                onChange={(e) => setLoadFactor(e.target.value)}
                 disabled={isPending}
               />
               <p className="text-xs text-muted-foreground">

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Eye, EyeOff, RotateCcw, Save, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import {
@@ -80,6 +80,7 @@ export function IdentityShieldSection() {
   const [timeoutSecs, setTimeoutSecs] = useState('45')
   const [modelMapText, setModelMapText] = useState('')
   const [savingRouter, setSavingRouter] = useState(false)
+  const lastSyncedRouterRef = useRef<string | null>(null)
 
   const syncFromServer = (cfg: typeof data) => {
     if (!cfg) return
@@ -90,10 +91,16 @@ export function IdentityShieldSection() {
     setAuthType(cfg.probeRouter.authType ?? 'x-api-key')
     setTimeoutSecs(String(cfg.probeRouter.timeoutSecs ?? 45))
     setModelMapText(formatModelMap(cfg.probeRouter.modelMap))
+    lastSyncedRouterRef.current = JSON.stringify(cfg.probeRouter)
   }
 
+  // 仅当方案 B 服务端配置本身变化时才回填表单，避免切换方案 A 开关时清空方案 B 未保存草稿
   useEffect(() => {
-    syncFromServer(data)
+    if (!data) return
+    const nextSig = JSON.stringify(data.probeRouter)
+    if (lastSyncedRouterRef.current !== nextSig) {
+      syncFromServer(data)
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data])
 

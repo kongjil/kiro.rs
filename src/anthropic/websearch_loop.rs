@@ -1178,8 +1178,14 @@ impl WebSearchUsageSettlement {
     }
 
     fn add_creation_ttl(&mut self, ttl: CacheCreationTtl) {
-        self.creation_ttl.ephemeral_5m_input_tokens += ttl.ephemeral_5m_input_tokens;
-        self.creation_ttl.ephemeral_1h_input_tokens += ttl.ephemeral_1h_input_tokens;
+        self.creation_ttl.ephemeral_5m_input_tokens = self
+            .creation_ttl
+            .ephemeral_5m_input_tokens
+            .saturating_add(ttl.ephemeral_5m_input_tokens);
+        self.creation_ttl.ephemeral_1h_input_tokens = self
+            .creation_ttl
+            .ephemeral_1h_input_tokens
+            .saturating_add(ttl.ephemeral_1h_input_tokens);
     }
 
     /// 合并本轮 usage 来源。聚合值只要包含模拟缓存就不能标成 provider 真值。
@@ -2212,7 +2218,7 @@ async fn run_web_search_loop_inner(
             }
         }
         let mut content = build_flush_content(
-            presentation.clone(),
+            presentation,
             &round.text,
             &round.tool_uses,
             &outcomes,

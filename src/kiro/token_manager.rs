@@ -17,7 +17,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration as StdDuration, Instant};
 
-use crate::http_client::{ProxyConfig, shared_management_client};
+use crate::http_client::{
+    ProxyConfig, shared_management_client, shared_management_client_no_redirect,
+};
 use crate::kiro::concurrency::{ConcurrencyPermit, SharedPermit};
 use crate::kiro::error::{NoAvailableCredentialsError, UpstreamRateLimitError};
 use crate::kiro::kiro_version::USAGE_API_KIRO_VERSION;
@@ -410,7 +412,7 @@ async fn refresh_external_idp_token(
     crate::kiro::model::credentials::validate_external_idp_endpoint(token_endpoint)
         .map_err(|e| anyhow::anyhow!("External IdP tokenEndpoint 被拒绝: {}", e))?;
 
-    let client = shared_management_client(proxy, config.tls_backend)?;
+    let client = shared_management_client_no_redirect(proxy, config.tls_backend)?;
 
     // 表单编码 refresh_token grant；scope 中的 offline_access 是拿到（轮换后）
     // refresh_token 的前提。reqwest 的 .form() 会自动设 Content-Type。
@@ -1437,8 +1439,17 @@ pub struct MultiTokenManager {
     credential_id_allocation_blocked: bool,
     /// Preserve unnumbered records while allocation is quarantined.
     unassigned_credentials: Vec<KiroCredentials>,
-    /// Token 刷新锁，确保同一时间只有一个刷新操作
-    refresh_lock: TokioMutex<()>,
+    /// 按凭据 ID 隔离的 Token 刷新单飞锁：同一账号的并发刷新严格串行，不同账号可并行刷新，
+    /// 避免单个慢代理/超时账号阻塞全局其他账号的 Token 刷新。
+    refresh_locks: Mutex<HashMap<u64, Arc<TokioMutex<()>>>>,
+    /// 按凭据 ID 隔离的 `ListAvailableProfiles` 单飞锁，防止同凭据并发冷启动风暴。
+    profile_resolve_locks: Mutex<HashMap<u64, Arc<TokioMutex<()>>>>,
+    /// 进程内已获得确定结果（命中真实 ARN 或上游确认无 Enterprise profile）的凭据 ID 集合。
+    /// 重新登录 / 更新 refreshToken / 删除凭据时清理，避免过期缓存或内存泄漏。
+    profile_resolution_attempted: Mutex<HashSet<u64>>,
+    /// 凭据删除时的清理钩子（如 `KiroProvider` 的 `FeatureConfigCache` 槽位回收）。
+    /// 回调返回 `false` 时自动摘除，便于调用方使用 `Weak` 引用避免循环引用。
+    credential_eviction_hooks: Mutex<Vec<Box<dyn Fn(u64) -> bool + Send + Sync>>>,
     /// 凭据文件路径（用于回写）
     credentials_path: Option<PathBuf>,
     /// 凭据文件写入锁。`persist_credentials` 用整文件覆写，并发调用会互相踩踏，
@@ -1533,11 +1544,31 @@ pub struct MultiTokenManager {
     /// 测试替身：替换 ListAvailableModels 的上游请求，使模型缓存相关测试不走网络。
     #[cfg(test)]
     test_models_fetcher: Mutex<Option<TestModelsFetcher>>,
+    /// 测试替身：替换 OAuth refresh_token 上游请求（用于并发刷新与单飞锁单元测试）。
+    #[cfg(test)]
+    test_token_refresher: Mutex<Option<TestTokenRefresher>>,
+    /// 测试替身：替换 ListAvailableProfiles 上游请求（用于 profileArn 单飞去重单元测试）。
+    #[cfg(test)]
+    test_profile_fetcher: Mutex<Option<TestProfileFetcher>>,
 }
 
 #[cfg(test)]
 type TestModelsFetcher = Arc<
     dyn Fn(u64) -> futures::future::BoxFuture<'static, anyhow::Result<ListAvailableModelsResponse>>
+        + Send
+        + Sync,
+>;
+
+#[cfg(test)]
+type TestTokenRefresher = Arc<
+    dyn Fn(u64, KiroCredentials) -> futures::future::BoxFuture<'static, anyhow::Result<KiroCredentials>>
+        + Send
+        + Sync,
+>;
+
+#[cfg(test)]
+type TestProfileFetcher = Arc<
+    dyn Fn(u64) -> futures::future::BoxFuture<'static, anyhow::Result<ListAvailableProfilesResponse>>
         + Send
         + Sync,
 >;
@@ -1892,7 +1923,10 @@ impl MultiTokenManager {
             next_id: AtomicU64::new(next_id),
             credential_id_allocation_blocked,
             unassigned_credentials,
-            refresh_lock: TokioMutex::new(()),
+            refresh_locks: Mutex::new(HashMap::new()),
+            profile_resolve_locks: Mutex::new(HashMap::new()),
+            profile_resolution_attempted: Mutex::new(HashSet::new()),
+            credential_eviction_hooks: Mutex::new(Vec::new()),
             credentials_path,
             persist_lock: Mutex::new(()),
             config_write_lock: Mutex::new(()),
@@ -1939,6 +1973,10 @@ impl MultiTokenManager {
             proxy_generation: AtomicU64::new(0),
             #[cfg(test)]
             test_models_fetcher: Mutex::new(None),
+            #[cfg(test)]
+            test_token_refresher: Mutex::new(None),
+            #[cfg(test)]
+            test_profile_fetcher: Mutex::new(None),
         };
 
         // 单凭据格式自动迁移：升级为数组格式，确保 token rotation 能写盘
@@ -2048,8 +2086,100 @@ impl MultiTokenManager {
     }
 
     fn remove_model_cache(&self, id: u64) {
-        self.invalidate_model_cache(id);
+        self.model_cache_generations.lock().remove(&id);
+        self.model_cache.lock().remove(&id);
+        self.clear_refused_models(id);
         self.model_refresh_locks.lock().remove(&id);
+    }
+
+    /// 注册凭据删除回调钩子（返回 `false` 时自动摘除）。
+    pub(crate) fn register_credential_eviction_hook<F>(&self, hook: F)
+    where
+        F: Fn(u64) -> bool + Send + Sync + 'static,
+    {
+        self.credential_eviction_hooks.lock().push(Box::new(hook));
+    }
+
+    fn notify_credential_deleted(&self, id: u64) {
+        let mut hooks = self.credential_eviction_hooks.lock();
+        hooks.retain(|hook| hook(id));
+    }
+
+    /// 获取指定凭据的 OAuth Token 刷新单飞锁（先校验凭据存在，杜绝为已删/不存在 ID 泄漏锁槽位）。
+    ///
+    /// 锁序严格满足 `entries -> refresh_locks`（`refresh_locks` 为叶子锁，绝不嵌套其他锁）。
+    fn token_refresh_lock(&self, id: u64) -> anyhow::Result<Arc<TokioMutex<()>>> {
+        let entries = self.entries.lock();
+        if !entries.iter().any(|e| e.id == id) {
+            anyhow::bail!("凭据不存在: {}", id);
+        }
+        Ok(self
+            .refresh_locks
+            .lock()
+            .entry(id)
+            .or_insert_with(|| Arc::new(TokioMutex::new(())))
+            .clone())
+    }
+
+    /// 获取指定凭据的 `ListAvailableProfiles` 单飞锁（先校验凭据存在，防止冷启动风暴及锁泄漏）。
+    ///
+    /// 锁序严格满足 `entries -> profile_resolve_locks`（`profile_resolve_locks` 为叶子锁）。
+    fn profile_resolve_lock(&self, id: u64) -> anyhow::Result<Arc<TokioMutex<()>>> {
+        let entries = self.entries.lock();
+        if !entries.iter().any(|e| e.id == id) {
+            anyhow::bail!("凭据不存在: {}", id);
+        }
+        Ok(self
+            .profile_resolve_locks
+            .lock()
+            .entry(id)
+            .or_insert_with(|| Arc::new(TokioMutex::new(())))
+            .clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_token_refresher(&self, refresher: TestTokenRefresher) {
+        *self.test_token_refresher.lock() = Some(refresher);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_profile_fetcher(&self, fetcher: TestProfileFetcher) {
+        *self.test_profile_fetcher.lock() = Some(fetcher);
+    }
+
+    async fn do_refresh_token(
+        &self,
+        id: u64,
+        credentials: &KiroCredentials,
+        proxy: Option<&ProxyConfig>,
+    ) -> anyhow::Result<KiroCredentials> {
+        #[cfg(test)]
+        {
+            let refresher = self.test_token_refresher.lock().clone();
+            if let Some(refresher) = refresher {
+                return refresher(id, credentials.clone()).await;
+            }
+        }
+        let _ = id;
+        refresh_token(credentials, &self.config, proxy).await
+    }
+
+    async fn do_list_available_profiles(
+        &self,
+        id: u64,
+        credentials: &KiroCredentials,
+        token: &str,
+        proxy: Option<&ProxyConfig>,
+    ) -> anyhow::Result<ListAvailableProfilesResponse> {
+        #[cfg(test)]
+        {
+            let fetcher = self.test_profile_fetcher.lock().clone();
+            if let Some(fetcher) = fetcher {
+                return fetcher(id).await;
+            }
+        }
+        let _ = id;
+        list_available_profiles(credentials, &self.config, self.api_domain(), token, proxy).await
     }
 
     pub fn invalidate_all_model_caches(&self) {
@@ -2203,7 +2333,13 @@ impl MultiTokenManager {
             return Ok(response);
         }
 
-        let refresh_lock = self.model_refresh_lock(id);
+        let refresh_lock = {
+            let entries = self.entries.lock();
+            if !entries.iter().any(|e| e.id == id) {
+                anyhow::bail!("凭据不存在: {}", id);
+            }
+            self.model_refresh_lock(id)
+        };
         let _refresh_guard = refresh_lock.lock().await;
         if let Some(entry) = self.model_cache.lock().get(&id) {
             let refreshed_by_concurrent_request =
@@ -2219,8 +2355,10 @@ impl MultiTokenManager {
         let _permit = self.model_refresh_semaphore.acquire().await?;
         let response = self.fetch_available_models(id).await?;
 
+        let entries = self.entries.lock();
+        let still_exists = entries.iter().any(|e| e.id == id);
         let generations = self.model_cache_generations.lock();
-        if generation == generations.get(&id).copied().unwrap_or(0) {
+        if still_exists && generation == generations.get(&id).copied().unwrap_or(0) {
             let mut cache = self.model_cache.lock();
             if epoch == self.model_cache_epoch.load(Ordering::Relaxed) {
                 cache.insert(
@@ -3303,7 +3441,7 @@ impl MultiTokenManager {
         credentials: &KiroCredentials,
         proxy: Option<&ProxyConfig>,
     ) -> anyhow::Result<KiroCredentials> {
-        match refresh_token(credentials, &self.config, proxy).await {
+        match self.do_refresh_token(id, credentials, proxy).await {
             Ok(credentials) => Ok(credentials),
             Err(error) => {
                 self.note_refresh_failure(id, &error);
@@ -3375,9 +3513,10 @@ impl MultiTokenManager {
         // 第一次检查（无锁）：快速判断是否需要刷新
         let needs_refresh = is_token_expired(credentials) || is_token_expiring_soon(credentials);
 
-        let creds = if needs_refresh {
-            // 获取刷新锁，确保同一时间只有一个刷新操作
-            let _guard = self.refresh_lock.lock().await;
+        let (creds, should_persist) = if needs_refresh {
+            // 按凭据 ID 获取刷新单飞锁，确保同一凭据串行刷新而不阻塞其他凭据
+            let refresh_lock = self.token_refresh_lock(id)?;
+            let _guard = refresh_lock.lock().await;
 
             // 第二次检查：获取锁后重新读取凭据，因为其他请求可能已经完成刷新
             let current_creds = {
@@ -3393,8 +3532,9 @@ impl MultiTokenManager {
                 // 确实需要刷新
                 let global_proxy = self.proxy.lock().clone();
                 let effective_proxy = current_creds.effective_proxy(global_proxy.as_ref());
-                let new_creds =
-                    refresh_token(&current_creds, &self.config, effective_proxy.as_ref()).await?;
+                let new_creds = self
+                    .do_refresh_token(id, &current_creds, effective_proxy.as_ref())
+                    .await?;
 
                 if is_token_expired(&new_creds) {
                     anyhow::bail!("刷新后的 Token 仍然无效或已过期");
@@ -3408,20 +3548,22 @@ impl MultiTokenManager {
                     entry.credentials.clone()
                 };
 
-                // 回写凭据到文件（仅多凭据格式），失败只记录警告
-                if let Err(e) = self.persist_credentials() {
-                    tracing::warn!("Token 刷新后持久化失败（不影响本次请求）: {}", e);
-                }
-
-                merged
+                (merged, true)
             } else {
                 // 其他请求已经完成刷新，直接使用新凭据
                 tracing::debug!("Token 已被其他请求刷新，跳过刷新");
-                current_creds
+                (current_creds, false)
             }
         } else {
-            credentials.clone()
+            (credentials.clone(), false)
         };
+
+        // 释放按凭据异步刷新锁后再落盘，避免磁盘 fsync 阻塞同凭据等待者
+        if should_persist {
+            if let Err(e) = self.persist_credentials() {
+                tracing::warn!("Token 刷新后持久化失败（不影响本次请求）: {}", e);
+            }
+        }
 
         let token = creds
             .access_token
@@ -4872,6 +5014,7 @@ impl MultiTokenManager {
     ) -> anyhow::Result<Option<String>> {
         use crate::kiro::model::credentials::is_placeholder_profile_arn;
 
+        // 第一次无锁快路径检查
         let credentials = {
             let entries = self.entries.lock();
             entries
@@ -4893,35 +5036,76 @@ impl MultiTokenManager {
             }
         }
 
-        let global_proxy = self.proxy.lock().clone();
-        let effective_proxy = credentials.effective_proxy(global_proxy.as_ref());
-        let profiles =
-            list_available_profiles(&credentials, &self.config, self.api_domain(), token, effective_proxy.as_ref())
+        // 已在进程内确认过上游无 Enterprise profile（如纯 BuilderID）→ 直接跳过
+        if self.profile_resolution_attempted.lock().contains(&id) {
+            return Ok(None);
+        }
+
+        // 按凭据单飞锁：同一账号并发冷启动时只放行一次 ListAvailableProfiles
+        let resolve_lock = self.profile_resolve_lock(id)?;
+        let (resolved_arn, should_persist) = {
+            let _guard = resolve_lock.lock().await;
+
+            // 持锁后二次检查：并发先行请求可能已完成回填或确认无 profile
+            let current_creds = {
+                let entries = self.entries.lock();
+                entries
+                    .iter()
+                    .find(|e| e.id == id)
+                    .map(|e| e.credentials.clone())
+                    .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?
+            };
+            if current_creds.is_api_key_credential() {
+                return Ok(None);
+            }
+            if let Some(arn) = current_creds.profile_arn.as_deref() {
+                if !is_placeholder_profile_arn(arn) {
+                    return Ok(Some(arn.to_string()));
+                }
+            }
+            if self.profile_resolution_attempted.lock().contains(&id) {
+                return Ok(None);
+            }
+
+            let global_proxy = self.proxy.lock().clone();
+            let effective_proxy = current_creds.effective_proxy(global_proxy.as_ref());
+            let profiles = self
+                .do_list_available_profiles(id, &current_creds, token, effective_proxy.as_ref())
                 .await?;
 
-        let Some(arn) = profiles.first_arn().map(|s| s.to_string()) else {
-            // 无 Enterprise profile（如纯 BuilderID 账号）：保持占位符回退逻辑
-            return Ok(None);
+            let arn = profiles.first_arn().map(|s| s.to_string());
+
+            // 仅在凭据仍存在时更新内存与 attempted 标记，防止已删除 ID 回流到集合造成泄漏
+            let wrote = {
+                let mut entries = self.entries.lock();
+                if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
+                    if let Some(ref resolved) = arn {
+                        entry.credentials.profile_arn = Some(resolved.clone());
+                    }
+                    self.profile_resolution_attempted.lock().insert(id);
+                    arn.is_some()
+                } else {
+                    false
+                }
+            };
+            (arn, wrote)
         };
 
-        // 写回真实 ARN 并持久化
-        {
-            let mut entries = self.entries.lock();
-            if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
-                entry.credentials.profile_arn = Some(arn.clone());
+        if should_persist {
+            if let Err(e) = self.persist_credentials() {
+                tracing::warn!("profileArn 回填后持久化失败（不影响本次请求）: {}", e);
+            }
+            if let Some(ref arn) = resolved_arn {
+                tracing::info!("凭据 #{} 已解析并回填真实 profileArn: {}", id, arn);
             }
         }
-        if let Err(e) = self.persist_credentials() {
-            tracing::warn!("profileArn 回填后持久化失败（不影响本次请求）: {}", e);
-        }
-        tracing::info!("凭据 #{} 已解析并回填真实 profileArn: {}", id, arn);
 
-        Ok(Some(arn))
+        Ok(resolved_arn)
     }
 
     /// 为零积分封号预探针获取指定凭据的调用上下文（不占用用户请求并发位，也不扰动调度器状态）。
     ///
-    /// 若 OAuth Token 已过期或临期，会串行刷新一次并回写内存与磁盘。
+    /// 若 OAuth Token 已过期或临期，会按凭据单飞刷新一次并回写内存与磁盘。
     pub async fn acquire_probe_context_for(&self, id: u64) -> anyhow::Result<CallContext> {
         let credentials = {
             let entries = self.entries.lock();
@@ -4932,16 +5116,20 @@ impl MultiTokenManager {
                 .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?
         };
 
-        let token = if credentials.is_api_key_credential() {
-            credentials
-                .kiro_api_key
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("API Key 凭据缺少 kiroApiKey"))?
+        let (token, should_persist) = if credentials.is_api_key_credential() {
+            (
+                credentials
+                    .kiro_api_key
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("API Key 凭据缺少 kiroApiKey"))?,
+                false,
+            )
         } else {
             let needs_refresh =
                 is_token_expired(&credentials) || is_token_expiring_soon(&credentials);
             if needs_refresh {
-                let _guard = self.refresh_lock.lock().await;
+                let refresh_lock = self.token_refresh_lock(id)?;
+                let _guard = refresh_lock.lock().await;
                 let current_creds = {
                     let entries = self.entries.lock();
                     entries
@@ -4969,23 +5157,35 @@ impl MultiTokenManager {
                         )?;
                         entry.refresh_failure_count = 0;
                     }
-                    if let Err(e) = self.persist_credentials() {
-                        tracing::warn!("预探针刷新 Token 后持久化失败（不影响本次探测）: {}", e);
-                    }
-                    new_creds
-                        .access_token
-                        .ok_or_else(|| anyhow::anyhow!("刷新后无 access_token"))?
+                    (
+                        new_creds
+                            .access_token
+                            .ok_or_else(|| anyhow::anyhow!("刷新后无 access_token"))?,
+                        true,
+                    )
                 } else {
-                    current_creds
-                        .access_token
-                        .ok_or_else(|| anyhow::anyhow!("凭据无 access_token"))?
+                    (
+                        current_creds
+                            .access_token
+                            .ok_or_else(|| anyhow::anyhow!("凭据无 access_token"))?,
+                        false,
+                    )
                 }
             } else {
-                credentials
-                    .access_token
-                    .ok_or_else(|| anyhow::anyhow!("凭据无 access_token"))?
+                (
+                    credentials
+                        .access_token
+                        .ok_or_else(|| anyhow::anyhow!("凭据无 access_token"))?,
+                    false,
+                )
             }
         };
+
+        if should_persist {
+            if let Err(e) = self.persist_credentials() {
+                tracing::warn!("预探针刷新 Token 后持久化失败（不影响本次探测）: {}", e);
+            }
+        }
 
         let latest_credentials = {
             let entries = self.entries.lock();
@@ -5017,18 +5217,22 @@ impl MultiTokenManager {
         };
 
         // API Key 凭据直接使用 kiro_api_key，无需刷新
-        let token = if credentials.is_api_key_credential() {
-            credentials
-                .kiro_api_key
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("API Key 凭据缺少 kiroApiKey"))?
+        let (token, should_persist) = if credentials.is_api_key_credential() {
+            (
+                credentials
+                    .kiro_api_key
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("API Key 凭据缺少 kiroApiKey"))?,
+                false,
+            )
         } else {
             // 检查是否需要刷新 token
             let needs_refresh =
                 is_token_expired(&credentials) || is_token_expiring_soon(&credentials);
 
             if needs_refresh {
-                let _guard = self.refresh_lock.lock().await;
+                let refresh_lock = self.token_refresh_lock(id)?;
+                let _guard = refresh_lock.lock().await;
                 let current_creds = {
                     let entries = self.entries.lock();
                     entries
@@ -5051,24 +5255,36 @@ impl MultiTokenManager {
                         merge_refreshed_credentials(&mut entry.credentials, &current_creds, &new_creds)?;
                         entry.refresh_failure_count = 0;
                     }
-                    // 持久化失败只记录警告，不影响本次请求
-                    if let Err(e) = self.persist_credentials() {
-                        tracing::warn!("Token 刷新后持久化失败（不影响本次请求）: {}", e);
-                    }
-                    new_creds
-                        .access_token
-                        .ok_or_else(|| anyhow::anyhow!("刷新后无 access_token"))?
+                    (
+                        new_creds
+                            .access_token
+                            .ok_or_else(|| anyhow::anyhow!("刷新后无 access_token"))?,
+                        true,
+                    )
                 } else {
-                    current_creds
-                        .access_token
-                        .ok_or_else(|| anyhow::anyhow!("凭据无 access_token"))?
+                    (
+                        current_creds
+                            .access_token
+                            .ok_or_else(|| anyhow::anyhow!("凭据无 access_token"))?,
+                        false,
+                    )
                 }
             } else {
-                credentials
-                    .access_token
-                    .ok_or_else(|| anyhow::anyhow!("凭据无 access_token"))?
+                (
+                    credentials
+                        .access_token
+                        .ok_or_else(|| anyhow::anyhow!("凭据无 access_token"))?,
+                    false,
+                )
             }
         };
+
+        if should_persist {
+            // 持久化失败只记录警告，不影响本次请求
+            if let Err(e) = self.persist_credentials() {
+                tracing::warn!("Token 刷新后持久化失败（不影响本次请求）: {}", e);
+            }
+        }
 
         let mut credentials = {
             let entries = self.entries.lock();
@@ -5173,13 +5389,17 @@ impl MultiTokenManager {
         };
 
         // API Key 凭据直接使用 kiro_api_key，无需刷新
-        let token = if credentials.is_api_key_credential() {
-            credentials
-                .kiro_api_key
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("API Key 凭据缺少 kiroApiKey"))?
+        let (token, should_persist) = if credentials.is_api_key_credential() {
+            (
+                credentials
+                    .kiro_api_key
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("API Key 凭据缺少 kiroApiKey"))?,
+                false,
+            )
         } else if is_token_expired(&credentials) || is_token_expiring_soon(&credentials) {
-            let _guard = self.refresh_lock.lock().await;
+            let refresh_lock = self.token_refresh_lock(id)?;
+            let _guard = refresh_lock.lock().await;
             let current_creds = {
                 let entries = self.entries.lock();
                 entries
@@ -5202,24 +5422,36 @@ impl MultiTokenManager {
                     merge_refreshed_credentials(&mut entry.credentials, &current_creds, &new_creds)?;
                     entry.refresh_failure_count = 0;
                 }
-                // 持久化失败只记录警告，不影响本次请求
-                if let Err(e) = self.persist_credentials() {
-                    tracing::warn!("Token 刷新后持久化失败（不影响本次请求）: {}", e);
-                }
-                new_creds
-                    .access_token
-                    .ok_or_else(|| anyhow::anyhow!("刷新后无 access_token"))?
+                (
+                    new_creds
+                        .access_token
+                        .ok_or_else(|| anyhow::anyhow!("刷新后无 access_token"))?,
+                    true,
+                )
             } else {
-                current_creds
-                    .access_token
-                    .ok_or_else(|| anyhow::anyhow!("凭据无 access_token"))?
+                (
+                    current_creds
+                        .access_token
+                        .ok_or_else(|| anyhow::anyhow!("凭据无 access_token"))?,
+                    false,
+                )
             }
         } else {
-            credentials
-                .access_token
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("凭据无 access_token"))?
+            (
+                credentials
+                    .access_token
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("凭据无 access_token"))?,
+                false,
+            )
         };
+
+        if should_persist {
+            // 持久化失败只记录警告，不影响本次请求
+            if let Err(e) = self.persist_credentials() {
+                tracing::warn!("Token 刷新后持久化失败（不影响本次请求）: {}", e);
+            }
+        }
 
         // 重新读取最新凭据（刷新可能改写了 access_token 之外的字段）
         let credentials = {
@@ -5287,18 +5519,22 @@ impl MultiTokenManager {
         };
 
         // API Key 凭据：直接当 Bearer 用
-        let token = if credentials.is_api_key_credential() {
-            credentials
-                .kiro_api_key
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("API Key 凭据缺少 kiroApiKey"))?
+        let (token, should_persist) = if credentials.is_api_key_credential() {
+            (
+                credentials
+                    .kiro_api_key
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("API Key 凭据缺少 kiroApiKey"))?,
+                false,
+            )
         } else {
             // 复用与 get_usage_limits_for 完全相同的过期检查与刷新逻辑
             let needs_refresh =
                 is_token_expired(&credentials) || is_token_expiring_soon(&credentials);
 
             if needs_refresh {
-                let _guard = self.refresh_lock.lock().await;
+                let refresh_lock = self.token_refresh_lock(id)?;
+                let _guard = refresh_lock.lock().await;
                 let current_creds = {
                     let entries = self.entries.lock();
                     entries
@@ -5321,23 +5557,35 @@ impl MultiTokenManager {
                         merge_refreshed_credentials(&mut entry.credentials, &current_creds, &new_creds)?;
                         entry.refresh_failure_count = 0;
                     }
-                    if let Err(e) = self.persist_credentials() {
-                        tracing::warn!("Token 刷新后持久化失败（不影响本次请求）: {}", e);
-                    }
-                    new_creds
-                        .access_token
-                        .ok_or_else(|| anyhow::anyhow!("刷新后无 access_token"))?
+                    (
+                        new_creds
+                            .access_token
+                            .ok_or_else(|| anyhow::anyhow!("刷新后无 access_token"))?,
+                        true,
+                    )
                 } else {
-                    current_creds
-                        .access_token
-                        .ok_or_else(|| anyhow::anyhow!("凭据无 access_token"))?
+                    (
+                        current_creds
+                            .access_token
+                            .ok_or_else(|| anyhow::anyhow!("凭据无 access_token"))?,
+                        false,
+                    )
                 }
             } else {
-                credentials
-                    .access_token
-                    .ok_or_else(|| anyhow::anyhow!("凭据无 access_token"))?
+                (
+                    credentials
+                        .access_token
+                        .ok_or_else(|| anyhow::anyhow!("凭据无 access_token"))?,
+                    false,
+                )
             }
         };
+
+        if should_persist {
+            if let Err(e) = self.persist_credentials() {
+                tracing::warn!("Token 刷新后持久化失败（不影响本次请求）: {}", e);
+            }
+        }
 
         // 重新读取最新的凭据快照（refresh 可能已修改 access_token 之外的字段）
         let mut credentials = {
@@ -5809,8 +6057,11 @@ impl MultiTokenManager {
             let current_id = *self.current_id.lock();
             let was_current = current_id == id;
 
-            // 删除凭据
+            // 删除凭据并同步回收按凭据分桶的锁/状态，避免已删 ID 残留在映射表中
             entries.retain(|e| e.id != id);
+            self.refresh_locks.lock().remove(&id);
+            self.profile_resolve_locks.lock().remove(&id);
+            self.profile_resolution_attempted.lock().remove(&id);
 
             was_current
         };
@@ -5831,6 +6082,8 @@ impl MultiTokenManager {
         }
 
         self.remove_model_cache(id);
+        machine_id::clear_fallback_machine_id(id);
+        self.notify_credential_deleted(id);
 
         // 持久化更改
         self.persist_credentials()?;
@@ -5892,6 +6145,7 @@ impl MultiTokenManager {
             entry.credentials.expires_at = new_expires_at;
             entry.refresh_failure_count = 0;
         }
+        self.profile_resolution_attempted.lock().remove(&id);
         self.invalidate_model_cache(id);
         self.persist_credentials()?;
         tracing::info!("凭据 #{} refreshToken 已更新", id);
@@ -5957,6 +6211,7 @@ impl MultiTokenManager {
             !entry.disabled
         };
 
+        self.profile_resolution_attempted.lock().remove(&id);
         self.invalidate_model_cache(id);
         self.persist_credentials()?;
         if enabled_after {
@@ -5985,9 +6240,10 @@ impl MultiTokenManager {
 
         let enabled_after = {
             // The refresh token is bound to its OIDC client registration. Serialize the
-            // mutation with refreshes so an in-flight old refresh cannot overwrite this login.
-            // Released before persisting so disk I/O does not stall every other refresh.
-            let _guard = self.refresh_lock.lock().await;
+            // mutation with per-credential refreshes so an in-flight old refresh cannot overwrite
+            // this login. Released before persisting so disk I/O does not stall other work.
+            let refresh_lock = self.token_refresh_lock(id)?;
+            let _guard = refresh_lock.lock().await;
             let mut entries = self.entries.lock();
             let idx = entries
                 .iter()
@@ -6040,6 +6296,7 @@ impl MultiTokenManager {
             !entry.disabled
         };
 
+        self.profile_resolution_attempted.lock().remove(&id);
         self.invalidate_model_cache(id);
         self.persist_credentials()?;
         if enabled_after {
@@ -6068,7 +6325,8 @@ impl MultiTokenManager {
             .map_err(|e| anyhow::anyhow!("External IdP tokenEndpoint 被拒绝: {}", e))?;
 
         let enabled_after = {
-            let _guard = self.refresh_lock.lock().await;
+            let refresh_lock = self.token_refresh_lock(id)?;
+            let _guard = refresh_lock.lock().await;
             let mut entries = self.entries.lock();
             let idx = entries
                 .iter()
@@ -6126,6 +6384,7 @@ impl MultiTokenManager {
             !entry.disabled
         };
 
+        self.profile_resolution_attempted.lock().remove(&id);
         self.invalidate_model_cache(id);
         self.persist_credentials()?;
         if enabled_after {
@@ -6143,7 +6402,8 @@ impl MultiTokenManager {
         {
             // Read after locking so token rotation or relogin cannot leave this refresh with a
             // stale refresh token or OIDC client registration snapshot.
-            let _guard = self.refresh_lock.lock().await;
+            let refresh_lock = self.token_refresh_lock(id)?;
+            let _guard = refresh_lock.lock().await;
             let credentials = {
                 let entries = self.entries.lock();
                 entries
@@ -11944,6 +12204,290 @@ mod tests {
         assert!(group_matches(&vip, Some("pro")));
         assert!(group_matches(&vip, Some("free|vip")));
         assert!(!group_matches(&vip, Some("free|basic")));
+    }
+
+    #[tokio::test]
+    async fn per_credential_refresh_lock_allows_parallel_accounts_and_dedups_same_account() {
+        let mut cred_a = KiroCredentials {
+            id: Some(1),
+            auth_method: Some("social".into()),
+            refresh_token: Some("rt-account-a-0000000001".into()),
+            access_token: Some("expired-a".into()),
+            expires_at: Some((Utc::now() - Duration::hours(1)).to_rfc3339()),
+            ..Default::default()
+        };
+        cred_a.machine_id = Some("a".repeat(64));
+        let mut cred_b = KiroCredentials {
+            id: Some(2),
+            auth_method: Some("social".into()),
+            refresh_token: Some("rt-account-b-0000000002".into()),
+            access_token: Some("expired-b".into()),
+            expires_at: Some((Utc::now() - Duration::hours(1)).to_rfc3339()),
+            ..Default::default()
+        };
+        cred_b.machine_id = Some("b".repeat(64));
+
+        let manager = Arc::new(
+            MultiTokenManager::new(Config::default(), vec![cred_a.clone(), cred_b.clone()], None, None, false)
+                .unwrap(),
+        );
+
+        let a_started = Arc::new(tokio::sync::Notify::new());
+        let a_release = Arc::new(tokio::sync::Notify::new());
+        let calls_a = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let a_started_c = a_started.clone();
+        let a_release_c = a_release.clone();
+        let calls_a_c = calls_a.clone();
+        let calls_b_c = calls_b.clone();
+        manager.set_test_token_refresher(Arc::new(move |id, mut creds| {
+            let a_started = a_started_c.clone();
+            let a_release = a_release_c.clone();
+            let calls_a = calls_a_c.clone();
+            let calls_b = calls_b_c.clone();
+            Box::pin(async move {
+                if id == 1 {
+                    calls_a.fetch_add(1, Ordering::SeqCst);
+                    a_started.notify_waiters();
+                    a_release.notified().await;
+                    creds.access_token = Some("fresh-a".into());
+                } else {
+                    calls_b.fetch_add(1, Ordering::SeqCst);
+                    creds.access_token = Some("fresh-b".into());
+                }
+                creds.expires_at = Some((Utc::now() + Duration::hours(2)).to_rfc3339());
+                Ok(creds)
+            })
+        }));
+
+        // 1) 启动账号 #1 的慢刷新，并在其被阻塞期间发起同账号的第二个并发刷新
+        let m1 = manager.clone();
+        let c1 = cred_a.clone();
+        let task_a1 = tokio::spawn(async move { m1.try_ensure_token(1, &c1).await });
+        a_started.notified().await;
+
+        let m1_dup = manager.clone();
+        let c1_dup = cred_a.clone();
+        let task_a2 = tokio::spawn(async move { m1_dup.try_ensure_token(1, &c1_dup).await });
+
+        // 2) 账号 #1 被慢代理卡住期间，账号 #2 的刷新必须立即完成，不得被全局锁阻塞
+        let ctx_b = tokio::time::timeout(
+            StdDuration::from_secs(2),
+            manager.try_ensure_token(2, &cred_b),
+        )
+        .await
+        .expect("账号 #2 刷新不应被账号 #1 的慢刷新阻塞")
+        .unwrap();
+        assert_eq!(ctx_b.token, "fresh-b");
+        assert_eq!(calls_b.load(Ordering::SeqCst), 1);
+
+        // 3) 放行账号 #1：同账号两次并发请求应合并为 1 次上游刷新
+        a_release.notify_waiters();
+        let ctx_a1 = task_a1.await.unwrap().unwrap();
+        let ctx_a2 = task_a2.await.unwrap().unwrap();
+        assert_eq!(ctx_a1.token, "fresh-a");
+        assert_eq!(ctx_a2.token, "fresh-a");
+        assert_eq!(calls_a.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn resolve_profile_arn_dedups_concurrent_cold_start_and_resets_on_relogin() {
+        use crate::kiro::model::available_profiles::AvailableProfile;
+
+        let cred_enterprise = KiroCredentials {
+            id: Some(1),
+            auth_method: Some("idc".into()),
+            refresh_token: Some("rt-ent-0000000001".into()),
+            access_token: Some("tok-ent".into()),
+            expires_at: Some((Utc::now() + Duration::hours(2)).to_rfc3339()),
+            ..Default::default()
+        };
+        let cred_builder = KiroCredentials {
+            id: Some(2),
+            auth_method: Some("idc".into()),
+            refresh_token: Some("rt-bld-0000000002".into()),
+            access_token: Some("tok-bld".into()),
+            expires_at: Some((Utc::now() + Duration::hours(2)).to_rfc3339()),
+            ..Default::default()
+        };
+        let manager = Arc::new(
+            MultiTokenManager::new(
+                Config::default(),
+                vec![cred_enterprise, cred_builder],
+                None,
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+
+        let calls_1 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let gate_1 = Arc::new(tokio::sync::Notify::new());
+        let gate_2 = Arc::new(tokio::sync::Notify::new());
+        let entered_1 = Arc::new(tokio::sync::Notify::new());
+        let entered_2 = Arc::new(tokio::sync::Notify::new());
+
+        let (c1, c2, g1, g2, e1, e2) = (
+            calls_1.clone(),
+            calls_2.clone(),
+            gate_1.clone(),
+            gate_2.clone(),
+            entered_1.clone(),
+            entered_2.clone(),
+        );
+        manager.set_test_profile_fetcher(Arc::new(move |id| {
+            let (c1, c2, g1, g2, e1, e2) = (
+                c1.clone(),
+                c2.clone(),
+                g1.clone(),
+                g2.clone(),
+                e1.clone(),
+                e2.clone(),
+            );
+            Box::pin(async move {
+                if id == 1 {
+                    c1.fetch_add(1, Ordering::SeqCst);
+                    e1.notify_waiters();
+                    g1.notified().await;
+                    Ok(ListAvailableProfilesResponse {
+                        profiles: vec![AvailableProfile {
+                            arn: Some("arn:aws:codewhisperer:us-east-1:123456:profile/REAL".into()),
+                            profile_name: Some("Enterprise".into()),
+                        }],
+                        next_token: None,
+                    })
+                } else {
+                    let n = c2.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        e2.notify_waiters();
+                        g2.notified().await;
+                        Ok(ListAvailableProfilesResponse {
+                            profiles: vec![],
+                            next_token: None,
+                        })
+                    } else {
+                        Ok(ListAvailableProfilesResponse {
+                            profiles: vec![AvailableProfile {
+                                arn: Some("arn:aws:codewhisperer:us-east-1:999:profile/AFTERRELOGIN".into()),
+                                profile_name: Some("Relogged".into()),
+                            }],
+                            next_token: None,
+                        })
+                    }
+                }
+            })
+        }));
+
+        // 1) Enterprise 账号并发冷启动 4 次 → 仅发起 1 次上游 ListAvailableProfiles
+        let m = manager.clone();
+        let f1 = tokio::spawn(async move { m.resolve_profile_arn_for(1, "tok-ent").await });
+        entered_1.notified().await;
+        let mut peers_1 = Vec::new();
+        for _ in 0..3 {
+            let m = manager.clone();
+            peers_1.push(tokio::spawn(async move {
+                m.resolve_profile_arn_for(1, "tok-ent").await
+            }));
+        }
+        tokio::time::sleep(StdDuration::from_millis(15)).await;
+        gate_1.notify_waiters();
+        assert_eq!(
+            f1.await.unwrap().unwrap().as_deref(),
+            Some("arn:aws:codewhisperer:us-east-1:123456:profile/REAL")
+        );
+        for h in peers_1 {
+            assert_eq!(
+                h.await.unwrap().unwrap().as_deref(),
+                Some("arn:aws:codewhisperer:us-east-1:123456:profile/REAL")
+            );
+        }
+        assert_eq!(calls_1.load(Ordering::SeqCst), 1);
+
+        // 2) 纯 BuilderID 账号（上游返回空 profiles）并发冷启动 4 次 → 同样合并为 1 次，且后续不重试
+        let m = manager.clone();
+        let f2 = tokio::spawn(async move { m.resolve_profile_arn_for(2, "tok-bld").await });
+        entered_2.notified().await;
+        let mut peers_2 = Vec::new();
+        for _ in 0..3 {
+            let m = manager.clone();
+            peers_2.push(tokio::spawn(async move {
+                m.resolve_profile_arn_for(2, "tok-bld").await
+            }));
+        }
+        tokio::time::sleep(StdDuration::from_millis(15)).await;
+        gate_2.notify_waiters();
+        assert_eq!(f2.await.unwrap().unwrap(), None);
+        for h in peers_2 {
+            assert_eq!(h.await.unwrap().unwrap(), None);
+        }
+        assert_eq!(calls_2.load(Ordering::SeqCst), 1);
+        assert_eq!(manager.resolve_profile_arn_for(2, "tok-bld").await.unwrap(), None);
+        assert_eq!(calls_2.load(Ordering::SeqCst), 1);
+
+        // 3) 重新登录后应重置 profile_resolution_attempted，允许重新解析真实 ARN
+        manager
+            .replace_idc_relogin_credentials(
+                2,
+                IdcReloginCredentials {
+                    access_token: "tok-relogin".into(),
+                    refresh_token: format!("aor-relogin-{}", "0".repeat(120)),
+                    expires_at: Some((Utc::now() + Duration::hours(2)).to_rfc3339()),
+                    client_id: "cid".into(),
+                    client_secret: "csec".into(),
+                    region: "us-east-1".into(),
+                    start_url: "https://d-12345.awsapps.com/start".into(),
+                    provider: "Enterprise".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            manager
+                .resolve_profile_arn_for(2, "tok-relogin")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("arn:aws:codewhisperer:us-east-1:999:profile/AFTERRELOGIN")
+        );
+        assert_eq!(calls_2.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn delete_credential_cleans_all_per_credential_locks_caches_and_hooks() {
+        let cred = KiroCredentials {
+            id: Some(7),
+            auth_method: Some("idc".into()),
+            refresh_token: Some("rt-delete-cleanup-0007".into()),
+            access_token: Some("tok-7".into()),
+            expires_at: Some((Utc::now() + Duration::hours(2)).to_rfc3339()),
+            ..Default::default()
+        };
+        let manager = Arc::new(
+            MultiTokenManager::new(Config::default(), vec![cred], None, None, false).unwrap(),
+        );
+        let evicted = Arc::new(Mutex::new(Vec::new()));
+        let evicted_c = evicted.clone();
+        manager.register_credential_eviction_hook(move |id| {
+            evicted_c.lock().push(id);
+            true
+        });
+
+        let _ = manager.token_refresh_lock(7).unwrap();
+        let _ = manager.profile_resolve_lock(7).unwrap();
+        manager.profile_resolution_attempted.lock().insert(7);
+        let _ = manager.model_refresh_lock(7);
+        manager.model_cache_generations.lock().insert(7, 3);
+
+        manager.delete_credential(7).unwrap();
+
+        assert!(!manager.refresh_locks.lock().contains_key(&7));
+        assert!(!manager.profile_resolve_locks.lock().contains_key(&7));
+        assert!(!manager.profile_resolution_attempted.lock().contains(&7));
+        assert!(!manager.model_refresh_locks.lock().contains_key(&7));
+        assert!(!manager.model_cache_generations.lock().contains_key(&7));
+        assert_eq!(*evicted.lock(), vec![7]);
     }
 }
 

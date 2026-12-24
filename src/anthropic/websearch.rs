@@ -169,18 +169,51 @@ pub(crate) fn needs_server_tool_loop(req: &MessagesRequest) -> bool {
     })
 }
 
-/// 规范化域名过滤规则（剥离可选协议头、路径、端口与前导 `*.` / `.`）。
+fn has_uri_scheme(raw: &str) -> bool {
+    let Some((scheme, _)) = raw.split_once("://") else {
+        return false;
+    };
+    !scheme.is_empty()
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+/// 规范化域名过滤规则（剥离大小写不敏感协议头、用户信息、路径/查询/锚点、端口与前导 `*.` / `.`，并做 IDNA punycode 归一化）。
 fn normalize_domain_pattern(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let without_scheme = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or(trimmed);
-    let host_port = without_scheme.split('/').next().unwrap_or(without_scheme);
-    let host = host_port.split(':').next().unwrap_or(host_port);
+    let without_scheme = if has_uri_scheme(trimmed) {
+        trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest)
+    } else {
+        trimmed
+    };
+    let without_wild = without_scheme
+        .trim()
+        .trim_start_matches("*.")
+        .trim_start_matches('.');
+    if without_wild.is_empty() {
+        return None;
+    }
+    let candidate = format!("https://{without_wild}");
+    let host = if let Ok(parsed) = reqwest::Url::parse(&candidate) {
+        parsed.host_str()?.to_string()
+    } else {
+        let authority = without_wild
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or(without_wild);
+        let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        if let Some(bracketed) = host_port.strip_prefix('[') {
+            let end = bracketed.find(']')?;
+            format!("[{}]", &bracketed[..end])
+        } else {
+            host_port.split(':').next().unwrap_or(host_port).to_string()
+        }
+    };
     let cleaned = host
         .trim()
         .trim_start_matches("*.")
@@ -190,18 +223,26 @@ fn normalize_domain_pattern(raw: &str) -> Option<String> {
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
-/// 判断目标主机名是否命中域名模式（精确匹配或任意子域名匹配）。
+/// 判断目标主机名是否命中域名模式（精确匹配或任意子域名匹配，支持 IDNA punycode 归一化）。
 pub(crate) fn domain_matches_pattern(host: &str, pattern: &str) -> bool {
     let Some(pat) = normalize_domain_pattern(pattern) else {
         return false;
     };
-    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if host == pat {
+    let trimmed_host = host.trim().trim_end_matches('.');
+    let normalized_host = if trimmed_host.is_ascii() {
+        trimmed_host.to_ascii_lowercase()
+    } else {
+        reqwest::Url::parse(&format!("https://{trimmed_host}"))
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()))
+            .unwrap_or_else(|| trimmed_host.to_ascii_lowercase())
+    };
+    if normalized_host == pat {
         return true;
     }
-    host.len() > pat.len()
-        && host.ends_with(&pat)
-        && host.as_bytes()[host.len() - pat.len() - 1] == b'.'
+    normalized_host.len() > pat.len()
+        && normalized_host.ends_with(&pat)
+        && normalized_host.as_bytes()[normalized_host.len() - pat.len() - 1] == b'.'
 }
 
 /// 按 `allowed_domains` / `blocked_domains` 判定 URL 是否允许访问或保留。
@@ -218,14 +259,18 @@ pub(crate) fn is_url_allowed_by_domain_policy(
         return true;
     }
 
-    let candidate = if raw_url.contains("://") {
-        raw_url.trim().to_string()
+    let trimmed = raw_url.trim();
+    let candidate = if has_uri_scheme(trimmed) {
+        trimmed.to_string()
     } else {
-        format!("https://{}", raw_url.trim())
+        format!("https://{trimmed}")
     };
     let Ok(parsed) = reqwest::Url::parse(&candidate) else {
         return false;
     };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
     let Some(host) = parsed.host_str() else {
         return false;
     };
@@ -1330,5 +1375,61 @@ mod tests {
             filter_search_results_by_domain(Some(results), Some(&allowed), None).unwrap();
         assert_eq!(only_rust.results.len(), 1);
         assert_eq!(only_rust.results[0].url, "https://doc.rust-lang.org/std/");
+    }
+
+    #[test]
+    fn domain_policy_handles_uppercase_scheme_query_userinfo_idn_and_schemeless_query_urls() {
+        // 大写协议头 / 端口 / 查询串 / 用户信息均须正常归约，避免黑名单绕过
+        assert_eq!(
+            normalize_domain_pattern("HTTPS://EVIL.COM:8443/path?a=1"),
+            Some("evil.com".to_string())
+        );
+        assert_eq!(
+            normalize_domain_pattern("http://user:pass@evil.com/x"),
+            Some("evil.com".to_string())
+        );
+        assert_eq!(
+            normalize_domain_pattern("evil.com?foo=bar"),
+            Some("evil.com".to_string())
+        );
+        assert_eq!(
+            normalize_domain_pattern("HTTPS://*.Evil.Com/"),
+            Some("evil.com".to_string())
+        );
+
+        let blocked = vec!["HTTPS://evil.com".to_string()];
+        assert!(!is_url_allowed_by_domain_policy(
+            "https://sub.evil.com/page",
+            None,
+            Some(&blocked)
+        ));
+
+        // 无协议头但 query 中包含 `://` 的 URL 不得误判为已带协议头
+        let allowed = vec!["example.com".to_string()];
+        assert!(is_url_allowed_by_domain_policy(
+            "example.com/?next=https://other.com",
+            Some(&allowed),
+            None
+        ));
+
+        // IDNA Unicode 域名与 punycode URL 必须一致命中黑/白名单
+        let blocked_idn = vec!["bücher.example".to_string()];
+        assert!(!is_url_allowed_by_domain_policy(
+            "https://xn--bcher-kva.example/book",
+            None,
+            Some(&blocked_idn)
+        ));
+        assert!(!is_url_allowed_by_domain_policy(
+            "https://bücher.example/book",
+            None,
+            Some(&blocked_idn)
+        ));
+
+        // 非 http(s) 协议一律拒绝
+        assert!(!is_url_allowed_by_domain_policy(
+            "file:///etc/passwd",
+            Some(&allowed),
+            None
+        ));
     }
 }

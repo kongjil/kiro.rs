@@ -143,26 +143,38 @@ fn decode_stream(raw: &[u8], dict: &[u8], limit: usize) -> Option<Vec<u8>> {
     if limit == 0 {
         return None;
     }
-    if contains(dict, b"FlateDecode") {
+    let has_flate = contains(dict, b"FlateDecode");
+    let has_ascii_hex = contains(dict, b"ASCIIHexDecode");
+    let has_ascii85 = contains(dict, b"ASCII85Decode");
+
+    // 先解外层文本编码（ASCIIHexDecode / ASCII85Decode），再解 FlateDecode，兼容链式 Filter 数组。
+    let stage1: std::borrow::Cow<'_, [u8]> = if has_ascii_hex {
+        std::borrow::Cow::Owned(decode_ascii_hex(raw, limit))
+    } else if has_ascii85 {
+        std::borrow::Cow::Owned(decode_ascii85(raw, limit))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+
+    if has_flate {
         let mut out = Vec::new();
-        let decoder = flate2::read::ZlibDecoder::new(raw);
+        let decoder = flate2::read::ZlibDecoder::new(stage1.as_ref());
         if decoder.take(limit as u64).read_to_end(&mut out).is_ok() && !out.is_empty() {
             return Some(out);
         }
         // 少数生成器写的是无 zlib 头的裸 deflate。
         let mut out = Vec::new();
-        let decoder = flate2::read::DeflateDecoder::new(raw);
+        let decoder = flate2::read::DeflateDecoder::new(stage1.as_ref());
         if decoder.take(limit as u64).read_to_end(&mut out).is_ok() && !out.is_empty() {
             return Some(out);
         }
         return None;
     }
-    if contains(dict, b"ASCIIHexDecode") {
-        return Some(decode_ascii_hex(raw, limit));
+
+    if has_ascii_hex || has_ascii85 {
+        return Some(stage1.into_owned());
     }
-    if contains(dict, b"ASCII85Decode") {
-        return Some(decode_ascii85(raw, limit));
-    }
+
     // 其他过滤器（图片的 DCTDecode、字体子集等）交给可读性检查过滤。
     Some(raw[..raw.len().min(limit)].to_vec())
 }
@@ -237,6 +249,9 @@ fn looks_like_content_stream(stream: &[u8]) -> bool {
 
 // === ToUnicode CMap ===
 
+/// 单份 PDF 解析允许累积的最大 CMap 映射条目总数，防止恶意多条 bfrange 触发内存放大 DoS。
+const MAX_CMAP_ENTRIES: usize = 65_536;
+
 struct CMap {
     /// 源字节码 -> Unicode 字符串
     map: HashMap<u32, String>,
@@ -245,51 +260,74 @@ struct CMap {
 }
 
 fn parse_cmap(streams: &[Vec<u8>]) -> Option<CMap> {
+    let mut map = HashMap::new();
+    let mut two_byte = false;
+
     for stream in streams {
+        if map.len() >= MAX_CMAP_ENTRIES {
+            break;
+        }
         if !contains(stream, b"beginbfchar") && !contains(stream, b"beginbfrange") {
             continue;
         }
-        let text = String::from_utf8_lossy(stream).into_owned();
-        let mut map = HashMap::new();
-        let mut two_byte = false;
+        let text = String::from_utf8_lossy(stream);
 
-        let mut rest = text.as_str();
+        let mut rest = text.as_ref();
         while let Some(start) = rest.find("beginbfchar") {
+            if map.len() >= MAX_CMAP_ENTRIES {
+                break;
+            }
             rest = &rest[start + "beginbfchar".len()..];
             let Some(end) = rest.find("endbfchar") else {
                 break;
             };
-            for (src, dst) in parse_bfchar_pairs(&rest[..end]) {
+            let budget = MAX_CMAP_ENTRIES.saturating_sub(map.len());
+            for (src, dst) in parse_bfchar_pairs_bounded(&rest[..end], budget) {
+                if map.len() >= MAX_CMAP_ENTRIES {
+                    break;
+                }
                 two_byte |= src > 0xFF;
-                map.insert(src, dst);
+                map.entry(src).or_insert(dst);
             }
             rest = &rest[end + "endbfchar".len()..];
         }
 
-        let mut rest = text.as_str();
+        let mut rest = text.as_ref();
         while let Some(start) = rest.find("beginbfrange") {
+            if map.len() >= MAX_CMAP_ENTRIES {
+                break;
+            }
             rest = &rest[start + "beginbfrange".len()..];
             let Some(end) = rest.find("endbfrange") else {
                 break;
             };
-            for (src, dst) in parse_bfrange_triples(&rest[..end]) {
+            let budget = MAX_CMAP_ENTRIES.saturating_sub(map.len());
+            for (src, dst) in parse_bfrange_triples_bounded(&rest[..end], budget) {
+                if map.len() >= MAX_CMAP_ENTRIES {
+                    break;
+                }
                 two_byte |= src > 0xFF;
-                map.insert(src, dst);
+                map.entry(src).or_insert(dst);
             }
             rest = &rest[end + "endbfrange".len()..];
         }
-
-        if !map.is_empty() {
-            return Some(CMap { map, two_byte });
-        }
     }
-    None
+
+    (!map.is_empty()).then_some(CMap { map, two_byte })
 }
 
+#[cfg(test)]
 fn parse_bfchar_pairs(body: &str) -> Vec<(u32, String)> {
+    parse_bfchar_pairs_bounded(body, MAX_CMAP_ENTRIES)
+}
+
+fn parse_bfchar_pairs_bounded(body: &str, max_entries: usize) -> Vec<(u32, String)> {
     let mut out = Vec::new();
     let mut tokens = body.split_whitespace().peekable();
-    while let Some(token) = tokens.next() {
+    while out.len() < max_entries {
+        let Some(token) = tokens.next() else {
+            break;
+        };
         let Some(code) = hex_code(token) else {
             continue;
         };
@@ -303,10 +341,18 @@ fn parse_bfchar_pairs(body: &str) -> Vec<(u32, String)> {
     out
 }
 
+#[cfg(test)]
 fn parse_bfrange_triples(body: &str) -> Vec<(u32, String)> {
+    parse_bfrange_triples_bounded(body, MAX_CMAP_ENTRIES)
+}
+
+fn parse_bfrange_triples_bounded(body: &str, max_entries: usize) -> Vec<(u32, String)> {
     let mut out = Vec::new();
     let mut tokens = body.split_whitespace().peekable();
-    while let Some(token) = tokens.next() {
+    while out.len() < max_entries {
+        let Some(token) = tokens.next() else {
+            break;
+        };
         let Some(low) = hex_code(token) else {
             continue;
         };
@@ -325,6 +371,7 @@ fn parse_bfrange_triples(body: &str) -> Vec<(u32, String)> {
                 let cleaned = item.trim_start_matches('[').trim_end_matches(']');
                 if !cleaned.is_empty()
                     && code <= high
+                    && out.len() < max_entries
                     && let Some(text) = hex_string_text(cleaned)
                 {
                     out.push((code, text));
@@ -341,10 +388,13 @@ fn parse_bfrange_triples(body: &str) -> Vec<(u32, String)> {
         let Some(mut base) = hex_string_bytes(array_start) else {
             continue;
         };
-        if high > low.saturating_add(65_535) {
+        if high < low || high > low.saturating_add(65_535) {
             continue;
         }
         for code in low..=high {
+            if out.len() >= max_entries {
+                break;
+            }
             let text = String::from_utf16_lossy(
                 &base
                     .chunks(2)
@@ -377,6 +427,9 @@ fn hex_code(token: &str) -> Option<u32> {
         return None;
     }
     let bytes = hex_bytes(inner)?;
+    if bytes.is_empty() || bytes.len() > 4 {
+        return None;
+    }
     Some(bytes.iter().fold(0u32, |acc, b| acc << 8 | u32::from(*b)))
 }
 
@@ -966,5 +1019,48 @@ mod tests {
 
         let bfchar = parse_bfchar_pairs("<01> <0048>\n<02> <00660069>");
         assert_eq!(bfchar, vec![(1, "H".to_string()), (2, "fi".to_string())]);
+    }
+
+    #[test]
+    fn cmap_enforces_global_cap_rejects_oversized_hex_and_merges_multiple_streams() {
+        assert_eq!(hex_code("<0102030405>"), None);
+        assert_eq!(hex_code("<01020304>"), Some(0x01020304));
+
+        // 连续多条超宽 bfrange 必须受全局 MAX_CMAP_ENTRIES 封顶，不能 OOM
+        let bomb = "beginbfrange\n\
+                    <0000> <FFFF> <0041>\n\
+                    <10000> <1FFFF> <0041>\n\
+                    <20000> <2FFFF> <0041>\n\
+                    endbfrange";
+        let cmap = parse_cmap(&[bomb.as_bytes().to_vec()]).unwrap();
+        assert_eq!(cmap.map.len(), MAX_CMAP_ENTRIES);
+
+        // 多个 CMap 流应合并非冲突条目（首个胜出），支持多字体 PDF
+        let cmap1 = b"beginbfchar <0101> <0041> endbfchar".to_vec();
+        let cmap2 = b"beginbfchar <0101> <0058> <0102> <0042> endbfchar".to_vec();
+        let merged = parse_cmap(&[cmap1, cmap2]).unwrap();
+        assert_eq!(merged.map.get(&0x0101).map(String::as_str), Some("A"));
+        assert_eq!(merged.map.get(&0x0102).map(String::as_str), Some("B"));
+    }
+
+    #[test]
+    fn decode_stream_handles_chained_asciihex_and_flatedecode() {
+        use flate2::{Compression, write::ZlibEncoder};
+        use std::io::Write;
+
+        let plain = b"BT (Hello chained filter) Tj ET";
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(plain).unwrap();
+        let compressed = enc.finish().unwrap();
+        let hex_encoded: String = compressed.iter().map(|b| format!("{b:02X}")).collect();
+        let raw = format!("{hex_encoded}>");
+
+        let decoded = decode_stream(
+            raw.as_bytes(),
+            b"<< /Filter [/ASCIIHexDecode /FlateDecode] >>",
+            4096,
+        )
+        .expect("chained ASCIIHex + FlateDecode must succeed");
+        assert_eq!(decoded, plain);
     }
 }

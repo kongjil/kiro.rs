@@ -13,7 +13,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { startSocialLogin, pollSocialLogin, completeSocialLogin } from '@/api/credentials'
 import type { StartSocialLoginResponse } from '@/types/api'
-import { extractErrorMessage } from '@/lib/utils'
+import { extractErrorMessage, isSafeHttpUrl } from '@/lib/utils'
 
 interface SocialLoginDialogProps {
   open: boolean
@@ -25,6 +25,7 @@ type Step = 'form' | 'waiting' | 'done'
 type CopyState = 'idle' | 'copied' | 'manual'
 
 const POLL_INTERVAL_MS = 2000
+const MAX_CONSECUTIVE_POLL_ERRORS = 5
 
 // 检查是否为远程访问（非本机）
 const isRemoteAccess = () =>
@@ -79,6 +80,10 @@ export function SocialLoginDialog({ open, onOpenChange, onSuccess }: SocialLogin
       pollTimerRef.current = null
     }
   }
+
+  useEffect(() => {
+    if (!open) stopPolling()
+  }, [open])
 
   useEffect(() => {
     return () => {
@@ -144,21 +149,27 @@ export function SocialLoginDialog({ open, onOpenChange, onSuccess }: SocialLogin
       const resp = await startSocialLogin({
         email: email.trim() || undefined,
       })
+      if (!isSafeHttpUrl(resp.portalUrl)) {
+        loginWindow?.close()
+        toast.error('后端返回的登录链接无效')
+        return
+      }
       setSession(resp)
       setStep('waiting')
       if (incognito) {
         // 无痕：优先写入剪贴板；被浏览器策略拒绝时会选中下方链接。
         await handleCopyLink(resp.portalUrl)
       } else if (loginWindow) {
+        loginWindow.opener = null
         loginWindow.location.href = resp.portalUrl
       } else {
-        window.open(resp.portalUrl, '_blank')
+        window.open(resp.portalUrl, '_blank', 'noopener,noreferrer')
       }
       // 本地访问：本地回调服务器投递，自动轮询完成。
       // 远程访问：OAuth 回调落到 localhost 失败页，靠下方手动粘贴回调 URL 完成。
       if (!isRemote) {
         stopPolling()
-        schedulePoll(resp.sessionId, pollGenRef.current)
+        schedulePoll(resp.sessionId, pollGenRef.current, 0)
       }
     } catch (e) {
       loginWindow?.close()
@@ -168,14 +179,14 @@ export function SocialLoginDialog({ open, onOpenChange, onSuccess }: SocialLogin
     }
   }
 
-  const schedulePoll = (sessionId: string, gen: number) => {
+  const schedulePoll = (sessionId: string, gen: number, consecutiveErrors: number) => {
     pollTimerRef.current = setTimeout(async () => {
       if (pollGenRef.current !== gen) return
       try {
         const result = await pollSocialLogin(sessionId)
         if (pollGenRef.current !== gen) return
         if (result.status === 'pending') {
-          schedulePoll(sessionId, gen)
+          schedulePoll(sessionId, gen, 0)
         } else if (result.status === 'success') {
           setCredentialId(result.credentialId)
           setStep('done')
@@ -188,8 +199,17 @@ export function SocialLoginDialog({ open, onOpenChange, onSuccess }: SocialLogin
         }
       } catch (e) {
         if (pollGenRef.current !== gen) return
-        toast.error('轮询失败：' + extractErrorMessage(e))
-        schedulePoll(sessionId, gen)
+        const nextErrors = consecutiveErrors + 1
+        if (nextErrors >= MAX_CONSECUTIVE_POLL_ERRORS) {
+          toast.error(`连续轮询失败 ${nextErrors} 次，已停止等待：${extractErrorMessage(e)}`)
+          setStep('form')
+          setSession(null)
+          return
+        }
+        if (nextErrors === 1) {
+          toast.error('轮询失败，正在重试：' + extractErrorMessage(e))
+        }
+        schedulePoll(sessionId, gen, nextErrors)
       }
     }, POLL_INTERVAL_MS)
   }
@@ -208,16 +228,22 @@ export function SocialLoginDialog({ open, onOpenChange, onSuccess }: SocialLogin
         callbackUrl: trimmedUrl,
       })
       if (result.status === 'redirect') {
+        if (!isSafeHttpUrl(result.authorizeUrl)) {
+          redirectWindow?.close()
+          toast.error('后端返回的授权链接无效')
+          return
+        }
         setSession({ ...session, portalUrl: result.authorizeUrl })
         setCallbackUrl('')
         if (incognito) {
           await handleCopyLink(result.authorizeUrl)
           toast.info('已解析组织 SSO 授权链接并复制，请在无痕窗口打开完成第二段授权后粘贴回调 URL')
         } else if (redirectWindow) {
+          redirectWindow.opener = null
           redirectWindow.location.href = result.authorizeUrl
           toast.info('已打开组织 SSO 授权页，完成登录后请粘贴最终回调 URL')
         } else {
-          window.open(result.authorizeUrl, '_blank')
+          window.open(result.authorizeUrl, '_blank', 'noopener,noreferrer')
           toast.info('已打开组织 SSO 授权页，完成登录后请粘贴最终回调 URL')
         }
       } else if (result.status === 'success') {
@@ -322,15 +348,17 @@ export function SocialLoginDialog({ open, onOpenChange, onSuccess }: SocialLogin
                 <p className="text-sm text-muted-foreground">
                   浏览器应已自动打开 Kiro 登录页，请完成授权。
                 </p>
-                <a
-                  href={session.portalUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 text-sm font-medium text-primary hover:underline"
-                >
-                  重新打开登录页
-                  <ExternalLink className="h-3.5 w-3.5" />
-                </a>
+                {isSafeHttpUrl(session.portalUrl) && (
+                  <a
+                    href={session.portalUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 text-sm font-medium text-primary hover:underline"
+                  >
+                    重新打开登录页
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
+                )}
               </div>
             )}
 

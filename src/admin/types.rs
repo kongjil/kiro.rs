@@ -1176,7 +1176,7 @@ pub struct ProxyQualityConfigResponse {
     pub auto_assign: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetProxyQualityConfigRequest {
     #[serde(default)]
@@ -1256,6 +1256,13 @@ pub struct AssignProxyRequest {
     /// 代理池中的代理 ID；null 表示清除代理
     #[serde(default)]
     pub proxy_id: Option<u64>,
+}
+
+/// 设置代理启用/禁用状态请求
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetProxyEnabledRequest {
+    pub enabled: bool,
 }
 
 // ============ 全局代理配置 ============

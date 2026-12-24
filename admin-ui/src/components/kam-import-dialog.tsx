@@ -1,4 +1,4 @@
-import { useState, useMemo, useRef } from 'react'
+import { useEffect, useState, useMemo, useRef } from 'react'
 import { toast } from 'sonner'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { CheckCircle2, XCircle, AlertCircle, Loader2, Upload } from 'lucide-react'
@@ -204,6 +204,12 @@ export function KamImportDialog({ open, onOpenChange }: KamImportDialogProps) {
   // 进行中的 AbortController，用于"停止导入"：abort 让 fetch 流中断，
   // 服务端在下次写回事件时检测到接收端关闭即停止处理剩余账号。
   const abortRef = useRef<AbortController | null>(null)
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort()
+    }
+  }, [])
 
   const { data: existingCredentials } = useCredentials()
   const queryClient = useQueryClient()
@@ -424,6 +430,7 @@ export function KamImportDialog({ open, onOpenChange }: KamImportDialogProps) {
         // 事件 ev.index 是 toImport 内的位置，需映射回原始账号下标。
         const controller = new AbortController()
         abortRef.current = controller
+        let receivedSummary = false
         await batchImportCredentials(
           { credentials: toImport.map(t => t.req), concurrency: 8, verify },
           (ev: BatchImportItemEvent) => {
@@ -455,6 +462,7 @@ export function KamImportDialog({ open, onOpenChange }: KamImportDialogProps) {
             }
           },
           (s: BatchImportSummary) => {
+            receivedSummary = true
             const importedTotal = s.imported + s.verified
             if (verify) {
               if (s.failed === 0 && s.duplicate === 0) {
@@ -479,13 +487,30 @@ export function KamImportDialog({ open, onOpenChange }: KamImportDialogProps) {
           },
           controller.signal,
         )
+        if (!receivedSummary) {
+          setResults(prev =>
+            prev.map(r =>
+              r.status === 'verifying' || r.status === 'checking'
+                ? { ...r, status: 'failed', error: '连接意外中断，请刷新凭据列表核对导入结果' }
+                : r
+            )
+          )
+        }
       }
 
       // 刷新凭据列表
       await queryClient.invalidateQueries({ queryKey: ['credentials'] })
     } catch (error) {
       // 用户点击"停止"→ AbortError，服务端停止处理剩余账号；已完成的保留。
-      if (error instanceof DOMException && error.name === 'AbortError') {
+      const aborted = error instanceof DOMException && error.name === 'AbortError'
+      setResults(prev =>
+        prev.map(r =>
+          r.status === 'verifying' || r.status === 'checking'
+            ? { ...r, status: 'failed', error: aborted ? '已停止导入' : '连接中断，结果未知' }
+            : r
+        )
+      )
+      if (aborted) {
         toast.info('已停止导入（已完成的账号保留）')
         await queryClient.invalidateQueries({ queryKey: ['credentials'] })
       } else {

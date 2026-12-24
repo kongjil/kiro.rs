@@ -5,9 +5,11 @@
 //! 2. 发起设备授权，获取用户验证码（start_device_authorization）
 //! 3. 轮询令牌端点，等待用户完成授权（poll_token）
 
+use std::time::Duration;
+
 use anyhow::Context;
 
-use crate::http_client::{ProxyConfig, build_client_no_redirect};
+use crate::http_client::{ProxyConfig, shared_management_client_no_redirect};
 use crate::kiro::model::token_refresh::{
     AuthCodeTokenRequest, CreateTokenRequest, CreateTokenResponse, OidcErrorResponse,
     RegisterClientRequest, RegisterClientResponse, StartDeviceAuthorizationRequest,
@@ -91,6 +93,42 @@ fn oidc_endpoint(region: &str) -> anyhow::Result<String> {
     Ok(format!("https://oidc.{}.amazonaws.com", region))
 }
 
+/// 与 `refresh_idc_token` 对齐的 AWS SDK JS User-Agent（避免 OIDC 登录请求暴露非官方指纹）。
+fn oidc_user_agent(config: &Config) -> String {
+    format!(
+        "aws-sdk-js/3.980.0 ua/2.1 os/{} lang/js md/nodejs#{} api/sso-oidc#3.980.0 m/E KiroIDE",
+        config.system_version, config.node_version
+    )
+}
+
+fn apply_oidc_headers(
+    req: reqwest::RequestBuilder,
+    host: &str,
+    config: &Config,
+) -> reqwest::RequestBuilder {
+    req.header("content-type", "application/json")
+        .header("x-amz-user-agent", "aws-sdk-js/3.980.0 KiroIDE")
+        .header("user-agent", oidc_user_agent(config))
+        .header("host", host)
+        .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
+        .header("amz-sdk-request", "attempt=1; max=4")
+        .timeout(Duration::from_secs(30))
+}
+
+fn build_device_register_request(start_url: &str) -> RegisterClientRequest {
+    RegisterClientRequest {
+        client_name: "Kiro IDE".to_string(),
+        client_type: "public".to_string(),
+        scopes: KIRO_SCOPES.iter().map(|s| s.to_string()).collect(),
+        grant_types: vec![
+            "urn:ietf:params:oauth:grant-type:device_code".to_string(),
+            "refresh_token".to_string(),
+        ],
+        issuer_url: start_url.to_string(),
+        redirect_uris: None,
+    }
+}
+
 /// 注册 OIDC 客户端
 ///
 /// 每次发起设备授权前调用，获得 clientId 和 clientSecret。
@@ -105,24 +143,11 @@ pub async fn register_client(
 ) -> anyhow::Result<RegisterClientResponse> {
     let region = validate_aws_region(region)?;
     let url = format!("{}/client/register", oidc_endpoint(region)?);
-    let client = build_client_no_redirect(proxy, 30, config.tls_backend)?;
+    let host = format!("oidc.{}.amazonaws.com", region);
+    let client = shared_management_client_no_redirect(proxy, config.tls_backend)?;
+    let body = build_device_register_request(start_url);
 
-    let body = RegisterClientRequest {
-        client_name: "kiro-rs".to_string(),
-        client_type: "public".to_string(),
-        scopes: KIRO_SCOPES.iter().map(|s| s.to_string()).collect(),
-        grant_types: vec![
-            "urn:ietf:params:oauth:grant-type:device_code".to_string(),
-            "refresh_token".to_string(),
-        ],
-        issuer_url: start_url.to_string(),
-        redirect_uris: None,
-    };
-
-    let resp = client
-        .post(&url)
-        .header("content-type", "application/json")
-        .header("host", format!("oidc.{}.amazonaws.com", region))
+    let resp = apply_oidc_headers(client.post(&url), &host, config)
         .json(&body)
         .send()
         .await
@@ -150,7 +175,8 @@ pub async fn start_device_authorization(
 ) -> anyhow::Result<StartDeviceAuthorizationResponse> {
     let region = validate_aws_region(region)?;
     let url = format!("{}/device_authorization", oidc_endpoint(region)?);
-    let client = build_client_no_redirect(proxy, 30, config.tls_backend)?;
+    let host = format!("oidc.{}.amazonaws.com", region);
+    let client = shared_management_client_no_redirect(proxy, config.tls_backend)?;
 
     let body = StartDeviceAuthorizationRequest {
         client_id: client_id.to_string(),
@@ -158,10 +184,7 @@ pub async fn start_device_authorization(
         start_url: start_url.to_string(),
     };
 
-    let resp = client
-        .post(&url)
-        .header("content-type", "application/json")
-        .header("host", format!("oidc.{}.amazonaws.com", region))
+    let resp = apply_oidc_headers(client.post(&url), &host, config)
         .json(&body)
         .send()
         .await
@@ -198,7 +221,8 @@ pub async fn poll_token(
         Err(e) => return PollResult::Error(e),
     };
     let url = format!("{}/token", endpoint);
-    let client = match build_client_no_redirect(proxy, 30, config.tls_backend) {
+    let host = format!("oidc.{}.amazonaws.com", region);
+    let client = match shared_management_client_no_redirect(proxy, config.tls_backend) {
         Ok(c) => c,
         Err(e) => return PollResult::Error(e),
     };
@@ -210,10 +234,7 @@ pub async fn poll_token(
         device_code: device_code.to_string(),
     };
 
-    let resp = match client
-        .post(&url)
-        .header("content-type", "application/json")
-        .header("host", format!("oidc.{}.amazonaws.com", region))
+    let resp = match apply_oidc_headers(client.post(&url), &host, config)
         .json(&body)
         .send()
         .await
@@ -260,7 +281,8 @@ pub async fn register_auth_code_client(
 ) -> anyhow::Result<RegisterClientResponse> {
     let region = validate_aws_region(region)?;
     let url = format!("{}/client/register", oidc_endpoint(region)?);
-    let client = build_client_no_redirect(proxy, 30, config.tls_backend)?;
+    let host = format!("oidc.{}.amazonaws.com", region);
+    let client = shared_management_client_no_redirect(proxy, config.tls_backend)?;
 
     let body = RegisterClientRequest {
         client_name: "Kiro IDE".to_string(),
@@ -274,10 +296,7 @@ pub async fn register_auth_code_client(
         redirect_uris: Some(vec![redirect_uri.to_string()]),
     };
 
-    let resp = client
-        .post(&url)
-        .header("content-type", "application/json")
-        .header("host", format!("oidc.{}.amazonaws.com", region))
+    let resp = apply_oidc_headers(client.post(&url), &host, config)
         .json(&body)
         .send()
         .await
@@ -320,9 +339,11 @@ pub fn build_auth_code_authorize_url(
             format!("https://oidc.{}.amazonaws.com/authorize", safe_region)
         });
     let scopes = KIRO_SCOPES.join(",");
+    let sep = if base.contains('?') { '&' } else { '?' };
     format!(
-        "{}?response_type=code&client_id={}&redirect_uri={}&scopes={}&state={}&code_challenge={}&code_challenge_method=S256",
+        "{}{}response_type=code&client_id={}&redirect_uri={}&scopes={}&state={}&code_challenge={}&code_challenge_method=S256",
         base,
+        sep,
         urlencoding::encode(client_id),
         urlencoding::encode(redirect_uri),
         urlencoding::encode(&scopes),
@@ -357,7 +378,7 @@ pub async fn exchange_auth_code_for_token(
         .ok_or_else(|| anyhow::anyhow!("AWS SSO OIDC token URL 缺少 host"))?
         .to_string();
     let url = parsed_url.to_string();
-    let client = build_client_no_redirect(proxy, 30, config.tls_backend)?;
+    let client = shared_management_client_no_redirect(proxy, config.tls_backend)?;
 
     let body = AuthCodeTokenRequest {
         client_id: client_id.to_string(),
@@ -368,10 +389,7 @@ pub async fn exchange_auth_code_for_token(
         code_verifier: code_verifier.to_string(),
     };
 
-    let resp = client
-        .post(&url)
-        .header("content-type", "application/json")
-        .header("host", host)
+    let resp = apply_oidc_headers(client.post(&url), &host, config)
         .json(&body)
         .send()
         .await
@@ -470,5 +488,32 @@ mod tests {
         )
         .await;
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn device_register_client_name_matches_kiro_ide_and_headers_match_sdk() {
+        let req = build_device_register_request(BUILDER_ID_START_URL);
+        assert_eq!(req.client_name, "Kiro IDE");
+
+        let cfg = Config::default();
+        let ua = oidc_user_agent(&cfg);
+        assert!(ua.contains("aws-sdk-js/3.980.0"));
+        assert!(ua.contains("api/sso-oidc#3.980.0"));
+        assert!(ua.ends_with("KiroIDE"));
+    }
+
+    #[test]
+    fn build_auth_code_authorize_url_appends_ampersand_when_query_exists() {
+        let url = build_auth_code_authorize_url(
+            "us-east-1",
+            Some("https://oidc.us-east-1.amazonaws.com/authorize?foo=bar"),
+            "cid",
+            "http://127.0.0.1:3128/oauth/callback",
+            "st",
+            "chal",
+        );
+        assert!(url.starts_with(
+            "https://oidc.us-east-1.amazonaws.com/authorize?foo=bar&response_type=code"
+        ));
     }
 }

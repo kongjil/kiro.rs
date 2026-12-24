@@ -332,10 +332,11 @@ fn unwrap_magic_thinking_signature(
         return None;
     }
     let raw_len = u32::from_be_bytes(plain_mid[4..8].try_into().ok()?) as usize;
-    if raw_len == 0 || 8 + raw_len > plain_mid.len() {
+    let end = 8usize.checked_add(raw_len)?;
+    if raw_len == 0 || end > plain_mid.len() {
         return None;
     }
-    String::from_utf8(plain_mid[8..8 + raw_len].to_vec()).ok()
+    String::from_utf8(plain_mid[8..end].to_vec()).ok()
 }
 
 /// 将 Kiro 上游原生下发的 Bedrock `reasoning.signature` 加密封装进本机双锚点签名胶囊。

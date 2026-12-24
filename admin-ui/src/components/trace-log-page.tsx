@@ -31,6 +31,7 @@ import { useClientKeys } from '@/hooks/use-client-keys'
 import { useGroupOptions } from '@/hooks/use-groups'
 import { useStatsView } from '@/hooks/use-stats-view'
 import { useUrlState } from '@/hooks/use-url-state'
+import { copyToClipboard } from '@/lib/utils'
 import {
   ConsoleTable,
   type ConsoleColumn,
@@ -1038,11 +1039,15 @@ function TraceExpandedDetail({
   const ttft = latencyStyle(rec.firstTokenMs, 'ttft')
   const totalDuration = latencyStyle(rec.durationMs, 'total')
 
-  const copyTraceId = () => {
-    navigator.clipboard.writeText(rec.traceId)
-    setCopied(true)
-    toast.success('已复制 Trace ID')
-    setTimeout(() => setCopied(false), 2000)
+  const copyTraceId = async () => {
+    const ok = await copyToClipboard(rec.traceId)
+    if (ok) {
+      setCopied(true)
+      toast.success('已复制 Trace ID')
+      setTimeout(() => setCopied(false), 2000)
+    } else {
+      toast.error('复制失败，请手动选中复制')
+    }
   }
 
   return (
@@ -1470,9 +1475,14 @@ export function TraceLogPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [debouncedSearch])
 
-  const page = Number(url.page) || 0
+  const rawPage = Number(url.page)
+  const page = Number.isInteger(rawPage) && rawPage >= 0 ? rawPage : 0
+  const parsedRange = url.range === '' ? null : Number(url.range)
   const range: TimeRange = {
-    minutes: url.range === '' ? null : Number(url.range),
+    minutes:
+      parsedRange !== null && Number.isFinite(parsedRange) && parsedRange > 0
+        ? parsedRange
+        : null,
   }
 
   const { data: keysData } = useClientKeys()
@@ -1727,10 +1737,11 @@ export function TraceLogPage() {
         noun="条日志"
       >
         <Button
-          onClick={() => {
+          onClick={async () => {
             const list = Array.from(selectedTraceIds).join('\n')
-            navigator.clipboard.writeText(list)
-            toast.success(`已复制 ${selectedTraceIds.size} 个 Trace ID`)
+            const ok = await copyToClipboard(list)
+            if (ok) toast.success(`已复制 ${selectedTraceIds.size} 个 Trace ID`)
+            else toast.error('复制失败，请检查浏览器剪贴板权限')
           }}
           size="sm"
           variant="ghost"

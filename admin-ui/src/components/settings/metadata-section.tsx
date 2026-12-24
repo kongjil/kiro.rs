@@ -320,6 +320,22 @@ export function MetadataSection() {
         toast.error(`${field.key} 的默认值类型不正确`)
         return
       }
+      for (const opt of field.options) {
+        const rawOpt = opt.value.trim()
+        if (!rawOpt) continue
+        if (field.type === 'boolean' && !['true', 'false'].includes(rawOpt)) {
+          toast.error(`${field.key} 的布尔枚举值只能是 true 或 false`)
+          return
+        }
+        if (
+          (field.type === 'number' || field.type === 'integer') &&
+          (!Number.isFinite(Number(rawOpt)) ||
+            (field.type === 'integer' && !Number.isInteger(Number(rawOpt))))
+        ) {
+          toast.error(`${field.key} 的枚举值 "${rawOpt}" 与数据类型不匹配`)
+          return
+        }
+      }
       const cssError = validateMetadataCss(field.css)
       if (cssError) {
         toast.error(`${field.key}: ${cssError}`)

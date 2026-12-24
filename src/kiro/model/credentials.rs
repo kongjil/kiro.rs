@@ -664,7 +664,13 @@ impl std::fmt::Debug for KiroCredentials {
             .field("machine_id", &fmt_redacted(&self.machine_id))
             .field("email", &self.email)
             .field("subscription_title", &self.subscription_title)
-            .field("proxy_url", &self.proxy_url)
+            .field(
+                "proxy_url",
+                &self
+                    .proxy_url
+                    .as_deref()
+                    .map(crate::http_client::mask_proxy_url),
+            )
             .field("proxy_username", &self.proxy_username)
             .field("proxy_password", &fmt_redacted(&self.proxy_password))
             .field("proxy_auto_assigned", &self.proxy_auto_assigned)
@@ -753,6 +759,9 @@ pub const ALLOWED_EXTERNAL_IDP_SUFFIXES: &[&str] = &[
 /// 要求：可解析、必须 https、host 非 IP 字面量、host 命中 [`ALLOWED_EXTERNAL_IDP_SUFFIXES`]。
 /// OIDC discovery 会额外比对 issuer 与 discovered endpoint 属于同一家族，防止跨 IdP 重定向。
 pub fn external_idp_endpoint_family(raw_url: &str) -> Result<&'static str, String> {
+    if raw_url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("IdP 端点 URL 包含非法控制字符".to_string());
+    }
     let url =
         reqwest::Url::parse(raw_url.trim()).map_err(|e| format!("IdP 端点 URL 无法解析: {}", e))?;
 
@@ -2139,6 +2148,28 @@ mod tests {
         assert!(validate_external_idp_endpoint("https://evil-microsoftonline.com/token").is_err());
         // 裸域（无子域）不应命中 .microsoftonline.com 后缀
         assert!(validate_external_idp_endpoint("https://microsoftonline.com/token").is_err());
+        // 控制字符（CRLF / tab）必须拒绝，不能依赖 WHATWG Url::parse 静默剥离
+        assert!(
+            validate_external_idp_endpoint(
+                "https://login.microsoftonline.com/tenant\r\nX-Inject: 1"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_external_idp_endpoint("https://login.microsoftonline.com/\ttoken").is_err()
+        );
+    }
+
+    #[test]
+    fn test_debug_masks_embedded_proxy_credentials() {
+        let cred = KiroCredentials {
+            proxy_url: Some("http://alice:super-secret@127.0.0.1:7890".to_string()),
+            ..Default::default()
+        };
+        let rendered = format!("{cred:?}");
+        assert!(!rendered.contains("super-secret"));
+        assert!(!rendered.contains("alice"));
+        assert!(rendered.contains("http://***@127.0.0.1:7890"));
     }
 
     #[test]

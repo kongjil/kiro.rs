@@ -468,6 +468,9 @@ pub struct AdminService {
     token_manager: Arc<MultiTokenManager>,
     kiro_provider: Option<Arc<KiroProvider>>,
     balance_cache: Mutex<HashMap<u64, CachedBalance>>,
+    /// 串行化余额缓存序列化与落盘，避免写磁盘时长期占用 `balance_cache` 内存锁阻塞读路径。
+    /// 锁顺序约定：始终先获取 `balance_cache_write_lock`，再短暂获取 `balance_cache` 拍快照并立即释放。
+    balance_cache_write_lock: Mutex<()>,
     quota_exceeded_probe_backoff: Mutex<HashMap<u64, QuotaProbeBackoff>>,
     /// 启用态凭据最近一次成功刷新余额时的 `(累计请求计数, 刷新时刻)`，用于空闲期复用缓存、降低机械轮询。
     enabled_balance_activity: Mutex<HashMap<u64, (u64, std::time::Instant)>>,
@@ -903,6 +906,7 @@ impl AdminService {
             token_manager,
             kiro_provider: None,
             balance_cache: Mutex::new(balance_cache),
+            balance_cache_write_lock: Mutex::new(()),
             quota_exceeded_probe_backoff: Mutex::new(HashMap::new()),
             enabled_balance_activity: Mutex::new(HashMap::new()),
             cache_path,
@@ -3055,25 +3059,30 @@ impl AdminService {
         username: Option<String>,
         password: Option<Option<String>>,
     ) -> Result<(), AdminServiceError> {
-        if let Some(ref u) = url {
-            let normalized = u.to_ascii_lowercase();
-            let valid_prefix = [
-                "http://",
-                "https://",
-                "socks4://",
-                "socks4a://",
-                "socks5://",
-                "socks5h://",
-            ]
-            .iter()
-            .any(|scheme| normalized.starts_with(scheme));
-            if !valid_prefix {
-                return Err(AdminServiceError::InvalidCredential(
-                    "代理 URL 格式无效，需以 http://、https://、socks4://、socks4a://、socks5:// 或 socks5h:// 开头"
-                        .to_string(),
-                ));
+        let url = match url {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                let parsed = reqwest::Url::parse(trimmed).map_err(|_| {
+                    AdminServiceError::InvalidCredential(
+                        "代理 URL 格式无效，需为包含有效主机名的 http://、https://、socks4://、socks4a://、socks5:// 或 socks5h:// 地址"
+                            .to_string(),
+                    )
+                })?;
+                let valid_scheme = matches!(
+                    parsed.scheme(),
+                    "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
+                );
+                let has_host = parsed.host_str().is_some_and(|h| !h.is_empty());
+                if !valid_scheme || !has_host {
+                    return Err(AdminServiceError::InvalidCredential(
+                        "代理 URL 格式无效，需以 http://、https://、socks4://、socks4a://、socks5:// 或 socks5h:// 开头并包含有效主机名"
+                            .to_string(),
+                    ));
+                }
+                Some(trimmed.to_string())
             }
-        }
+            None => None,
+        };
 
         let username_for_save = username.clone().filter(|s| !s.is_empty());
         let current_password = self.token_manager.proxy().and_then(|proxy| proxy.password);
@@ -4588,8 +4597,10 @@ impl AdminService {
 
     /// 作废某个凭据的余额缓存并落盘
     fn invalidate_balance_cache(&self, id: u64) {
-        self.balance_cache.lock().remove(&id);
-        self.save_balance_cache();
+        let removed = self.balance_cache.lock().remove(&id).is_some();
+        if removed {
+            self.save_balance_cache();
+        }
     }
 
     fn save_balance_cache(&self) {
@@ -4598,12 +4609,17 @@ impl AdminService {
             None => return,
         };
 
-        // 持有锁期间完成序列化和写入，防止并发损坏
-        let cache = self.balance_cache.lock();
-        let map: HashMap<String, &CachedBalance> =
-            cache.iter().map(|(k, v)| (k.to_string(), v)).collect();
+        // 先获取写锁串行化磁盘写入，再短暂加内存锁拍快照并立刻释放，避免序列化与落盘阻塞 `/api/admin/credentials` 读路径。
+        let _write_guard = self.balance_cache_write_lock.lock();
+        let snapshot: std::collections::BTreeMap<String, CachedBalance> = {
+            let cache = self.balance_cache.lock();
+            cache
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect()
+        };
 
-        match serde_json::to_string_pretty(&map) {
+        match serde_json::to_string_pretty(&snapshot) {
             Ok(json) => {
                 if let Err(e) = crate::model::config::atomic_write_file(path, json.as_bytes()) {
                     tracing::warn!("保存余额缓存失败: {}", e);
@@ -4731,9 +4747,14 @@ impl AdminService {
 
     /// 设置代理启用/禁用状态
     pub fn set_proxy_enabled(&self, id: u64, enabled: bool) -> Result<(), AdminServiceError> {
-        self.proxy_pool
-            .set_enabled(id, enabled)
-            .map_err(|_| AdminServiceError::NotFound { id })
+        self.proxy_pool.set_enabled(id, enabled).map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("不存在") {
+                AdminServiceError::NotFound { id }
+            } else {
+                AdminServiceError::InternalError(msg)
+            }
+        })
     }
 
     /// 将代理池中的代理分配给指定凭据
@@ -4806,11 +4827,14 @@ impl AdminService {
 
     /// 即时探测单个代理的连通性（供 UI「测试」按钮调用）
     pub async fn check_proxy(&self, id: u64) -> Result<ProxyCheckResponse, AdminServiceError> {
-        let entry = self
-            .proxy_pool
-            .check_one(id)
-            .await
-            .map_err(|_| AdminServiceError::NotFound { id })?;
+        let entry = self.proxy_pool.check_one(id).await.map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("不存在") {
+                AdminServiceError::NotFound { id }
+            } else {
+                AdminServiceError::InternalError(msg)
+            }
+        })?;
         Ok(ProxyCheckResponse {
             id: entry.id,
             health: entry.health,
@@ -4870,7 +4894,12 @@ impl AdminService {
         if let Some(value) = request.quality_url { config.quality_url = value; }
         if let Some(value) = request.auto_assign { config.auto_assign = value; }
         let config = self.proxy_pool.set_quality_config(config).map_err(|error| {
-            AdminServiceError::InternalError(format!("保存代理纯净度配置失败: {}", error))
+            let msg = error.to_string();
+            if msg.contains("ipEchoUrl") || msg.contains("qualityUrl") {
+                AdminServiceError::InvalidCredential(msg)
+            } else {
+                AdminServiceError::InternalError(format!("保存代理纯净度配置失败: {}", msg))
+            }
         })?;
         Ok(ProxyQualityConfigResponse {
             enabled: config.enabled,
@@ -5453,26 +5482,23 @@ impl AdminService {
             proxy_url: req_proxy_url,
             ..Default::default()
         };
-        self.begin_portal_login(req, cred_template, None).await
+        self.begin_portal_login(req, cred_template, None, None).await
     }
 
     async fn begin_portal_login(
         &self,
         req: StartSocialLoginRequest,
         cred_template: KiroCredentials,
+        existing_credential: Option<&KiroCredentials>,
         relogin_target_id: Option<u64>,
     ) -> Result<StartSocialLoginResponse, AdminServiceError> {
         self.cleanup_expired_auth_sessions();
 
-        let req_proxy_url = req
-            .proxy_url
-            .map(|u| u.trim().to_string())
-            .filter(|u| !u.is_empty());
-        let global_proxy = self.token_manager.proxy();
-        let proxy = req_proxy_url
-            .as_deref()
-            .map(ProxyConfig::new)
-            .or(global_proxy);
+        let proxy = resolve_login_proxy(
+            req.proxy_url.as_deref(),
+            existing_credential,
+            self.token_manager.proxy(),
+        );
 
         let auth_endpoint = match req.auth_endpoint.as_deref() {
             Some(raw) => validate_kiro_auth_endpoint(raw)?,
@@ -5994,17 +6020,24 @@ impl AdminService {
 
         let req_proxy_url = req
             .proxy_url
-            .map(|u| u.trim().to_string())
-            .filter(|u| !u.is_empty());
-        // 代理：优先用请求级，否则回退全局
-        let proxy = req_proxy_url
             .as_deref()
-            .map(ProxyConfig::new)
-            .or(self.token_manager.proxy());
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(str::to_string);
+        // 代理：优先用请求级（显式 "direct" 走直连不回退全局），否则回退全局
+        let proxy = resolve_login_proxy(
+            req_proxy_url.as_deref(),
+            None,
+            self.token_manager.proxy(),
+        );
 
         let start_url = req
             .start_url
-            .unwrap_or_else(|| BUILDER_ID_START_URL.to_string());
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(BUILDER_ID_START_URL)
+            .to_string();
 
         // 新建凭据独有的字段，其余由设备授权流程统一填充
         let cred_template = KiroCredentials {
@@ -6253,16 +6286,18 @@ impl AdminService {
     ) -> Result<StartSocialLoginResponse, AdminServiceError> {
         self.cleanup_expired_auth_sessions();
 
-        // 验证目标凭据存在
-        {
-            let snapshot = self.token_manager.snapshot();
-            if !snapshot.entries.iter().any(|e| e.id == target_id) {
-                return Err(AdminServiceError::NotFound { id: target_id });
-            }
-        }
+        let existing_credential = self
+            .token_manager
+            .clone_credential(target_id)
+            .ok_or(AdminServiceError::NotFound { id: target_id })?;
 
-        self.begin_portal_login(req, KiroCredentials::default(), Some(target_id))
-            .await
+        self.begin_portal_login(
+            req,
+            KiroCredentials::default(),
+            Some(&existing_credential),
+            Some(target_id),
+        )
+        .await
     }
 
     /// 发起 IdC 重新登录（更新已有凭据的 Token 而非创建新凭据）
@@ -6278,33 +6313,25 @@ impl AdminService {
             .clone_credential(target_id)
             .ok_or(AdminServiceError::NotFound { id: target_id })?;
 
-        let proxy = req
-            .proxy_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|u| !u.is_empty())
-            .map(ProxyConfig::new)
-            .or_else(|| {
-                existing_credential
-                    .proxy_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case("direct"))
-                    .map(|url| {
-                        let mut cfg = ProxyConfig::new(url);
-                        cfg.username = existing_credential.proxy_username.clone();
-                        cfg.password = existing_credential.proxy_password.clone();
-                        cfg
-                    })
-            })
-            .or_else(|| self.token_manager.proxy());
+        let proxy = resolve_login_proxy(
+            req.proxy_url.as_deref(),
+            Some(&existing_credential),
+            self.token_manager.proxy(),
+        );
 
         // 未指定时沿用原凭据的接入点，避免重新登录悄悄换到 Builder ID
         let start_url = req
             .start_url
             .as_deref()
-            .filter(|value| !value.trim().is_empty())
-            .or(existing_credential.start_url.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                existing_credential
+                    .start_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            })
             .unwrap_or(BUILDER_ID_START_URL)
             .to_string();
         let region = if req.region.trim().is_empty() {
@@ -6327,6 +6354,45 @@ impl AdminService {
         )
         .await
     }
+}
+
+/// 解析登录/重新登录流程实际使用的代理配置。
+///
+/// 优先级：请求级 `req_proxy_url` > 既有凭据 `existing`（含凭据认证信息） > 全局 `global_proxy`。
+/// 当请求级或凭据级显式指定 `"direct"`（不区分大小写）时，直接返回 `None` 走直连，
+/// 绝不回退到全局代理，也不把 `"direct"` 当成代理 URL 传入 HTTP 客户端。
+fn resolve_login_proxy(
+    req_proxy_url: Option<&str>,
+    existing: Option<&KiroCredentials>,
+    global_proxy: Option<ProxyConfig>,
+) -> Option<ProxyConfig> {
+    if let Some(url) = req_proxy_url.map(str::trim).filter(|u| !u.is_empty()) {
+        return if url.eq_ignore_ascii_case("direct") {
+            None
+        } else {
+            Some(ProxyConfig::new(url))
+        };
+    }
+
+    if let Some(cred) = existing {
+        if let Some(url) = cred
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            return if url.eq_ignore_ascii_case("direct") {
+                None
+            } else {
+                let mut cfg = ProxyConfig::new(url);
+                cfg.username = cred.proxy_username.clone();
+                cfg.password = cred.proxy_password.clone();
+                Some(cfg)
+            };
+        }
+    }
+
+    global_proxy
 }
 
 /// `nextResetAt` 是上游 Usage Limits 响应的 Unix 秒时间戳。只有到期后才对
@@ -8096,5 +8162,140 @@ mod cache_metering_config_tests {
             let asc_ids: Vec<u64> = asc.credentials.iter().map(|c| c.id).collect();
             assert_eq!(asc_ids, vec![2, 3, 1], "{field} asc must keep None last");
         }
+    }
+
+    #[test]
+    fn resolve_login_proxy_respects_explicit_direct_without_global_fallback() {
+        let global = Some(ProxyConfig::new("http://global-proxy:8080"));
+        let direct_cred = KiroCredentials {
+            proxy_url: Some("direct".to_string()),
+            ..KiroCredentials::default()
+        };
+        let direct_cred_upper = KiroCredentials {
+            proxy_url: Some("  DIRECT  ".to_string()),
+            ..KiroCredentials::default()
+        };
+        let authed_cred = KiroCredentials {
+            proxy_url: Some("socks5://cred-proxy:1080".to_string()),
+            proxy_username: Some("alice".to_string()),
+            proxy_password: Some("secret".to_string()),
+            ..KiroCredentials::default()
+        };
+        let plain_cred = KiroCredentials::default();
+
+        // 凭据显式 "direct" 且请求未指定：必须直连，不得回退全局代理
+        assert!(resolve_login_proxy(None, Some(&direct_cred), global.clone()).is_none());
+        assert!(resolve_login_proxy(Some("   "), Some(&direct_cred_upper), global.clone()).is_none());
+
+        // 请求显式 "direct"：覆盖凭据代理与全局代理，必须直连
+        assert!(resolve_login_proxy(Some("direct"), Some(&authed_cred), global.clone()).is_none());
+        assert!(resolve_login_proxy(Some(" DIRECT "), None, global.clone()).is_none());
+
+        // 请求指定代理：覆盖凭据 "direct" 与全局代理
+        let req_override =
+            resolve_login_proxy(Some("http://req-proxy:3128"), Some(&direct_cred), global.clone())
+                .expect("request proxy must apply");
+        assert_eq!(req_override.url, "http://req-proxy:3128");
+
+        // 凭据带独立代理与凭据认证信息：完整继承
+        let inherited = resolve_login_proxy(None, Some(&authed_cred), global.clone())
+            .expect("credential proxy must be inherited");
+        assert_eq!(inherited.url, "socks5://cred-proxy:1080");
+        assert_eq!(inherited.username.as_deref(), Some("alice"));
+        assert_eq!(inherited.password.as_deref(), Some("secret"));
+
+        // 凭据未配置代理或首次登录未传代理：回退全局代理
+        let fallback_cred = resolve_login_proxy(None, Some(&plain_cred), global.clone())
+            .expect("global proxy fallback");
+        assert_eq!(fallback_cred.url, "http://global-proxy:8080");
+        let fallback_new =
+            resolve_login_proxy(None, None, global).expect("global proxy fallback for new login");
+        assert_eq!(fallback_new.url, "http://global-proxy:8080");
+        assert!(resolve_login_proxy(None, None, None).is_none());
+    }
+
+    #[test]
+    fn save_balance_cache_persists_decoupled_snapshot_and_invalidate_removes_entry() {
+        let dir = std::env::temp_dir().join(format!("kiro-bal-cache-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cred_path = dir.join("credentials.json");
+        std::fs::write(&cred_path, "[]").unwrap();
+
+        let manager = Arc::new(
+            MultiTokenManager::new(Config::default(), Vec::new(), None, Some(cred_path), true)
+                .unwrap(),
+        );
+        let service = AdminService::new(manager, Vec::new());
+
+        let now_ts = chrono::Utc::now().timestamp() as f64;
+        {
+            let mut cache = service.balance_cache.lock();
+            cache.insert(
+                2,
+                CachedBalance {
+                    cached_at: now_ts,
+                    valid_until: None,
+                    confirmed_quota_exceeded_episode: None,
+                    retired_quota_exceeded_episode: None,
+                    data: BalanceResponse {
+                        id: 2,
+                        subscription_title: Some("KIRO PRO".to_string()),
+                        current_usage: 12.5,
+                        usage_limit: 500.0,
+                        remaining: 487.5,
+                        usage_percentage: 2.5,
+                        next_reset_at: None,
+                        overage_capable: Some(true),
+                        overage_enabled: Some(false),
+                        overage_capability_raw: None,
+                    },
+                },
+            );
+        }
+        service.save_balance_cache();
+
+        let cache_file = dir.join("kiro_balance_cache.json");
+        let loaded: HashMap<String, CachedBalance> =
+            serde_json::from_str(&std::fs::read_to_string(&cache_file).unwrap()).unwrap();
+        assert!(loaded.contains_key("2"));
+        assert_eq!(loaded["2"].data.current_usage, 12.5);
+
+        service.invalidate_balance_cache(2);
+        let reloaded: HashMap<String, CachedBalance> =
+            serde_json::from_str(&std::fs::read_to_string(&cache_file).unwrap()).unwrap();
+        assert!(reloaded.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_global_proxy_and_quality_config_return_bad_request_for_invalid_urls() {
+        let manager = Arc::new(
+            MultiTokenManager::new(Config::default(), Vec::new(), None, None, false).unwrap(),
+        );
+        let service = AdminService::new(manager, Vec::new());
+
+        for bad in ["http://", "socks5://", "ftp://proxy:8080", "not-a-url"] {
+            let err = service
+                .set_global_proxy(Some(bad.to_string()), None, None)
+                .unwrap_err();
+            assert_eq!(
+                err.status_code(),
+                axum::http::StatusCode::BAD_REQUEST,
+                "expected 400 for invalid global proxy `{bad}`"
+            );
+        }
+
+        let err = service
+            .set_proxy_quality_config(SetProxyQualityConfigRequest {
+                ip_echo_url: Some("ftp://invalid.example.com/ip".to_string()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(
+            err.status_code(),
+            axum::http::StatusCode::BAD_REQUEST,
+            "quality URL validation errors must map to 400"
+        );
     }
 }

@@ -318,6 +318,7 @@ impl QuotaAlerts {
                 .save(state)
                 .map_err(AdminServiceError::InternalError)?;
             runtime.channel = channel;
+            runtime.error = None;
             runtime.revision += 1;
         }
         self.rounds.send_modify(|_| {});

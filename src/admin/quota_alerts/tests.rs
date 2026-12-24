@@ -838,3 +838,42 @@ async fn quota_exceeded_account_exits_pool_after_reset_and_other_reasons_stay_ex
     assert_eq!(excluded_overview.enabled_accounts, 0);
     assert_eq!(excluded_overview.quota_exceeded_accounts, 0);
 }
+
+#[tokio::test]
+async fn update_clears_previous_storage_error_after_save_succeeds() {
+    let alerts = create(Path::new(":memory:"));
+    let (url, _received, task) = webhook(json!({"code": 0})).await;
+    {
+        let mut runtime = alerts.runtime.lock();
+        runtime.channel.webhook = url;
+        runtime.store.state.settings = settings();
+    }
+    alerts
+        .runtime
+        .lock()
+        .store
+        .connection
+        .execute_batch("PRAGMA query_only = ON;")
+        .unwrap();
+    let now = chrono::Utc::now().timestamp();
+    assert!(alerts.process_round(&round(now)).await.is_err());
+    assert!(alerts.response().error.is_some());
+
+    // 存储恢复可写后，通过 update 保存配置应一并持久化内存中的去重状态并清除 error 标志
+    alerts
+        .runtime
+        .lock()
+        .store
+        .connection
+        .execute_batch("PRAGMA query_only = OFF;")
+        .unwrap();
+    let updated = alerts
+        .update(UpdateAlertsRequest {
+            settings: settings(),
+            webhook: Some("https://open.feishu.cn/open-apis/bot/v2/hook/test-recovery".into()),
+            signing_secret: None,
+        })
+        .unwrap();
+    assert!(updated.error.is_none());
+    task.abort();
+}

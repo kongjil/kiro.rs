@@ -108,6 +108,13 @@ fn fallback_machine_id(credentials: &KiroCredentials) -> String {
     derived
 }
 
+/// 清理已删除凭据的兜底 machineId 缓存，避免高频增删凭据时进程内静态表无限增长。
+pub(crate) fn clear_fallback_machine_id(credential_id: u64) {
+    if let Some(cache) = FALLBACK_MACHINE_IDS.get() {
+        cache.lock().remove(&Some(credential_id));
+    }
+}
+
 /// SHA256 哈希实现（返回十六进制字符串）
 fn sha256_hex(input: &str) -> String {
     let mut hasher = Sha256::new();
@@ -278,5 +285,21 @@ mod tests {
 
         let result = generate_from_credentials(&credentials, &config);
         assert_eq!(result.len(), 64);
+    }
+
+    #[test]
+    fn test_clear_fallback_machine_id_evicts_entry() {
+        let id = u64::MAX - 99;
+        let mut cred = KiroCredentials::default();
+        cred.id = Some(id);
+        let config = Config::default();
+
+        let first = generate_from_credentials(&cred, &config);
+        assert_eq!(generate_from_credentials(&cred, &config), first);
+
+        clear_fallback_machine_id(id);
+        let second = generate_from_credentials(&cred, &config);
+        assert_ne!(first, second);
+        clear_fallback_machine_id(id);
     }
 }

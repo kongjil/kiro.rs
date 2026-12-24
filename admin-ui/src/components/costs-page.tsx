@@ -6,6 +6,7 @@ import { Input } from '@/components/ui/input'
 import { useConfirm } from '@/components/ui/confirm-dialog'
 import { useUrlState } from '@/hooks/use-url-state'
 import { api } from '@/api/credentials'
+import { parseLocalDateIso } from '@/lib/utils'
 import { isAxiosError } from 'axios'
 
 interface Totals {
@@ -126,15 +127,6 @@ function purchaseId() {
   bytes[8] = (bytes[8] & 63) | 128
   const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-')
-}
-
-function parseLocalDateIso(raw: string, label: string): string {
-  const trimmed = raw.trim()
-  const parsed = new Date(trimmed)
-  if (!trimmed || Number.isNaN(parsed.getTime())) {
-    throw new Error(`${label}格式无效，请重新选择有效日期时间`)
-  }
-  return parsed.toISOString()
 }
 
 function PurchaseForm({ credentialId }: { credentialId: number }) {

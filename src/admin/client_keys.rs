@@ -11,11 +11,20 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
+
+/// 生产环境默认对高频 `record_usage` 采用 2 秒尾部防抖合批落盘；
+/// 测试环境默认立即落盘以保持既有同步/网关持久化测试的即时可读契约，
+/// 同时暴露 `with_usage_flush_interval` / `set_usage_flush_interval` 供显式配置与单测验证。
+#[cfg(not(test))]
+const DEFAULT_USAGE_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const DEFAULT_USAGE_FLUSH_INTERVAL: Duration = Duration::ZERO;
 
 use super::usage_stats::UsageRecord;
 use crate::anthropic::billing::{
@@ -324,28 +333,218 @@ pub enum KeyAuth {
     NotFound,
 }
 
+/// 创建客户端 Key 时的完整可选属性（用于单次加锁与单次原子落盘）。
+#[derive(Debug, Default)]
+pub struct CreateClientKeyOptions<'a> {
+    pub billing_mode: BillingMode,
+    pub max_calls: Option<u64>,
+    pub max_credits: Option<f64>,
+    pub billing_policy: Option<&'a BillingPolicy>,
+    pub sell_multiplier: Option<f64>,
+    pub hide_credit_fields: Option<bool>,
+    pub identity_shield: Option<bool>,
+}
+
+/// 更新客户端 Key 时的完整可选补丁（用于单次加锁与单次原子落盘）。
+#[derive(Debug, Default)]
+pub struct UpdateClientKeyPatch<'a> {
+    pub name: Option<String>,
+    pub description: Option<Option<String>>,
+    pub group: Option<Option<String>>,
+    pub billing: Option<(BillingMode, Option<u64>)>,
+    pub billing_policy: Option<&'a BillingPolicy>,
+    pub sell_multiplier: Option<Option<f64>>,
+    pub hide_credit_fields: Option<bool>,
+    pub identity_shield: Option<Option<bool>>,
+}
+
 /// `by_key` 仅用于判重；鉴权扫描 `entries` 并做常量时间比较。
 pub struct ClientKeyManager {
+    store: Arc<ClientKeyStore>,
+}
+
+struct ClientKeyStore {
     inner: RwLock<Inner>,
+    /// 串行化 JSON 序列化与原子落盘，避免写磁盘期间长期占用 `inner` 锁阻塞鉴权与读路径。
+    /// 锁顺序约定：始终先获取 `write_lock`，再短暂获取 `persist_state` 或 `inner.read()`。
+    write_lock: Mutex<()>,
+    persist_state: Mutex<PersistState>,
     path: Option<PathBuf>,
+}
+
+struct PersistState {
+    flushed_version: u64,
+    flush_scheduled: bool,
+    usage_flush_interval: Duration,
 }
 
 struct Inner {
     entries: HashMap<u64, ClientKey>,
     by_key: HashMap<String, u64>,
     next_id: u64,
+    version: u64,
+}
+
+impl Drop for ClientKeyManager {
+    fn drop(&mut self) {
+        self.store.flush_pending();
+    }
+}
+
+impl ClientKeyStore {
+    fn new(inner: Inner, path: Option<PathBuf>) -> Self {
+        Self {
+            inner: RwLock::new(inner),
+            write_lock: Mutex::new(()),
+            persist_state: Mutex::new(PersistState {
+                flushed_version: 0,
+                flush_scheduled: false,
+                usage_flush_interval: DEFAULT_USAGE_FLUSH_INTERVAL,
+            }),
+            path,
+        }
+    }
+
+    /// 同步将尚未落盘的最新内存快照写入磁盘；仅在短暂读锁内拍快照，序列化与磁盘 I/O 完全脱离 `inner` 锁。
+    fn flush_pending(&self) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        let _write_guard = self.write_lock.lock();
+        let flushed_version = self.persist_state.lock().flushed_version;
+        let snapshot = {
+            let inner = self.inner.read();
+            if inner.version <= flushed_version {
+                return;
+            }
+            let mut list: Vec<ClientKey> = inner.entries.values().cloned().collect();
+            list.sort_by_key(|k| k.id);
+            (inner.version, list)
+        };
+        self.write_snapshot(path, snapshot.0, &snapshot.1);
+    }
+
+    /// 尾部防抖定时器触发时的落盘入口：先清除 `flush_scheduled` 再拍快照，确保并发新写入不会漏刷。
+    fn flush_from_timer(&self) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        let _write_guard = self.write_lock.lock();
+        let flushed_version = {
+            let mut state = self.persist_state.lock();
+            state.flush_scheduled = false;
+            state.flushed_version
+        };
+        let snapshot = {
+            let inner = self.inner.read();
+            if inner.version <= flushed_version {
+                return;
+            }
+            let mut list: Vec<ClientKey> = inner.entries.values().cloned().collect();
+            list.sort_by_key(|k| k.id);
+            (inner.version, list)
+        };
+        self.write_snapshot(path, snapshot.0, &snapshot.1);
+    }
+
+    fn write_snapshot(&self, path: &Path, version: u64, list: &[ClientKey]) {
+        match serde_json::to_string_pretty(list) {
+            Ok(json) => {
+                if let Err(e) = crate::model::config::atomic_write_file(path, json.as_bytes()) {
+                    tracing::warn!("写入客户端 Key 文件失败: {}", e);
+                } else {
+                    let mut state = self.persist_state.lock();
+                    if version > state.flushed_version {
+                        state.flushed_version = version;
+                    }
+                }
+            }
+            Err(e) => tracing::warn!("序列化客户端 Key 失败: {}", e),
+        }
+    }
+
+    fn schedule_usage_flush(self: &Arc<Self>, target_version: u64) {
+        if self.path.is_none() {
+            return;
+        }
+        let interval = {
+            let state = self.persist_state.lock();
+            if state.flushed_version >= target_version {
+                return;
+            }
+            if !state.usage_flush_interval.is_zero() && state.flush_scheduled {
+                return;
+            }
+            state.usage_flush_interval
+        };
+        if interval.is_zero() {
+            self.flush_pending();
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let should_spawn = {
+                let mut state = self.persist_state.lock();
+                if state.flushed_version >= target_version || state.flush_scheduled {
+                    false
+                } else {
+                    state.flush_scheduled = true;
+                    true
+                }
+            };
+            if should_spawn {
+                let weak = Arc::downgrade(self);
+                handle.spawn(async move {
+                    tokio::time::sleep(interval).await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Some(store) = weak.upgrade() {
+                            store.flush_from_timer();
+                        }
+                    })
+                    .await;
+                });
+            }
+        } else {
+            // 非 tokio 上下文（如同步单元测试或工具脚本）退回立即解耦落盘，避免丢失数据
+            self.flush_pending();
+        }
+    }
 }
 
 impl ClientKeyManager {
     pub fn new() -> Self {
         Self {
-            inner: RwLock::new(Inner {
-                entries: HashMap::new(),
-                by_key: HashMap::new(),
-                next_id: 1,
-            }),
-            path: None,
+            store: Arc::new(ClientKeyStore::new(
+                Inner {
+                    entries: HashMap::new(),
+                    by_key: HashMap::new(),
+                    next_id: 1,
+                    version: 0,
+                },
+                None,
+            )),
         }
+    }
+
+    /// 配置高频用量写入的尾部防抖合并间隔（`Duration::ZERO` 表示每次解耦立即落盘）。
+    #[allow(dead_code)]
+    pub fn with_usage_flush_interval(self, interval: Duration) -> Self {
+        self.set_usage_flush_interval(interval);
+        self
+    }
+
+    /// 运行时调整高频用量写入的防抖落盘间隔；切为 `Duration::ZERO` 时立即刷盘一次。
+    #[allow(dead_code)]
+    pub fn set_usage_flush_interval(&self, interval: Duration) {
+        self.store.persist_state.lock().usage_flush_interval = interval;
+        if interval.is_zero() {
+            self.store.flush_pending();
+        }
+    }
+
+    /// 显式将内存中尚未落盘的用量与元数据变更同步刷盘（适合优雅停机前调用）。
+    #[allow(dead_code)]
+    pub fn flush_pending_usage(&self) {
+        self.store.flush_pending();
     }
 
     /// 从文件加载（不存在时返回空管理器）
@@ -383,41 +582,28 @@ impl ClientKeyManager {
         }
 
         Ok(Self {
-            inner: RwLock::new(Inner {
-                entries: by_id,
-                by_key,
-                next_id: max_id + 1,
-            }),
-            path: Some(path),
+            store: Arc::new(ClientKeyStore::new(
+                Inner {
+                    entries: by_id,
+                    by_key,
+                    next_id: max_id + 1,
+                    version: 0,
+                },
+                Some(path),
+            )),
         })
-    }
-
-    fn save_locked(&self, inner: &Inner) {
-        let path = match &self.path {
-            Some(p) => p,
-            None => return,
-        };
-        let mut list: Vec<&ClientKey> = inner.entries.values().collect();
-        list.sort_by_key(|k| k.id);
-        match serde_json::to_string_pretty(&list) {
-            Ok(json) => {
-                if let Err(e) = crate::model::config::atomic_write_file(path, json.as_bytes()) {
-                    tracing::warn!("写入客户端 Key 文件失败: {}", e);
-                }
-            }
-            Err(e) => tracing::warn!("序列化客户端 Key 失败: {}", e),
-        }
     }
 
     /// 列表（按 id 升序）
     pub fn list(&self) -> Vec<ClientKey> {
-        let inner = self.inner.read();
+        let inner = self.store.inner.read();
         let mut list: Vec<ClientKey> = inner.entries.values().cloned().collect();
         list.sort_by_key(|k| k.id);
         list
     }
 
     /// 生成并保存新 Key。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn create(
         &self,
         name: String,
@@ -427,7 +613,86 @@ impl ClientKeyManager {
         self.create_with_key(name, description, group, generate_client_key())
     }
 
+    /// 创建并一次性应用全部可选配置（单次加锁、单次原子落盘）。
+    pub fn create_configured(
+        &self,
+        name: String,
+        description: Option<String>,
+        group: Option<String>,
+        options: CreateClientKeyOptions<'_>,
+    ) -> ClientKey {
+        let plaintext = generate_client_key();
+        let (entry, changed) = {
+            let mut inner = self.store.inner.write();
+            if let Some(&id) = inner.by_key.get(&plaintext) {
+                (
+                    inner
+                        .entries
+                        .get(&id)
+                        .cloned()
+                        .expect("by_key 与 entries 应一致"),
+                    false,
+                )
+            } else {
+                let id = inner.next_id;
+                inner.next_id += 1;
+                let mut entry = ClientKey {
+                    id,
+                    key: plaintext.clone(),
+                    name,
+                    description,
+                    disabled: false,
+                    created_at: Utc::now().to_rfc3339(),
+                    last_used_at: None,
+                    total_calls: 0,
+                    total_successful_calls: 0,
+                    billing_mode: options.billing_mode,
+                    max_calls: options.max_calls,
+                    total_input_tokens: 0,
+                    total_output_tokens: 0,
+                    total_cache_creation_tokens: 0,
+                    total_cache_read_tokens: 0,
+                    total_credits: 0.0,
+                    max_credits: options
+                        .max_credits
+                        .filter(|v| v.is_finite() && *v >= 0.0),
+                    group: group.filter(|g| !g.trim().is_empty()),
+                    policy_mode: None,
+                    cache_ratio: None,
+                    input_multiplier: None,
+                    cache_creation_multiplier: None,
+                    cache_read_multiplier: None,
+                    target_effective_hit_rate: None,
+                    creation_share: None,
+                    input_scale: None,
+                    output_scale: None,
+                    sell_multiplier: options
+                        .sell_multiplier
+                        .map(normalize_sell_multiplier)
+                        .unwrap_or(1.0),
+                    hide_credit_fields: options.hide_credit_fields.unwrap_or(false),
+                    identity_shield: options.identity_shield,
+                    is_system: false,
+                };
+                if let Some(policy) = options.billing_policy
+                    && policy.validate().is_ok()
+                {
+                    entry.store_billing_policy(policy);
+                }
+                inner.by_key.insert(plaintext, id);
+                inner.entries.insert(id, entry.clone());
+                inner.version = inner.version.wrapping_add(1);
+                (entry, true)
+            }
+        };
+        if changed {
+            self.store.flush_pending();
+        }
+        entry
+    }
+
     /// 使用指定明文创建 Key；明文已存在时返回原条目。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn create_with_key(
         &self,
         name: String,
@@ -435,73 +700,22 @@ impl ClientKeyManager {
         group: Option<String>,
         plaintext: String,
     ) -> ClientKey {
-        let mut inner = self.inner.write();
-        if let Some(&id) = inner.by_key.get(&plaintext) {
-            return inner.entries.get(&id).cloned().expect("by_key 与 entries 应一致");
-        }
-        let id = inner.next_id;
-        inner.next_id += 1;
-        let entry = ClientKey {
-            id,
-            key: plaintext.clone(),
-            name,
-            description,
-            disabled: false,
-            created_at: Utc::now().to_rfc3339(),
-            last_used_at: None,
-            total_calls: 0,
-            total_successful_calls: 0,
-            billing_mode: BillingMode::default(),
-            max_calls: None,
-            total_input_tokens: 0,
-            total_output_tokens: 0,
-            total_cache_creation_tokens: 0,
-            total_cache_read_tokens: 0,
-            total_credits: 0.0,
-            max_credits: None,
-            group: group.filter(|g| !g.trim().is_empty()),
-            policy_mode: None,
-            cache_ratio: None,
-            input_multiplier: None,
-            cache_creation_multiplier: None,
-            cache_read_multiplier: None,
-            target_effective_hit_rate: None,
-            creation_share: None,
-            input_scale: None,
-            output_scale: None,
-            sell_multiplier: 1.0,
-            hide_credit_fields: false,
-            identity_shield: None,
-            is_system: false,
-        };
-        inner.by_key.insert(plaintext, id);
-        inner.entries.insert(id, entry.clone());
-        self.save_locked(&inner);
-        entry
-    }
-
-    /// 将 `config.apiKey` 同步为唯一的 `id=0` 系统 Key。配置值变化时保留元数据与统计、
-    /// 重新启用新值，并删除与新旧明文冲突的非系统条目，使旧值立即失效。
-    pub fn sync_system_key(&self, name: String, description: Option<String>, plaintext: String) {
-        let mut inner = self.inner.write();
-        let previous_key = inner.entries.get(&0).map(|entry| entry.key.clone());
-        let mut changed = false;
-
-        if let Some(entry) = inner.entries.get_mut(&0) {
-            if entry.key != plaintext {
-                entry.key = plaintext.clone();
-                entry.disabled = false;
-                changed = true;
-            }
-            if !entry.is_system {
-                entry.is_system = true;
-                changed = true;
-            }
-        } else {
-            inner.entries.insert(
-                0,
-                ClientKey {
-                    id: 0,
+        let (entry, changed) = {
+            let mut inner = self.store.inner.write();
+            if let Some(&id) = inner.by_key.get(&plaintext) {
+                (
+                    inner
+                        .entries
+                        .get(&id)
+                        .cloned()
+                        .expect("by_key 与 entries 应一致"),
+                    false,
+                )
+            } else {
+                let id = inner.next_id;
+                inner.next_id += 1;
+                let entry = ClientKey {
+                    id,
                     key: plaintext.clone(),
                     name,
                     description,
@@ -518,7 +732,7 @@ impl ClientKeyManager {
                     total_cache_read_tokens: 0,
                     total_credits: 0.0,
                     max_credits: None,
-                    group: None,
+                    group: group.filter(|g| !g.trim().is_empty()),
                     policy_mode: None,
                     cache_ratio: None,
                     input_multiplier: None,
@@ -531,77 +745,155 @@ impl ClientKeyManager {
                     sell_multiplier: 1.0,
                     hide_credit_fields: false,
                     identity_shield: None,
-                    is_system: true,
-                },
-            );
-            changed = true;
+                    is_system: false,
+                };
+                inner.by_key.insert(plaintext, id);
+                inner.entries.insert(id, entry.clone());
+                inner.version = inner.version.wrapping_add(1);
+                (entry, true)
+            }
+        };
+        if changed {
+            self.store.flush_pending();
         }
+        entry
+    }
 
-        let entries_before = inner.entries.len();
-        inner.entries.retain(|id, entry| {
-            *id == 0
-                || (entry.key != plaintext
-                    && previous_key
-                        .as_deref()
-                        .map(|old_key| entry.key != old_key)
-                        .unwrap_or(true))
-        });
-        changed |= inner.entries.len() != entries_before;
+    /// 将 `config.apiKey` 同步为唯一的 `id=0` 系统 Key。配置值变化时保留元数据与统计、
+    /// 重新启用新值，并删除与新旧明文冲突的非系统条目，使旧值立即失效。
+    pub fn sync_system_key(&self, name: String, description: Option<String>, plaintext: String) {
+        let changed = {
+            let mut inner = self.store.inner.write();
+            let previous_key = inner.entries.get(&0).map(|entry| entry.key.clone());
+            let mut changed = false;
 
-        for (id, entry) in inner.entries.iter_mut() {
-            if *id != 0 && entry.is_system {
-                entry.is_system = false;
+            if let Some(entry) = inner.entries.get_mut(&0) {
+                if entry.key != plaintext {
+                    entry.key = plaintext.clone();
+                    entry.disabled = false;
+                    changed = true;
+                }
+                if !entry.is_system {
+                    entry.is_system = true;
+                    changed = true;
+                }
+            } else {
+                inner.entries.insert(
+                    0,
+                    ClientKey {
+                        id: 0,
+                        key: plaintext.clone(),
+                        name,
+                        description,
+                        disabled: false,
+                        created_at: Utc::now().to_rfc3339(),
+                        last_used_at: None,
+                        total_calls: 0,
+                        total_successful_calls: 0,
+                        billing_mode: BillingMode::default(),
+                        max_calls: None,
+                        total_input_tokens: 0,
+                        total_output_tokens: 0,
+                        total_cache_creation_tokens: 0,
+                        total_cache_read_tokens: 0,
+                        total_credits: 0.0,
+                        max_credits: None,
+                        group: None,
+                        policy_mode: None,
+                        cache_ratio: None,
+                        input_multiplier: None,
+                        cache_creation_multiplier: None,
+                        cache_read_multiplier: None,
+                        target_effective_hit_rate: None,
+                        creation_share: None,
+                        input_scale: None,
+                        output_scale: None,
+                        sell_multiplier: 1.0,
+                        hide_credit_fields: false,
+                        identity_shield: None,
+                        is_system: true,
+                    },
+                );
                 changed = true;
             }
-        }
 
-        let by_key: HashMap<String, u64> = inner
-            .entries
-            .iter()
-            .map(|(id, entry)| (entry.key.clone(), *id))
-            .collect();
-        changed |= inner.by_key != by_key;
-        inner.by_key = by_key;
+            let entries_before = inner.entries.len();
+            inner.entries.retain(|id, entry| {
+                *id == 0
+                    || (entry.key != plaintext
+                        && previous_key
+                            .as_deref()
+                            .map(|old_key| entry.key != old_key)
+                            .unwrap_or(true))
+            });
+            changed |= inner.entries.len() != entries_before;
 
+            for (id, entry) in inner.entries.iter_mut() {
+                if *id != 0 && entry.is_system {
+                    entry.is_system = false;
+                    changed = true;
+                }
+            }
+
+            let by_key: HashMap<String, u64> = inner
+                .entries
+                .iter()
+                .map(|(id, entry)| (entry.key.clone(), *id))
+                .collect();
+            changed |= inner.by_key != by_key;
+            inner.by_key = by_key;
+
+            if changed {
+                inner.version = inner.version.wrapping_add(1);
+            }
+            changed
+        };
         if changed {
-            self.save_locked(&inner);
+            self.store.flush_pending();
         }
     }
 
     pub fn delete(&self, id: u64) -> bool {
-        let mut inner = self.inner.write();
-        // 系统 Key 拒绝删除
-        if inner.entries.get(&id).map(|e| e.is_system).unwrap_or(false) {
-            return false;
-        }
-        let removed = match inner.entries.remove(&id) {
-            Some(e) => {
-                inner.by_key.remove(&e.key);
-                true
+        let removed = {
+            let mut inner = self.store.inner.write();
+            // 系统 Key 拒绝删除
+            if inner.entries.get(&id).map(|e| e.is_system).unwrap_or(false) {
+                return false;
             }
-            None => false,
+            match inner.entries.remove(&id) {
+                Some(e) => {
+                    inner.by_key.remove(&e.key);
+                    inner.version = inner.version.wrapping_add(1);
+                    true
+                }
+                None => false,
+            }
         };
         if removed {
-            self.save_locked(&inner);
+            self.store.flush_pending();
         }
         removed
     }
 
     pub fn set_disabled(&self, id: u64, disabled: bool) -> bool {
-        let mut inner = self.inner.write();
-        let updated = match inner.entries.get_mut(&id) {
-            Some(e) => {
-                e.disabled = disabled;
-                true
+        let updated = {
+            let mut inner = self.store.inner.write();
+            match inner.entries.get_mut(&id) {
+                Some(e) => {
+                    e.disabled = disabled;
+                    inner.version = inner.version.wrapping_add(1);
+                    true
+                }
+                None => false,
             }
-            None => false,
         };
         if updated {
-            self.save_locked(&inner);
+            self.store.flush_pending();
         }
         updated
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn update_meta(
         &self,
         id: u64,
@@ -610,41 +902,87 @@ impl ClientKeyManager {
         group: Option<Option<String>>,
         billing: Option<(BillingMode, Option<u64>)>,
     ) -> bool {
-        let mut inner = self.inner.write();
-        let updated = match inner.entries.get_mut(&id) {
-            Some(e) => {
-                if let Some(n) = name {
-                    e.name = n;
+        self.update_configured(
+            id,
+            UpdateClientKeyPatch {
+                name,
+                description,
+                group,
+                billing,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// 一次性更新客户端 Key 的元数据与计费/开关字段（单次加锁、单次原子落盘）。
+    pub fn update_configured(&self, id: u64, patch: UpdateClientKeyPatch<'_>) -> bool {
+        if let Some(policy) = patch.billing_policy
+            && policy.validate().is_err()
+        {
+            return false;
+        }
+        if let Some(Some(v)) = patch.sell_multiplier
+            && (!v.is_finite() || v < 0.0)
+        {
+            return false;
+        }
+        let updated = {
+            let mut inner = self.store.inner.write();
+            match inner.entries.get_mut(&id) {
+                Some(e) => {
+                    if let Some(n) = patch.name {
+                        e.name = n;
+                    }
+                    if let Some(d) = patch.description {
+                        e.description = d;
+                    }
+                    if let Some(g) = patch.group {
+                        e.group = g.filter(|s| !s.trim().is_empty());
+                    }
+                    if let Some((mode, max_calls)) = patch.billing {
+                        e.billing_mode = mode;
+                        e.max_calls = max_calls;
+                    }
+                    if let Some(policy) = patch.billing_policy {
+                        e.store_billing_policy(policy);
+                    }
+                    if let Some(sell_multiplier) = patch.sell_multiplier {
+                        e.sell_multiplier = sell_multiplier.unwrap_or(1.0);
+                    }
+                    if let Some(hide) = patch.hide_credit_fields {
+                        e.hide_credit_fields = hide;
+                    }
+                    if let Some(identity_shield) = patch.identity_shield {
+                        e.identity_shield = identity_shield;
+                    }
+                    inner.version = inner.version.wrapping_add(1);
+                    true
                 }
-                if let Some(d) = description {
-                    e.description = d;
-                }
-                if let Some(g) = group {
-                    e.group = g.filter(|s| !s.trim().is_empty());
-                }
-                if let Some((mode, max_calls)) = billing {
-                    e.billing_mode = mode;
-                    e.max_calls = max_calls;
-                }
-                true
+                None => false,
             }
-            None => false,
         };
         if updated {
-            self.save_locked(&inner);
+            self.store.flush_pending();
         }
         updated
     }
 
     /// 返回指定 Key 绑定的分组名（None 表示未绑定或 Key 不存在）
     pub fn group_of(&self, id: u64) -> Option<String> {
-        let legacy = self.inner.read().entries.get(&id).and_then(|e| e.group.clone());
+        let legacy = self
+            .store
+            .inner
+            .read()
+            .entries
+            .get(&id)
+            .and_then(|e| e.group.clone());
         Some(normalize_group_scope(None, legacy))
     }
 
     /// 返回该 Key 的下游计费策略；Key 不存在时为原始模式。
     pub fn billing_policy_of(&self, id: u64) -> BillingPolicy {
-        self.inner
+        self.store
+            .inner
             .read()
             .entries
             .get(&id)
@@ -653,7 +991,8 @@ impl ClientKeyManager {
     }
 
     pub fn sell_multiplier_of(&self, id: u64) -> f64 {
-        self.inner
+        self.store
+            .inner
             .read()
             .entries
             .get(&id)
@@ -662,7 +1001,8 @@ impl ClientKeyManager {
     }
 
     pub fn hide_credit_fields_of(&self, id: u64) -> bool {
-        self.inner
+        self.store
+            .inner
             .read()
             .entries
             .get(&id)
@@ -670,51 +1010,46 @@ impl ClientKeyManager {
             .unwrap_or(false)
     }
 
+    #[allow(dead_code)]
     pub fn set_hide_credit_fields(&self, id: u64, hide: bool) -> bool {
-        let mut inner = self.inner.write();
-        let updated = match inner.entries.get_mut(&id) {
-            Some(entry) => {
-                entry.hide_credit_fields = hide;
-                true
-            }
-            None => false,
-        };
-        if updated {
-            self.save_locked(&inner);
-        }
-        updated
+        self.update_configured(
+            id,
+            UpdateClientKeyPatch {
+                hide_credit_fields: Some(hide),
+                ..Default::default()
+            },
+        )
     }
 
     pub fn identity_shield_of(&self, id: u64) -> Option<bool> {
-        self.inner
+        self.store
+            .inner
             .read()
             .entries
             .get(&id)
             .and_then(|entry| entry.identity_shield)
     }
 
+    #[allow(dead_code)]
     pub fn set_identity_shield(&self, id: u64, identity_shield: Option<bool>) -> bool {
-        let mut inner = self.inner.write();
-        let updated = match inner.entries.get_mut(&id) {
-            Some(entry) => {
-                entry.identity_shield = identity_shield;
-                true
-            }
-            None => false,
-        };
-        if updated {
-            self.save_locked(&inner);
-        }
-        updated
+        self.update_configured(
+            id,
+            UpdateClientKeyPatch {
+                identity_shield: Some(identity_shield),
+                ..Default::default()
+            },
+        )
     }
 
     /// 列出所有当前被引用的分组名（仅去重，不带计数）。
     pub fn used_group_names(&self) -> Vec<String> {
-        let inner = self.inner.read();
+        let inner = self.store.inner.read();
         let mut set: std::collections::HashSet<String> = std::collections::HashSet::new();
         for e in inner.entries.values() {
             if let Some(g) = &e.group {
-                for group in split_group_scope(Some(g)) { set.insert(group); }
+                for group in split_group_scope(Some(g)) {
+                    set.insert(group);
+                }
             }
         }
         let mut list: Vec<String> = set.into_iter().collect();
@@ -724,7 +1059,8 @@ impl ClientKeyManager {
 
     /// 统计指定分组被多少把 Key 绑定（用于分组管理页 / 删除前提示）。
     pub fn count_with_group(&self, group: &str) -> usize {
-        self.inner
+        self.store
+            .inner
             .read()
             .entries
             .values()
@@ -734,7 +1070,8 @@ impl ClientKeyManager {
 
     /// 指定 id 的 Key 是否为系统 Key（不存在也返回 false）。
     pub fn is_system(&self, id: u64) -> bool {
-        self.inner
+        self.store
+            .inner
             .read()
             .entries
             .get(&id)
@@ -742,26 +1079,30 @@ impl ClientKeyManager {
             .unwrap_or(false)
     }
 
-    /// 把所有引用 `old` 的 Key 的 group 字段改为 `new`（分组改名级联用）。
+    /// 把所有引用 `old` 的 Key 的 group 字段改为 `new`（分组改名级联用，自动去重）。
     /// 返回受影响的 Key 数。
     pub fn rename_group(&self, old: &str, new: &str) -> usize {
-        let mut inner = self.inner.write();
-        let mut affected = 0usize;
-        for entry in inner.entries.values_mut() {
-            let groups = split_group_scope(entry.group.as_deref());
-            if groups.iter().any(|g| g == old) {
-                entry.group = Some(
-                    groups
+        let affected = {
+            let mut inner = self.store.inner.write();
+            let mut affected = 0usize;
+            for entry in inner.entries.values_mut() {
+                let groups = split_group_scope(entry.group.as_deref());
+                if groups.iter().any(|g| g == old) {
+                    let renamed: Vec<String> = groups
                         .into_iter()
                         .map(|g| if g == old { new.to_string() } else { g })
-                        .collect::<Vec<_>>()
-                        .join("|"),
-                );
-                affected += 1;
+                        .collect();
+                    entry.group = Some(normalize_group_scope(Some(renamed), None));
+                    affected += 1;
+                }
             }
-        }
+            if affected > 0 {
+                inner.version = inner.version.wrapping_add(1);
+            }
+            affected
+        };
         if affected > 0 {
-            self.save_locked(&inner);
+            self.store.flush_pending();
         }
         affected
     }
@@ -769,18 +1110,24 @@ impl ClientKeyManager {
     /// 把所有引用 `name` 的 Key 的 group 字段清空（强删分组级联用）。
     /// 返回受影响的 Key 数。
     pub fn clear_group(&self, name: &str) -> usize {
-        let mut inner = self.inner.write();
-        let mut affected = 0usize;
-        for entry in inner.entries.values_mut() {
-            let groups = split_group_scope(entry.group.as_deref());
-            if groups.iter().any(|g| g == name) {
-                let kept: Vec<String> = groups.into_iter().filter(|g| g != name).collect();
-                entry.group = Some(if kept.is_empty() { "default".to_string() } else { kept.join("|") });
-                affected += 1;
+        let affected = {
+            let mut inner = self.store.inner.write();
+            let mut affected = 0usize;
+            for entry in inner.entries.values_mut() {
+                let groups = split_group_scope(entry.group.as_deref());
+                if groups.iter().any(|g| g == name) {
+                    let kept: Vec<String> = groups.into_iter().filter(|g| g != name).collect();
+                    entry.group = Some(normalize_group_scope(Some(kept), None));
+                    affected += 1;
+                }
             }
-        }
+            if affected > 0 {
+                inner.version = inner.version.wrapping_add(1);
+            }
+            affected
+        };
         if affected > 0 {
-            self.save_locked(&inner);
+            self.store.flush_pending();
         }
         affected
     }
@@ -789,35 +1136,42 @@ impl ClientKeyManager {
     /// 系统 Key 的调用方必须同步 `config.apiKey`，否则重启时配置值会覆盖轮换结果。
     pub fn rotate(&self, id: u64) -> Option<ClientKey> {
         let new_key = generate_client_key();
-        let mut inner = self.inner.write();
-        let old_key = inner.entries.get(&id).map(|e| e.key.clone())?;
-        inner.by_key.remove(&old_key);
-        let entry = inner.entries.get_mut(&id)?;
-        entry.key = new_key.clone();
-        let snapshot = entry.clone();
-        inner.by_key.insert(new_key, id);
-        self.save_locked(&inner);
+        let snapshot = {
+            let mut inner = self.store.inner.write();
+            let old_key = inner.entries.get(&id).map(|e| e.key.clone())?;
+            inner.by_key.remove(&old_key);
+            let entry = inner.entries.get_mut(&id)?;
+            entry.key = new_key.clone();
+            let snapshot = entry.clone();
+            inner.by_key.insert(new_key, id);
+            inner.version = inner.version.wrapping_add(1);
+            snapshot
+        };
+        self.store.flush_pending();
         Some(snapshot)
     }
 
     /// 重置计数（保留 Key 与名称）
     pub fn reset_stats(&self, id: u64) -> bool {
-        let mut inner = self.inner.write();
-        let updated = match inner.entries.get_mut(&id) {
-            Some(e) => {
-                e.total_calls = 0;
-                e.total_successful_calls = 0;
-                e.total_input_tokens = 0;
-                e.total_output_tokens = 0;
-                e.total_cache_creation_tokens = 0;
-                e.total_cache_read_tokens = 0;
-                e.total_credits = 0.0;
-                true
+        let updated = {
+            let mut inner = self.store.inner.write();
+            match inner.entries.get_mut(&id) {
+                Some(e) => {
+                    e.total_calls = 0;
+                    e.total_successful_calls = 0;
+                    e.total_input_tokens = 0;
+                    e.total_output_tokens = 0;
+                    e.total_cache_creation_tokens = 0;
+                    e.total_cache_read_tokens = 0;
+                    e.total_credits = 0.0;
+                    inner.version = inner.version.wrapping_add(1);
+                    true
+                }
+                None => false,
             }
-            None => false,
         };
         if updated {
-            self.save_locked(&inner);
+            self.store.flush_pending();
         }
         updated
     }
@@ -837,7 +1191,7 @@ impl ClientKeyManager {
     /// 常量时间匹配所有启用 Key；命中后按计费模式检查积分或有效调用上限，
     /// 否则累加调用次数并返回 [`KeyAuth::Ok`]。
     pub fn verify_and_touch_ex(&self, presented: &str) -> KeyAuth {
-        let mut inner = self.inner.write();
+        let mut inner = self.store.inner.write();
         let mut hit_id: Option<u64> = None;
         for (id, ck) in inner.entries.iter() {
             if ck.disabled {
@@ -895,94 +1249,109 @@ impl ClientKeyManager {
                 return false;
             }
         }
-        let mut inner = self.inner.write();
-        let updated = match inner.entries.get_mut(&id) {
-            Some(e) => {
-                e.max_credits = max_credits;
-                true
+        let updated = {
+            let mut inner = self.store.inner.write();
+            match inner.entries.get_mut(&id) {
+                Some(e) => {
+                    e.max_credits = max_credits;
+                    inner.version = inner.version.wrapping_add(1);
+                    true
+                }
+                None => false,
             }
-            None => false,
         };
         if updated {
-            self.save_locked(&inner);
+            self.store.flush_pending();
         }
         updated
     }
 
     /// 设置 Key 的计费策略。策略非法（见 [`BillingPolicy::validate`]）或 Key 不存在时返回 `false`。
+    #[allow(dead_code)]
     pub fn set_billing_policy(&self, id: u64, policy: &BillingPolicy) -> bool {
-        if policy.validate().is_err() {
-            return false;
-        }
-        let mut inner = self.inner.write();
-        let updated = match inner.entries.get_mut(&id) {
-            Some(entry) => {
-                entry.store_billing_policy(policy);
-                true
-            }
-            None => false,
-        };
-        if updated {
-            self.save_locked(&inner);
-        }
-        updated
+        self.update_configured(
+            id,
+            UpdateClientKeyPatch {
+                billing_policy: Some(policy),
+                ..Default::default()
+            },
+        )
     }
 
     /// 设置卖出倍率（只用于内部销售统计）；`None` 恢复为 1。
+    #[allow(dead_code)]
     pub fn set_sell_multiplier(&self, id: u64, sell_multiplier: Option<f64>) -> bool {
-        let value = sell_multiplier.unwrap_or(1.0);
-        if !value.is_finite() || value < 0.0 {
-            return false;
-        }
-        let mut inner = self.inner.write();
-        let updated = match inner.entries.get_mut(&id) {
-            Some(entry) => {
-                entry.sell_multiplier = value;
-                true
-            }
-            None => false,
-        };
-        if updated {
-            self.save_locked(&inner);
-        }
-        updated
+        self.update_configured(
+            id,
+            UpdateClientKeyPatch {
+                sell_multiplier: Some(sell_multiplier),
+                ..Default::default()
+            },
+        )
     }
 
     /// 成功结算时累计用量；内部压缩轮次保留用量但不重复计次。
+    ///
+    /// 内存计数立即生效；磁盘持久化按 `usage_flush_interval` 尾部防抖合批落盘，
+    /// 管理写操作及 Drop/停机时会自动立即刷盘。
     pub fn record_usage(&self, usage: &UsageRecord, count_call: bool) {
-        let mut inner = self.inner.write();
-        if let Some(entry) = inner.entries.get_mut(&usage.key_id) {
-            if count_call {
-                entry.total_successful_calls = entry.total_successful_calls.saturating_add(1);
+        let target_version = {
+            let mut inner = self.store.inner.write();
+            if let Some(entry) = inner.entries.get_mut(&usage.key_id) {
+                if count_call {
+                    entry.total_successful_calls = entry.total_successful_calls.saturating_add(1);
+                }
+                entry.total_input_tokens =
+                    entry.total_input_tokens.saturating_add(usage.input_tokens);
+                entry.total_output_tokens =
+                    entry.total_output_tokens.saturating_add(usage.output_tokens);
+                entry.total_cache_creation_tokens = entry
+                    .total_cache_creation_tokens
+                    .saturating_add(usage.cache_creation_tokens);
+                entry.total_cache_read_tokens = entry
+                    .total_cache_read_tokens
+                    .saturating_add(usage.cache_read_tokens);
+                if usage.credits.is_finite() && usage.credits > 0.0 {
+                    entry.total_credits += usage.credits;
+                }
+                entry.last_used_at = Some(Utc::now().to_rfc3339());
+                inner.version = inner.version.wrapping_add(1);
+                Some(inner.version)
+            } else {
+                None
             }
-            entry.total_input_tokens = entry.total_input_tokens.saturating_add(usage.input_tokens);
-            entry.total_output_tokens = entry.total_output_tokens.saturating_add(usage.output_tokens);
-            entry.total_cache_creation_tokens = entry
-                .total_cache_creation_tokens
-                .saturating_add(usage.cache_creation_tokens);
-            entry.total_cache_read_tokens = entry
-                .total_cache_read_tokens
-                .saturating_add(usage.cache_read_tokens);
-            if usage.credits.is_finite() && usage.credits > 0.0 {
-                entry.total_credits += usage.credits;
-            }
-            entry.last_used_at = Some(Utc::now().to_rfc3339());
-            self.save_locked(&inner);
+        };
+        if let Some(version) = target_version {
+            self.store.schedule_usage_flush(version);
         }
     }
 
     pub fn record_successful_call(&self, id: u64) {
-        let mut inner = self.inner.write();
-        if let Some(entry) = inner.entries.get_mut(&id) {
-            entry.total_successful_calls = entry.total_successful_calls.saturating_add(1);
-            entry.last_used_at = Some(Utc::now().to_rfc3339());
-            self.save_locked(&inner);
+        let target_version = {
+            let mut inner = self.store.inner.write();
+            if let Some(entry) = inner.entries.get_mut(&id) {
+                entry.total_successful_calls = entry.total_successful_calls.saturating_add(1);
+                entry.last_used_at = Some(Utc::now().to_rfc3339());
+                inner.version = inner.version.wrapping_add(1);
+                Some(inner.version)
+            } else {
+                None
+            }
+        };
+        if let Some(version) = target_version {
+            self.store.schedule_usage_flush(version);
         }
     }
 
     /// 获取统计后的 active Key 数（未禁用）
     pub fn active_count(&self) -> usize {
-        self.inner.read().entries.values().filter(|e| !e.disabled).count()
+        self.store
+            .inner
+            .read()
+            .entries
+            .values()
+            .filter(|e| !e.disabled)
+            .count()
     }
 }
 
@@ -1703,5 +2072,91 @@ mod tests {
         let entry = mgr.list().into_iter().find(|k| k.id == created.id).unwrap();
         assert_eq!(entry.total_input_tokens, u64::MAX);
         assert_eq!(entry.total_credits, 1.0);
+    }
+
+    #[test]
+    fn rename_group_deduplicates_existing_target_group() {
+        let mgr = ClientKeyManager::new();
+        let created = mgr.create(
+            "multi".into(),
+            None,
+            Some("default|old|new".to_string()),
+        );
+        assert_eq!(mgr.rename_group("old", "new"), 1);
+        let updated = mgr.list().into_iter().find(|k| k.id == created.id).unwrap();
+        assert_eq!(updated.group.as_deref(), Some("default|new"));
+    }
+
+    #[tokio::test]
+    async fn debounced_usage_persists_after_window_on_admin_mutation_and_on_drop() {
+        let path = std::env::temp_dir().join(format!(
+            "kiro-client-keys-debounce-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        {
+            let mgr = ClientKeyManager::load(&path)
+                .unwrap()
+                .with_usage_flush_interval(Duration::from_millis(80));
+            let created = mgr.create("debounced".into(), None, None);
+
+            // 1. 连续写入：内存立即累计，窗口内尚未落盘，窗口过后合批落盘
+            mgr.record_usage(&usage(created.id, 100, 20, 0, 0, 1.0), true);
+            mgr.record_usage(&usage(created.id, 50, 10, 0, 0, 0.5), true);
+            let mem = mgr.list().into_iter().find(|k| k.id == created.id).unwrap();
+            assert_eq!(mem.total_input_tokens, 150);
+            assert_eq!(mem.total_successful_calls, 2);
+
+            let immediate_disk = ClientKeyManager::load(&path).unwrap();
+            let disk_before = immediate_disk
+                .list()
+                .into_iter()
+                .find(|k| k.id == created.id)
+                .unwrap();
+            assert_eq!(
+                disk_before.total_input_tokens, 0,
+                "debounced usage should not flush synchronously before window elapses"
+            );
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            let mut disk_after = None;
+            while tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                if let Ok(reloaded) = ClientKeyManager::load(&path) {
+                    if let Some(entry) = reloaded.list().into_iter().find(|k| k.id == created.id) {
+                        if entry.total_input_tokens == 150 {
+                            disk_after = Some(entry);
+                            break;
+                        }
+                    }
+                }
+            }
+            let disk_after = disk_after
+                .expect("debounced usage should persist to disk once the debounce timer completes");
+            assert_eq!(disk_after.total_input_tokens, 150);
+            assert_eq!(disk_after.total_successful_calls, 2);
+
+            // 2. 管理写操作立即顺带把待刷用量一起落盘
+            mgr.record_usage(&usage(created.id, 25, 5, 0, 0, 0.25), true);
+            assert!(mgr.set_disabled(created.id, true));
+            let after_admin = ClientKeyManager::load(&path).unwrap();
+            let disk_admin = after_admin
+                .list()
+                .into_iter()
+                .find(|k| k.id == created.id)
+                .unwrap();
+            assert!(disk_admin.disabled);
+            assert_eq!(disk_admin.total_input_tokens, 175);
+            assert_eq!(disk_admin.total_successful_calls, 3);
+
+            // 3. Drop 时同步把剩余待刷用量落盘（设长窗口验证不是靠定时器）
+            mgr.set_usage_flush_interval(Duration::from_secs(60));
+            mgr.record_usage(&usage(created.id, 10, 2, 0, 0, 0.1), true);
+        }
+
+        let after_drop = ClientKeyManager::load(&path).unwrap();
+        let disk_drop = after_drop.list().into_iter().next().unwrap();
+        assert_eq!(disk_drop.total_input_tokens, 185);
+        assert_eq!(disk_drop.total_successful_calls, 4);
+        let _ = std::fs::remove_file(&path);
     }
 }

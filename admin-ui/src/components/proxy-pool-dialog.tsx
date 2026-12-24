@@ -76,10 +76,10 @@ export function ProxyPoolDialog({ open, onOpenChange, onSelectProxy }: ProxyPool
   const [batchText, setBatchText] = useState('')
   const [showBatch, setShowBatch] = useState(false)
   const [batchErrors, setBatchErrors] = useState<string[]>([])
-  const [qualityMinScore, setQualityMinScore] = useState<number | undefined>()
-  const [precheckMinIps, setPrecheckMinIps] = useState<number | undefined>()
-  const [qualityInterval, setQualityInterval] = useState<number | undefined>()
-  const [qualityConcurrency, setQualityConcurrency] = useState<number | undefined>()
+  const [qualityMinScore, setQualityMinScore] = useState<string | undefined>()
+  const [precheckMinIps, setPrecheckMinIps] = useState<string | undefined>()
+  const [qualityInterval, setQualityInterval] = useState<string | undefined>()
+  const [qualityConcurrency, setQualityConcurrency] = useState<string | undefined>()
   const queryClient = useQueryClient()
 
   const { data, isLoading } = useQuery({
@@ -109,20 +109,24 @@ export function ProxyPoolDialog({ open, onOpenChange, onSelectProxy }: ProxyPool
     }
   }, [open])
 
-  const parseIntDraft = (raw: string): number | undefined => {
+  const parseIntDraft = (raw: string | undefined, fallback: number, min: number, max?: number): number => {
+    if (raw === undefined) return fallback
     const trimmed = raw.trim()
-    if (trimmed === '') return undefined
+    if (trimmed === '') return fallback
     const parsed = Number(trimmed)
-    return Number.isFinite(parsed) ? Math.floor(parsed) : undefined
+    if (!Number.isFinite(parsed)) return fallback
+    const floored = Math.floor(parsed)
+    const clampedMin = Math.max(min, floored)
+    return max !== undefined ? Math.min(max, clampedMin) : clampedMin
   }
 
   const saveQualityMutation = useMutation({
     mutationFn: () => setProxyQualityConfig({
       enabled: qualityConfig?.enabled ?? true,
-      minScore: qualityMinScore ?? qualityConfig?.minScore ?? 50,
-      precheckMinIps: precheckMinIps ?? qualityConfig?.precheckMinIps ?? 0,
-      intervalSecs: qualityInterval ?? qualityConfig?.intervalSecs ?? 6000,
-      concurrency: qualityConcurrency ?? qualityConfig?.concurrency ?? 10,
+      minScore: parseIntDraft(qualityMinScore, qualityConfig?.minScore ?? 50, 0, 100),
+      precheckMinIps: parseIntDraft(precheckMinIps, qualityConfig?.precheckMinIps ?? 0, 0),
+      intervalSecs: parseIntDraft(qualityInterval, qualityConfig?.intervalSecs ?? 6000, 60),
+      concurrency: parseIntDraft(qualityConcurrency, qualityConfig?.concurrency ?? 10, 1, 64),
       autoAssign: true,
     }),
     onSuccess: (updated) => {
@@ -440,16 +444,16 @@ export function ProxyPoolDialog({ open, onOpenChange, onSelectProxy }: ProxyPool
             </div>
             <div className="grid grid-cols-4 gap-2">
               <label className="text-xs text-muted-foreground">最低评分
-                <Input type="number" min={0} max={100} value={qualityMinScore ?? qualityConfig?.minScore ?? 50} onChange={(e) => setQualityMinScore(parseIntDraft(e.target.value))} className="mt-1 h-8" />
+                <Input type="number" min={0} max={100} value={qualityMinScore ?? String(qualityConfig?.minScore ?? 50)} onChange={(e) => setQualityMinScore(e.target.value)} className="mt-1 h-8" />
               </label>
               <label className="text-xs text-muted-foreground">检查间隔（秒）
-                <Input type="number" min={60} value={qualityInterval ?? qualityConfig?.intervalSecs ?? 6000} onChange={(e) => setQualityInterval(parseIntDraft(e.target.value))} className="mt-1 h-8" />
+                <Input type="number" min={60} value={qualityInterval ?? String(qualityConfig?.intervalSecs ?? 6000)} onChange={(e) => setQualityInterval(e.target.value)} className="mt-1 h-8" />
               </label>
               <label className="text-xs text-muted-foreground">并发
-                <Input type="number" min={1} max={64} value={qualityConcurrency ?? qualityConfig?.concurrency ?? 10} onChange={(e) => setQualityConcurrency(parseIntDraft(e.target.value))} className="mt-1 h-8" />
+                <Input type="number" min={1} max={64} value={qualityConcurrency ?? String(qualityConfig?.concurrency ?? 10)} onChange={(e) => setQualityConcurrency(e.target.value)} className="mt-1 h-8" />
               </label>
               <label className="text-xs text-muted-foreground">预检最少 IP
-                <Input type="number" min={0} value={precheckMinIps ?? qualityConfig?.precheckMinIps ?? 0} onChange={(e) => setPrecheckMinIps(parseIntDraft(e.target.value))} className="mt-1 h-8" />
+                <Input type="number" min={0} value={precheckMinIps ?? String(qualityConfig?.precheckMinIps ?? 0)} onChange={(e) => setPrecheckMinIps(e.target.value)} className="mt-1 h-8" />
               </label>
             </div>
             <div className="flex gap-2">

@@ -131,10 +131,15 @@ pub(crate) async fn into_claude_wire(response: Response) -> Response {
             .headers()
             .get(header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .trim();
+        let starts_ignore_case = |prefix: &str| {
+            content_type.len() >= prefix.len()
+                && content_type.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        };
         (
-            content_type.starts_with("text/event-stream"),
-            content_type.starts_with("application/json"),
+            starts_ignore_case("text/event-stream"),
+            starts_ignore_case("application/json"),
         )
     };
 
@@ -297,27 +302,32 @@ fn normalize_content_block(block: &mut Map<String, Value>) {
 }
 
 fn to_claude_json(value: &Value) -> String {
-    let mut out = String::new();
+    let mut out = Vec::with_capacity(256);
     write_value(&mut out, value, None);
-    out
+    // `serde_json::to_writer` 与本函数仅写入合法 ASCII 标点及 UTF-8 JSON 字节。
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-fn write_value(out: &mut String, value: &Value, key: Option<&str>) {
+fn write_value(out: &mut Vec<u8>, value: &Value, key: Option<&str>) {
     match value {
-        // 工具参数保持模型给出的内容不动
-        _ if key == Some("input") => out.push_str(&value.to_string()),
+        // 工具参数保持模型给出的内容不动，直接写入字节缓冲避免中间 String 分配
+        _ if key == Some("input") => {
+            let _ = serde_json::to_writer(&mut *out, value);
+        }
         Value::Object(map) => write_object(out, map, key_order(map, key)),
         Value::Array(items) => {
-            out.push('[');
+            out.push(b'[');
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.push(b',');
                 }
                 write_value(out, item, None);
             }
-            out.push(']');
+            out.push(b']');
         }
-        scalar => out.push_str(&scalar.to_string()),
+        scalar => {
+            let _ = serde_json::to_writer(&mut *out, scalar);
+        }
     }
 }
 
@@ -338,7 +348,7 @@ fn key_order(map: &Map<String, Value>, key: Option<&str>) -> &'static [&'static 
 }
 
 /// 先按 `order` 输出列出的键，未列出的键排在后面、保持原有顺序。
-fn write_object(out: &mut String, map: &Map<String, Value>, order: &[&str]) {
+fn write_object(out: &mut Vec<u8>, map: &Map<String, Value>, order: &[&str]) {
     let listed = order
         .iter()
         .filter_map(|key| map.get(*key).map(|value| (*key, value)));
@@ -347,16 +357,16 @@ fn write_object(out: &mut String, map: &Map<String, Value>, order: &[&str]) {
         .filter(|(key, _)| !order.contains(&key.as_str()))
         .map(|(key, value)| (key.as_str(), value));
 
-    out.push('{');
+    out.push(b'{');
     for (i, (key, value)) in listed.chain(rest).enumerate() {
         if i > 0 {
-            out.push(',');
+            out.push(b',');
         }
-        out.push_str(&Value::from(key).to_string());
-        out.push(':');
+        let _ = serde_json::to_writer(&mut *out, key);
+        out.push(b':');
         write_value(out, value, Some(key));
     }
-    out.push('}');
+    out.push(b'}');
 }
 
 fn rewrite_sse_body(
@@ -458,42 +468,56 @@ impl SseRewriter {
 
     fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
         self.pending.extend_from_slice(chunk);
+        let mut pending = std::mem::take(&mut self.pending);
         let mut out = Vec::new();
-        while let Some(end) = self
-            .pending
-            .windows(2)
-            .position(|window| window == b"\n\n")
-            .map(|i| i + 2)
-        {
-            let event: Vec<u8> = self.pending.drain(..end).collect();
-            out.extend(self.rewrite_event(&event));
+        let mut cursor = 0usize;
+        while cursor < pending.len() {
+            let Some(frame_len) = find_sse_event_end(&pending[cursor..]) else {
+                break;
+            };
+            let event = &pending[cursor..cursor + frame_len];
+            cursor += frame_len;
+            out.extend(self.rewrite_event(event));
         }
+        if cursor > 0 {
+            pending.drain(..cursor);
+        }
+        self.pending = pending;
         out
     }
 
-    /// 流结束时剩下的不完整事件原样发出。
+    /// 流结束时处理尾部残余：若是完整 JSON `data:` 事件则仍执行整形（防隐藏字段泄露），
+    /// 否则作为不完整片段原样发出。
     fn finish(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.pending)
+        let rest = std::mem::take(&mut self.pending);
+        if rest.is_empty() {
+            return rest;
+        }
+        self.rewrite_event(&rest)
     }
 
     fn rewrite_event(&mut self, event: &[u8]) -> Vec<u8> {
         let Ok(text) = std::str::from_utf8(event) else {
             return event.to_vec();
         };
-        // ping 保持官方的 `{"type": "ping"}` 写法
-        if text.starts_with("event: ping\n") {
+        // ping 保持官方的 `{"type": "ping"}` 写法（兼容 LF 与 CRLF）
+        if text.starts_with("event: ping\n") || text.starts_with("event: ping\r\n") {
             self.ping_sent = true;
             return event.to_vec();
         }
         let mut out = String::with_capacity(text.len() + 32);
         let mut follow_up: Vec<u8> = Vec::new();
         for line in text.split_inclusive('\n') {
-            let (content, line_end) = match line.strip_suffix('\n') {
-                Some(content) => (content, "\n"),
-                None => (line, ""),
+            let (content, line_end) = if let Some(content) = line.strip_suffix("\r\n") {
+                (content, "\r\n")
+            } else if let Some(content) = line.strip_suffix('\n') {
+                (content, "\n")
+            } else {
+                (line, "")
             };
             let parsed = content
-                .strip_prefix("data: ")
+                .strip_prefix("data:")
+                .map(str::trim_start)
                 .and_then(|data| serde_json::from_str::<Value>(data).ok());
             match parsed {
                 Some(mut value) => {
@@ -597,6 +621,26 @@ impl SseRewriter {
         padded.push('}');
         padded
     }
+}
+
+/// 在字节缓冲中查找首个完整 SSE 事件的结束偏移（含 `\n\n` 或 `\r\n\r\n` 分隔符）。
+fn find_sse_event_end(buf: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    while i + 1 < buf.len() {
+        if buf[i] == b'\n' && buf[i + 1] == b'\n' {
+            return Some(i + 2);
+        }
+        if i + 3 < buf.len()
+            && buf[i] == b'\r'
+            && buf[i + 1] == b'\n'
+            && buf[i + 2] == b'\r'
+            && buf[i + 3] == b'\n'
+        {
+            return Some(i + 4);
+        }
+        i += 1;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -997,5 +1041,50 @@ mod tests {
             .unwrap();
         let out_sse = body_string(into_claude_wire(sse_resp).await).await;
         assert!(!out_sse.contains("kiro_thinking"), "{out_sse}");
+    }
+
+    #[tokio::test]
+    async fn sse_rewriter_handles_crlf_compact_data_and_eof_sanitization() {
+        // 1. CRLF 分隔 + `data:{...}` 无空格 + 上游 CRLF ping + EOF 未带尾随空行的完整事件
+        let mut rewriter = SseRewriter::new_with_options(false, true);
+        let chunk = concat!(
+            "event: message_start\r\n",
+            "data:{\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-6\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":3,\"output_tokens\":1,\"credit_usage\":0.5}}}\r\n\r\n",
+            "event: ping\r\n",
+            "data: {\"type\": \"ping\"}\r\n\r\n",
+            "event: message_delta\r\n",
+            "data:{\"type\":\"message_delta\",\"kiro_thinking\":\"secret\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":2,\"credit_usage\":0.9,\"credit_unit\":\"credit\"}}"
+        );
+        let mut out = rewriter.push(chunk.as_bytes());
+        out.extend(rewriter.finish());
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("credit_usage"), "{text}");
+        assert!(!text.contains("credit_unit"), "{text}");
+        assert!(!text.contains("kiro_thinking"), "{text}");
+        assert!(text.contains("\"service_tier\":\"standard\""), "{text}");
+        assert!(text.contains("\"iterations\":null"), "{text}");
+
+        // 2. 大写 Content-Type 仍走 Claude 整形
+        let json_resp = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "Application/JSON; charset=utf-8")
+            .body(Body::from(
+                json!({
+                    "id": "msg_ct",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [],
+                    "model": "claude-sonnet-4-6",
+                    "stop_reason": "end_turn",
+                    "stop_sequence": null,
+                    "kiro_thinking": "drop_me",
+                    "usage": {"input_tokens": 1, "output_tokens": 1}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let body = body_string(into_claude_wire(json_resp).await).await;
+        assert!(!body.contains("kiro_thinking"), "{body}");
+        assert!(body.contains("\"context_management\":null"), "{body}");
     }
 }

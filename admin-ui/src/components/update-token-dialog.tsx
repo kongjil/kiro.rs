@@ -33,43 +33,53 @@ function parseTokenInput(input: string): ParsedTokenData {
 
   try {
     const parsed = JSON.parse(trimmed)
+    if (!parsed || typeof parsed !== 'object') return { refreshToken: '' }
 
     const extractFromObj = (obj: Record<string, unknown>): ParsedTokenData | null => {
       const rt = typeof obj.refreshToken === 'string' ? obj.refreshToken.trim() : ''
       if (!rt) return null
       const email = typeof obj.email === 'string' ? obj.email.trim() : undefined
       const accessToken = typeof obj.accessToken === 'string' ? obj.accessToken.trim() : undefined
-      const expiresAt = typeof obj.expiresAt === 'string' ? obj.expiresAt.trim() : undefined
+      let expiresAt: string | undefined
+      if (typeof obj.expiresAt === 'string') {
+        expiresAt = obj.expiresAt.trim() || undefined
+      } else if (typeof obj.expiresAt === 'number' && Number.isFinite(obj.expiresAt)) {
+        const d = new Date(obj.expiresAt)
+        expiresAt = Number.isNaN(d.getTime()) ? undefined : d.toISOString()
+      }
       return {
         refreshToken: rt,
         email: email || undefined,
         accessToken: accessToken || undefined,
-        expiresAt: expiresAt || undefined,
+        expiresAt,
       }
     }
 
-    const direct = extractFromObj(parsed as Record<string, unknown>)
-    if (direct) return direct
+    if (!Array.isArray(parsed)) {
+      const record = parsed as Record<string, unknown>
+      const direct = extractFromObj(record)
+      if (direct) return direct
 
-    if (parsed.credentials) {
-      const nested = extractFromObj(parsed.credentials as Record<string, unknown>)
-      if (nested) {
-        const outerEmail = typeof (parsed as Record<string, unknown>).email === 'string'
-          ? ((parsed as Record<string, unknown>).email as string).trim() || undefined
-          : undefined
-        return { ...nested, email: nested.email ?? outerEmail }
+      if (record.credentials && typeof record.credentials === 'object') {
+        const nested = extractFromObj(record.credentials as Record<string, unknown>)
+        if (nested) {
+          const outerEmail = typeof record.email === 'string'
+            ? record.email.trim() || undefined
+            : undefined
+          return { ...nested, email: nested.email ?? outerEmail }
+        }
       }
     }
 
-    if (Array.isArray(parsed) && parsed.length > 0) {
+    if (Array.isArray(parsed) && parsed.length > 0 && parsed[0] && typeof parsed[0] === 'object') {
       const first = parsed[0] as Record<string, unknown>
       const fromFirst = extractFromObj(first)
       if (fromFirst) return fromFirst
-      if (first.credentials) {
+      if (first.credentials && typeof first.credentials === 'object') {
         const nested = extractFromObj(first.credentials as Record<string, unknown>)
         if (nested) {
           const outerEmail = typeof first.email === 'string'
-            ? (first.email as string).trim() || undefined
+            ? first.email.trim() || undefined
             : undefined
           return { ...nested, email: nested.email ?? outerEmail }
         }
@@ -190,7 +200,13 @@ export function UpdateTokenDialog({ open, onOpenChange, credential }: UpdateToke
   }
 
   return (
-    <Dialog open={open} onOpenChange={handleClose}>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) handleClose()
+        else onOpenChange(true)
+      }}
+    >
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>重新导入凭据 #{credential.id}</DialogTitle>

@@ -8,7 +8,10 @@ interface ProgressProps extends React.HTMLAttributes<HTMLDivElement> {
 
 const Progress = React.forwardRef<HTMLDivElement, ProgressProps>(
   ({ className, value = 0, max = 100, ...props }, ref) => {
-    const percentage = Math.min(Math.max((value / max) * 100, 0), 100)
+    const percentage =
+      max > 0 && Number.isFinite(value)
+        ? Math.min(Math.max((value / max) * 100, 0), 100)
+        : 0
     const tone =
       percentage > 80
         ? 'bg-gradient-to-r from-rose-500 to-red-500'

@@ -24,7 +24,7 @@ import {
   useResetFailure,
 } from '@/hooks/use-credentials'
 import type { CredentialStatusItem, StartSocialLoginResponse, StartIdcLoginResponse } from '@/types/api'
-import { extractErrorMessage } from '@/lib/utils'
+import { copyToClipboard, extractErrorMessage, isSafeHttpUrl } from '@/lib/utils'
 import { useQueryClient } from '@tanstack/react-query'
 
 interface ReloginDialogProps {
@@ -37,6 +37,7 @@ type Method = 'social' | 'idc' | 'manual'
 type Step = 'select' | 'form' | 'waiting' | 'manual-updating' | 'done'
 
 const POLL_INTERVAL_MS = 2000
+const MAX_CONSECUTIVE_POLL_ERRORS = 5
 
 const isRemoteAccess = () =>
   window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1'
@@ -68,6 +69,7 @@ function parseTokenInput(input: string): ParsedTokenData {
 
   try {
     const parsed = JSON.parse(trimmed)
+    if (!parsed || typeof parsed !== 'object') return { refreshToken: '' }
     const extractFromObj = (obj: Record<string, unknown>): ParsedTokenData | null => {
       const rt = typeof obj.refreshToken === 'string' ? obj.refreshToken.trim() : ''
       if (!rt) return null
@@ -75,20 +77,23 @@ function parseTokenInput(input: string): ParsedTokenData {
       return { refreshToken: rt, email: email || undefined }
     }
 
-    const direct = extractFromObj(parsed as Record<string, unknown>)
-    if (direct) return direct
+    if (!Array.isArray(parsed)) {
+      const record = parsed as Record<string, unknown>
+      const direct = extractFromObj(record)
+      if (direct) return direct
 
-    if (parsed.credentials) {
-      const nested = extractFromObj(parsed.credentials as Record<string, unknown>)
-      if (nested) {
-        const outerEmail = typeof (parsed as Record<string, unknown>).email === 'string'
-          ? ((parsed as Record<string, unknown>).email as string).trim() || undefined
-          : undefined
-        return { ...nested, email: nested.email ?? outerEmail }
+      if (record.credentials && typeof record.credentials === 'object') {
+        const nested = extractFromObj(record.credentials as Record<string, unknown>)
+        if (nested) {
+          const outerEmail = typeof record.email === 'string'
+            ? record.email.trim() || undefined
+            : undefined
+          return { ...nested, email: nested.email ?? outerEmail }
+        }
       }
     }
 
-    if (Array.isArray(parsed) && parsed.length > 0) {
+    if (Array.isArray(parsed) && parsed.length > 0 && parsed[0] && typeof parsed[0] === 'object') {
       const first = parsed[0] as Record<string, unknown>
       const fromFirst = extractFromObj(first)
       if (fromFirst) return fromFirst
@@ -139,6 +144,8 @@ export function ReloginDialog({ open, onOpenChange, credential }: ReloginDialogP
     if (open) {
       setIdcRegion(credential.region?.trim() || 'us-east-1')
       setIdcStartUrl(credential.startUrl?.trim() || '')
+    } else {
+      stopPolling()
     }
   }, [open, credential.id, credential.region, credential.startUrl])
 
@@ -171,17 +178,23 @@ export function ReloginDialog({ open, onOpenChange, credential }: ReloginDialogP
     const loginWindow = window.open('about:blank', '_blank')
     try {
       const resp = await startSocialRelogin(credential.id, {})
+      if (!isSafeHttpUrl(resp.portalUrl)) {
+        loginWindow?.close()
+        toast.error('后端返回的登录链接无效')
+        return
+      }
       setSocialSession(resp)
       setStep('waiting')
       if (loginWindow) {
+        loginWindow.opener = null
         loginWindow.location.href = resp.portalUrl
       } else {
-        window.open(resp.portalUrl, '_blank')
+        window.open(resp.portalUrl, '_blank', 'noopener,noreferrer')
       }
       // 本地访问：本地回调服务器投递，自动轮询完成。远程访问靠下方手动粘贴回调 URL 完成。
       if (!isRemote) {
         stopPolling()
-        scheduleSocialPoll(resp.sessionId, pollGenRef.current)
+        scheduleSocialPoll(resp.sessionId, pollGenRef.current, 0)
       }
     } catch (e) {
       loginWindow?.close()
@@ -191,14 +204,14 @@ export function ReloginDialog({ open, onOpenChange, credential }: ReloginDialogP
     }
   }
 
-  const scheduleSocialPoll = (sessionId: string, gen: number) => {
+  const scheduleSocialPoll = (sessionId: string, gen: number, consecutiveErrors: number) => {
     pollTimerRef.current = setTimeout(async () => {
       if (pollGenRef.current !== gen) return
       try {
         const result = await pollSocialRelogin(credential.id, sessionId)
         if (pollGenRef.current !== gen) return
         if (result.status === 'pending') {
-          scheduleSocialPoll(sessionId, gen)
+          scheduleSocialPoll(sessionId, gen, 0)
         } else if (result.status === 'success') {
           setStep('done')
           invalidate()
@@ -210,8 +223,17 @@ export function ReloginDialog({ open, onOpenChange, credential }: ReloginDialogP
         }
       } catch (e) {
         if (pollGenRef.current !== gen) return
-        toast.error('轮询失败：' + extractErrorMessage(e))
-        scheduleSocialPoll(sessionId, gen)
+        const nextErrors = consecutiveErrors + 1
+        if (nextErrors >= MAX_CONSECUTIVE_POLL_ERRORS) {
+          toast.error(`连续轮询失败 ${nextErrors} 次，已停止等待：${extractErrorMessage(e)}`)
+          setStep('form')
+          setSocialSession(null)
+          return
+        }
+        if (nextErrors === 1) {
+          toast.error('轮询失败，正在重试：' + extractErrorMessage(e))
+        }
+        scheduleSocialPoll(sessionId, gen, nextErrors)
       }
     }, POLL_INTERVAL_MS)
   }
@@ -230,12 +252,18 @@ export function ReloginDialog({ open, onOpenChange, credential }: ReloginDialogP
         callbackUrl: trimmedUrl,
       })
       if (result.status === 'redirect') {
+        if (!isSafeHttpUrl(result.authorizeUrl)) {
+          redirectWindow?.close()
+          toast.error('后端返回的授权链接无效')
+          return
+        }
         setSocialSession({ ...socialSession, portalUrl: result.authorizeUrl })
         setCallbackUrl('')
         if (redirectWindow) {
+          redirectWindow.opener = null
           redirectWindow.location.href = result.authorizeUrl
         } else {
-          window.open(result.authorizeUrl, '_blank')
+          window.open(result.authorizeUrl, '_blank', 'noopener,noreferrer')
         }
         toast.info('已打开组织 SSO 授权页，完成登录后请粘贴最终回调 URL')
       } else if (result.status === 'success') {
@@ -273,7 +301,7 @@ export function ReloginDialog({ open, onOpenChange, credential }: ReloginDialogP
       setIdcSession(resp)
       setStep('waiting')
       stopPolling()
-      scheduleIdcPoll(resp.sessionId, resp.pollInterval, pollGenRef.current)
+      scheduleIdcPoll(resp.sessionId, resp.pollInterval, pollGenRef.current, 0)
     } catch (e) {
       toast.error('发起登录失败：' + extractErrorMessage(e))
     } finally {
@@ -281,14 +309,14 @@ export function ReloginDialog({ open, onOpenChange, credential }: ReloginDialogP
     }
   }
 
-  const scheduleIdcPoll = (sessionId: string, interval: number, gen: number) => {
+  const scheduleIdcPoll = (sessionId: string, interval: number, gen: number, consecutiveErrors: number) => {
     pollTimerRef.current = setTimeout(async () => {
       if (pollGenRef.current !== gen) return
       try {
         const result = await pollIdcRelogin(credential.id, sessionId)
         if (pollGenRef.current !== gen) return
         if (result.status === 'pending') {
-          scheduleIdcPoll(sessionId, interval, gen)
+          scheduleIdcPoll(sessionId, interval, gen, 0)
         } else if (result.status === 'success') {
           setStep('done')
           invalidate()
@@ -300,16 +328,26 @@ export function ReloginDialog({ open, onOpenChange, credential }: ReloginDialogP
         }
       } catch (e) {
         if (pollGenRef.current !== gen) return
-        toast.error('轮询失败：' + extractErrorMessage(e))
-        scheduleIdcPoll(sessionId, interval, gen)
+        const nextErrors = consecutiveErrors + 1
+        if (nextErrors >= MAX_CONSECUTIVE_POLL_ERRORS) {
+          toast.error(`连续轮询失败 ${nextErrors} 次，已停止等待：${extractErrorMessage(e)}`)
+          setStep('form')
+          setIdcSession(null)
+          return
+        }
+        if (nextErrors === 1) {
+          toast.error('轮询失败，正在重试：' + extractErrorMessage(e))
+        }
+        scheduleIdcPoll(sessionId, interval, gen, nextErrors)
       }
     }, interval * 1000)
   }
 
-  const copyIdcCode = () => {
+  const copyIdcCode = async () => {
     if (!idcSession) return
-    navigator.clipboard.writeText(idcSession.userCode)
-    toast.success('验证码已复制')
+    const ok = await copyToClipboard(idcSession.userCode)
+    if (ok) toast.success('验证码已复制')
+    else toast.error('复制失败，请手动复制验证码')
   }
 
   // ─── Manual ───────────────────────────────────────────────────────────────
@@ -359,7 +397,7 @@ export function ReloginDialog({ open, onOpenChange, credential }: ReloginDialogP
       toast.success(`凭据 #${credential.id} 重新导入完成，已自动启用`)
     } catch (error) {
       addLog(`✗ 失败: ${extractErrorMessage(error)}`)
-      setStep('select')
+      setStep('form')
       toast.error(`操作失败: ${extractErrorMessage(error)}`)
     }
   }
@@ -435,15 +473,17 @@ export function ReloginDialog({ open, onOpenChange, credential }: ReloginDialogP
           <div className="space-y-4 py-2">
             <div className="rounded-lg border bg-muted/50 p-4 space-y-3">
               <p className="text-sm text-muted-foreground">浏览器应已自动打开 Kiro 登录页，请完成授权。</p>
-              <a
-                href={socialSession.portalUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 text-sm font-medium text-primary hover:underline"
-              >
-                重新打开登录页
-                <ExternalLink className="h-3.5 w-3.5" />
-              </a>
+              {isSafeHttpUrl(socialSession.portalUrl) && (
+                <a
+                  href={socialSession.portalUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 text-sm font-medium text-primary hover:underline"
+                >
+                  重新打开登录页
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </a>
+              )}
             </div>
             {isRemote ? (
               // 远程访问：OAuth 回调到 localhost 无法被捕获，需手动粘贴回调 URL 完成
@@ -498,15 +538,17 @@ export function ReloginDialog({ open, onOpenChange, credential }: ReloginDialogP
           <div className="space-y-4 py-2">
             <div className="rounded-lg border bg-muted/50 p-4 text-center space-y-3">
               <p className="text-sm text-muted-foreground">在浏览器中访问以下地址并输入验证码</p>
-              <a
-                href={idcSession.verificationUriComplete ?? idcSession.verificationUri}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 text-sm font-medium text-primary hover:underline"
-              >
-                {idcSession.verificationUri}
-                <ExternalLink className="h-3.5 w-3.5" />
-              </a>
+              {isSafeHttpUrl(idcSession.verificationUriComplete ?? idcSession.verificationUri) && (
+                <a
+                  href={idcSession.verificationUriComplete ?? idcSession.verificationUri}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 text-sm font-medium text-primary hover:underline"
+                >
+                  {idcSession.verificationUri}
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </a>
+              )}
               <div className="flex items-center justify-center gap-2">
                 <span className="font-mono text-2xl font-bold tracking-widest">{idcSession.userCode}</span>
                 <Button variant="ghost" size="icon" className="h-7 w-7" onClick={copyIdcCode}>

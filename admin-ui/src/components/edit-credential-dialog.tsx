@@ -93,7 +93,7 @@ export function EditCredentialDialog({
   const [proxyPassword, setProxyPassword] = useState('')
   const [groups, setGroups] = useState<string[]>(credential.groups?.length ? credential.groups : ['default'])
   const [sourceChannel, setSourceChannel] = useState(credential.sourceChannel ?? '')
-  const [loadFactor, setLoadFactor] = useState<number>(credential.loadFactor ?? 10)
+  const [loadFactor, setLoadFactor] = useState(String(credential.loadFactor ?? 10))
   const [metadata, setMetadata] = useState<CredentialMetadata>(
     { ...metadataDefaults(metadataSchema), ...metadataValues(credential.metadata) },
   )
@@ -131,7 +131,7 @@ export function EditCredentialDialog({
       setProxyPassword('')
       setGroups(credential.groups?.length ? credential.groups : ['default'])
       setSourceChannel(credential.sourceChannel ?? '')
-      setLoadFactor(credential.loadFactor ?? 10)
+      setLoadFactor(String(credential.loadFactor ?? 10))
       setMetadata({
         ...metadataDefaults(metadataSchema),
         ...metadataValues(credential.metadata),
@@ -171,18 +171,24 @@ export function EditCredentialDialog({
       return
     }
 
+    const nextLoadFactor = loadFactor.trim() === '' ? 10 : Number(loadFactor.trim())
+    if (!Number.isInteger(nextLoadFactor) || nextLoadFactor < 1) {
+      setActiveTab('general')
+      toast.error('负载因子需为大于等于 1 的整数')
+      return
+    }
+
     mutate(
       {
         id: credential.id,
         req: {
           email: email,
-          proxyUrl: proxyUrl,
+          proxyUrl: proxyUrl.trim(),
           proxyUsername: proxyUsername || undefined,
           proxyPassword: proxyPassword || undefined,
           groups: groups,
           sourceChannel: sourceChannel,
-          loadFactor:
-            Number.isFinite(loadFactor) && loadFactor >= 1 ? loadFactor : 10,
+          loadFactor: nextLoadFactor,
           metadata,
           accountCostCny: nextCostCny,
           costMultiplier: nextCostMultiplier,
@@ -346,11 +352,10 @@ export function EditCredentialDialog({
                     id="loadFactor"
                     type="number"
                     min="1"
+                    step="1"
                     placeholder="默认 10"
                     value={loadFactor}
-                    onChange={(e) =>
-                      setLoadFactor(Math.max(1, parseInt(e.target.value, 10) || 10))
-                    }
+                    onChange={(e) => setLoadFactor(e.target.value)}
                     disabled={isPending}
                   />
                   <p className="text-xs text-muted-foreground">

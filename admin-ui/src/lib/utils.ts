@@ -43,6 +43,10 @@ export function overageFailureMessage(raw?: string): string {
  * 解析错误，返回结构化的错误信息
  */
 export function parseError(error: unknown): ParsedError {
+  if (typeof error === 'string') {
+    const trimmed = error.trim()
+    return { title: trimmed || '未知错误' }
+  }
   if (!error || typeof error !== 'object') {
     return { title: '未知错误' }
   }
@@ -106,7 +110,7 @@ function parseNestedErrorMessage(message: string): { title: string; detail?: str
   // 尝试按冒号分割，提取主要信息
   const colonParts = message.split(':')
   if (colonParts.length >= 2) {
-    const mainPart = colonParts[1].trim().split(':')[0].trim()
+    const mainPart = colonParts[1].trim().split(':')[0].trim() || colonParts[0].trim() || message
     const title = statusCode ? `${mainPart} (${statusCode})` : mainPart
 
     return {
@@ -219,6 +223,48 @@ export function isSafeHttpUrl(raw?: string | null): boolean {
   try {
     const parsed = new URL(raw.trim())
     return parsed.protocol === 'https:' || parsed.protocol === 'http:'
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 解析本地日期时间输入（如 `datetime-local` 或 RFC3339 字符串）并规范化为 UTC ISO 字符串；
+ * 空串或无法解析时抛出带字段标签的错误。
+ */
+export function parseLocalDateIso(raw: string, label: string): string {
+  const trimmed = raw.trim()
+  const parsed = new Date(trimmed)
+  if (!trimmed || Number.isNaN(parsed.getTime())) {
+    throw new Error(`${label}格式无效，请重新选择有效日期时间`)
+  }
+  return parsed.toISOString()
+}
+
+/**
+ * 安全写入剪贴板：优先使用 Clipboard API，非 HTTPS 环境自动回退 execCommand，不抛出未捕获异常。
+ */
+export async function copyToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch {
+      // fall through to legacy textarea fallback
+    }
+  }
+  if (typeof document === 'undefined') return false
+  try {
+    const textarea = document.createElement('textarea')
+    textarea.value = text
+    textarea.setAttribute('readonly', '')
+    textarea.style.position = 'fixed'
+    textarea.style.opacity = '0'
+    document.body.appendChild(textarea)
+    textarea.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(textarea)
+    return ok
   } catch {
     return false
   }

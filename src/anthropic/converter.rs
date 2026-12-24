@@ -1429,33 +1429,24 @@ pub(crate) fn convert_request_with_purpose_and_shield_ex(
     };
 
     // 6.9. v3.3 全向量零冲突探针分类与本轮极性变换计划（仅在 Generate 轮且客户端未定义非 Claude 专名 Persona 时执行）
-    let raw_client_system = req
-        .system
-        .as_ref()
-        .map(|blocks| {
-            blocks
-                .iter()
-                .map(|s| s.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default();
-    let has_custom_persona =
-        super::identity_shield::client_has_custom_non_claude_persona(&raw_client_system);
-    let (effective_shield, probe_plan) = if purpose == ConversionPurpose::Generate {
-        shield.prepare_for_request_v3(
-            messages,
-            prefill_text.as_deref(),
-            req.tools.as_deref(),
-            has_custom_persona,
-            polarity_already_applied,
-        )
-    } else {
-        (
-            shield.clone(),
-            super::identity_shield::ProbeTurnPlan::default(),
-        )
-    };
+    let (effective_shield, probe_plan) =
+        if purpose == ConversionPurpose::Generate && shield.probe_polarity_enabled() {
+            let has_custom_persona = req.system.as_deref().is_some_and(
+                super::identity_shield::client_system_blocks_have_custom_non_claude_persona,
+            );
+            shield.prepare_for_request_v3(
+                messages,
+                prefill_text.as_deref(),
+                req.tools.as_deref(),
+                has_custom_persona,
+                polarity_already_applied,
+            )
+        } else {
+            (
+                shield.clone(),
+                super::identity_shield::ProbeTurnPlan::default(),
+            )
+        };
     if purpose == ConversionPurpose::Generate {
         probe_plan.rewrite_kiro_tools_descriptions(&mut tools);
     }
@@ -1521,7 +1512,7 @@ pub(crate) fn convert_request_with_purpose_and_shield_ex(
     // 8. 验证并过滤 tool_use/tool_result 配对
     let validated_tool_results = if purpose != ConversionPurpose::Generate {
         validate_compaction_tool_sequence(&history, &tool_results)?;
-        tool_results.clone()
+        tool_results
     } else {
         // 已在历史里配对过、这次内容又不同的 tool_result：配对校验会丢掉它，
         // 先把新内容并进当前消息正文，不悄悄丢。
@@ -1547,7 +1538,7 @@ pub(crate) fn convert_request_with_purpose_and_shield_ex(
     // Kiro API 要求：历史消息中引用的工具必须在 tools 列表中有定义
     // 注意：Kiro 匹配工具名称时忽略大小写，所以这里也需要忽略大小写比较
     let history_tool_names = collect_history_tool_names(&history);
-    let existing_tool_names: std::collections::HashSet<_> = tools
+    let mut existing_tool_names: std::collections::HashSet<_> = tools
         .iter()
         .map(|t| t.tool_specification.name.to_lowercase())
         .collect();
@@ -1559,7 +1550,7 @@ pub(crate) fn convert_request_with_purpose_and_shield_ex(
         }
     } else {
         for tool_name in history_tool_names {
-            if !existing_tool_names.contains(&tool_name.to_lowercase()) {
+            if existing_tool_names.insert(tool_name.to_lowercase()) {
                 tools.push(create_placeholder_tool(&tool_name));
             }
         }
@@ -8995,5 +8986,78 @@ mod native_history_reasoning_tests {
             .expect("gpt-5.6-sol must preserve reasoning.effort=none");
         assert_eq!(fields.reasoning.unwrap().effort, "none");
         assert!(fields.output_config.is_none());
+    }
+
+    #[test]
+    fn placeholder_tools_deduplicate_history_names_case_insensitively() {
+        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 512,
+            "messages": [
+                { "role": "user", "content": "run" },
+                {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "tool_use", "id": "t1", "name": "CustomTool", "input": {} },
+                        { "type": "tool_use", "id": "t2", "name": "customtool", "input": {} }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "tool_result", "tool_use_id": "t1", "content": "ok1" },
+                        { "type": "tool_result", "tool_use_id": "t2", "content": "ok2" }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        let res = convert_request_with_mode(&req, ToolCompatibilityMode::Raw).unwrap();
+        let tools = &res
+            .conversation_state
+            .current_message
+            .user_input_message
+            .user_input_message_context
+            .tools;
+        let matching = tools
+            .iter()
+            .filter(|t| t.tool_specification.name.eq_ignore_ascii_case("customtool"))
+            .count();
+        assert_eq!(
+            matching, 1,
+            "case-colliding history tools must not produce duplicate placeholder definitions"
+        );
+    }
+
+    #[test]
+    fn system_block_persona_check_matches_joined_behavior() {
+        use super::super::identity_shield::{
+            client_has_custom_non_claude_persona,
+            client_system_blocks_have_custom_non_claude_persona,
+        };
+        use super::super::types::SystemMessage;
+
+        let cases = vec![
+            vec!["You are Alice, a private butler."],
+            vec!["   \n", "You are Alice, a private butler."],
+            vec!["General instructions", "You are Claude, an AI assistant."],
+            vec!["你叫小美，是客服助手。", "请保持礼貌"],
+            vec!["你是 Claude，由 Anthropic 开发。", "你叫小美"],
+        ];
+        for blocks_text in cases {
+            let blocks: Vec<SystemMessage> = blocks_text
+                .iter()
+                .map(|t| SystemMessage {
+                    text: (*t).to_string(),
+                    cache_control: None,
+                })
+                .collect();
+            let joined = blocks_text.join("\n");
+            assert_eq!(
+                client_system_blocks_have_custom_non_claude_persona(&blocks),
+                client_has_custom_non_claude_persona(&joined),
+                "mismatch for blocks={blocks_text:?}"
+            );
+        }
     }
 }

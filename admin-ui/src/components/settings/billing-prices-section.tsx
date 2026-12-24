@@ -24,8 +24,16 @@ interface PriceRow {
 
 const emptyRow = (): PriceRow => ({ id: nextPriceRowId++, model: '', input: '0', cacheCreation: '0', cacheRead: '0', output: '0' })
 
+function formatPerMillion(perToken: number): string {
+  const scaled = perToken * PER_MILLION
+  if (!Number.isFinite(scaled)) return '0'
+  return String(Number(scaled.toPrecision(12)))
+}
+
 function toRate(text: string): number | null {
-  const value = Number(text)
+  const trimmed = text.trim()
+  if (!trimmed) return null
+  const value = Number(trimmed)
   return Number.isFinite(value) && value >= 0 ? value / PER_MILLION : null
 }
 
@@ -42,10 +50,10 @@ export function BillingPricesSection() {
     setRows(Object.entries(data.prices).map(([model, price]) => ({
       id: nextPriceRowId++,
       model,
-      input: String(price.input * PER_MILLION),
-      cacheCreation: String(price.cacheCreation * PER_MILLION),
-      cacheRead: String(price.cacheRead * PER_MILLION),
-      output: String(price.output * PER_MILLION),
+      input: formatPerMillion(price.input),
+      cacheCreation: formatPerMillion(price.cacheCreation),
+      cacheRead: formatPerMillion(price.cacheRead),
+      output: formatPerMillion(price.output),
     })))
   }, [data])
 

@@ -58,7 +58,8 @@ impl ResizeConfig {
         );
         let max_long_side = std::env::var("KIRO_RS_IMAGE_MAX_LONG_SIDE")
             .ok()
-            .and_then(|s| s.parse().ok())
+            .and_then(|s| s.parse::<u32>().ok())
+            .map(|v| v.max(1))
             .unwrap_or(DEFAULT_MAX_LONG_SIDE);
         let max_bytes = std::env::var("KIRO_RS_IMAGE_MAX_BYTES")
             .ok()
@@ -66,7 +67,8 @@ impl ResizeConfig {
             .unwrap_or(DEFAULT_MAX_BYTES);
         let jpeg_quality = std::env::var("KIRO_RS_IMAGE_JPEG_QUALITY")
             .ok()
-            .and_then(|s| s.parse().ok())
+            .and_then(|s| s.parse::<u8>().ok())
+            .map(|q| q.clamp(1, 100))
             .unwrap_or(DEFAULT_JPEG_QUALITY);
         Self {
             enabled,
@@ -423,18 +425,18 @@ fn shrink_static_image(
     let mut out;
     let mut quality;
     loop {
-        let resized = if w.max(h) > cur_long {
+        // Force RGB8 (JPEG has no alpha; dropping alpha is harmless for screenshots).
+        // Avoid cloning the entire decoded DynamicImage when no downscale is needed.
+        let rgb = if w.max(h) > cur_long {
             let scale = cur_long as f32 / w.max(h) as f32;
             let new_w = ((w as f32) * scale).round().max(1.0) as u32;
             let new_h = ((h as f32) * scale).round().max(1.0) as u32;
             // FilterType::Lanczos3 gives good visual quality; ~80ms for 1206x2622 -> 1024x~470 on one core.
-            img.resize_exact(new_w, new_h, FilterType::Lanczos3)
+            img.resize_exact(new_w, new_h, FilterType::Lanczos3).to_rgb8()
         } else {
-            img.clone()
+            img.to_rgb8()
         };
-        // Force RGB8 (JPEG has no alpha; dropping alpha is harmless for screenshots).
-        let rgb = resized.to_rgb8();
-        quality = cfg.jpeg_quality;
+        quality = cfg.jpeg_quality.clamp(1, 100);
         loop {
             out = Vec::with_capacity(64 * 1024);
             let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
@@ -1073,6 +1075,22 @@ mod tests {
         for len in 0..=64 {
             let raw = vec![0xABu8; len];
             assert_eq!(raw.len().div_ceil(3) * 4, BASE64.encode(&raw).len());
+        }
+    }
+
+    #[test]
+    fn out_of_range_jpeg_quality_is_clamped_safely() {
+        let big_png = make_png(800, 600);
+        for quality in [0u8, 120u8, u8::MAX] {
+            let cfg = ResizeConfig {
+                enabled: true,
+                max_long_side: 512,
+                max_bytes: 20_000,
+                jpeg_quality: quality,
+            };
+            let out = maybe_shrink_image(cfg, "png", &big_png);
+            assert!(out.was_resized, "quality={quality} should clamp and shrink");
+            assert_eq!(out.format, "jpeg");
         }
     }
 }

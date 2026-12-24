@@ -4,7 +4,7 @@
 //! 用于构造与官方 IDE 一致的 User-Agent（`KiroIDE-<version>-<machineId>`）。
 //!
 //! - 进程内缓存（`OnceLock<RwLock<Option<String>>>`）+ 后台定时刷新；
-//! - 跨平台 `currentRelease` 一致，固定使用 win32-x64 元数据即可；
+//! - 跨平台 `currentRelease` 一致，固定使用 linux-x64 元数据即可；
 //! - 获取失败时调用方回退到 `config.kiro_version`，不阻塞启动。
 //!
 //! 注意：所有接口（对话、`ListAvailableModels`、`getUsageLimits`、`ListAvailableProfiles`、
@@ -58,21 +58,49 @@ struct Metadata {
     current_release: Option<String>,
 }
 
+/// 版本元数据响应体大小上限（1 MiB），防止异常响应导致 OOM。
+const MAX_METADATA_BYTES: usize = 1024 * 1024;
+
+/// 校验并规范化从远端元数据解析出的版本号，防止空白或非法控制字符污染 HTTP 头。
+fn parse_and_validate_release(body: &[u8]) -> anyhow::Result<String> {
+    let meta: Metadata = serde_json::from_slice(body)?;
+    let raw = meta
+        .current_release
+        .ok_or_else(|| anyhow::anyhow!("元数据缺少 currentRelease"))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+    {
+        anyhow::bail!("元数据 currentRelease 包含非法字符或长度异常: {:?}", raw);
+    }
+    Ok(trimmed.to_string())
+}
+
 /// 拉取一次最新版本号
 pub async fn fetch_latest(
     proxy: Option<&ProxyConfig>,
     tls_backend: TlsBackend,
 ) -> anyhow::Result<String> {
     let client = build_client(proxy, 15, tls_backend)?;
-    let resp = client.get(METADATA_URL).send().await?;
+    let mut resp = client.get(METADATA_URL).send().await?;
     let status = resp.status();
     if !status.is_success() {
         anyhow::bail!("获取 Kiro 版本元数据失败: {}", status);
     }
-    let meta: Metadata = resp.json().await?;
-    meta.current_release
-        .filter(|v| !v.trim().is_empty())
-        .ok_or_else(|| anyhow::anyhow!("元数据缺少 currentRelease"))
+    if resp.content_length().is_some_and(|n| n as usize > MAX_METADATA_BYTES) {
+        anyhow::bail!("Kiro 版本元数据响应体过大");
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if body.len().saturating_add(chunk.len()) > MAX_METADATA_BYTES {
+            anyhow::bail!("Kiro 版本元数据响应体超过上限");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    parse_and_validate_release(&body)
 }
 
 /// 启动失败时的快速重试间隔（避免启动期网络/代理未就绪时死等 12 小时）。
@@ -152,9 +180,23 @@ mod tests {
 
     #[test]
     fn test_metadata_parses_current_release() {
-        let json = r#"{"currentRelease":"0.12.301","releases":[]}"#;
-        let meta: Metadata = serde_json::from_str(json).unwrap();
-        assert_eq!(meta.current_release.as_deref(), Some("0.12.301"));
+        let json = br#"{"currentRelease":" 0.12.301 ","releases":[]}"#;
+        assert_eq!(parse_and_validate_release(json).unwrap(), "0.12.301");
+    }
+
+    #[test]
+    fn test_metadata_rejects_malformed_or_header_injecting_release() {
+        for bad in [
+            r#"{"currentRelease":""}"#,
+            r#"{"currentRelease":"   "}"#,
+            r#"{"currentRelease":"0.12.301\r\nX-Inject: 1"}"#,
+            r#"{"currentRelease":"0.12.301 extra"}"#,
+        ] {
+            assert!(
+                parse_and_validate_release(bad.as_bytes()).is_err(),
+                "expected invalid release to fail: {bad}"
+            );
+        }
     }
 
     #[test]

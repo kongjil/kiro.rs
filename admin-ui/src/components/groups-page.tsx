@@ -264,7 +264,8 @@ export function GroupsPage() {
 
   const handleEdit = async () => {
     if (!editTarget) return
-    const newName = editNewName.trim()
+    const isDefault = editTarget.name === 'default'
+    const newName = isDefault ? 'default' : editNewName.trim()
     if (!newName) {
       toast.error('分组名不能为空')
       return
@@ -273,7 +274,7 @@ export function GroupsPage() {
       await updateGroup.mutateAsync({
         name: editTarget.name,
         req: {
-          newName: newName !== editTarget.name ? newName : undefined,
+          newName: !isDefault && newName !== editTarget.name ? newName : undefined,
           description: editDesc, // 空字符串 → 后端清空
           loadBalancingMode:
             editDispatchMode === 'inherit' ? undefined : editDispatchMode,
@@ -286,7 +287,16 @@ export function GroupsPage() {
           resetIdentityShield: editShieldMode === 'inherit' ? true : undefined,
         },
       })
-      const renamed = newName !== editTarget.name
+      const renamed = !isDefault && newName !== editTarget.name
+      if (renamed) {
+        setSelectedNames((prev) => {
+          if (!prev.has(editTarget.name)) return prev
+          const next = new Set(prev)
+          next.delete(editTarget.name)
+          next.add(newName)
+          return next
+        })
+      }
       toast.success(renamed ? `已改名：${editTarget.name} → ${newName}` : '分组配置已更新')
       setEditOpen(false)
     } catch (e) {
@@ -295,6 +305,10 @@ export function GroupsPage() {
   }
 
   const handleDelete = async (g: GroupItem) => {
+    if (g.name === 'default') {
+      toast.error('默认分组 default 为系统内置分组，不可删除')
+      return
+    }
     const refs = g.credentialCount + g.clientKeyCount
     // 无引用：单层确认；有引用：二次确认 + force
     if (refs === 0) {
@@ -340,10 +354,17 @@ export function GroupsPage() {
 
   const handleBatchDelete = async () => {
     if (selectedNames.size === 0) return
-    const names = Array.from(selectedNames) as string[]
+    const allSelected = Array.from(selectedNames) as string[]
+    const names = allSelected.filter((name) => name !== 'default')
+    const skippedDefault = allSelected.length !== names.length
+    if (names.length === 0) {
+      toast.error('默认分组 default 为系统内置分组，不可删除')
+      return
+    }
     let selectedGroups: GroupItem[]
     try {
-      selectedGroups = (await listGroups()).groups.filter((group) => selectedNames.has(group.name))
+      const deletableSet = new Set(names)
+      selectedGroups = (await listGroups()).groups.filter((group) => deletableSet.has(group.name))
     } catch (error) {
       toast.error(extractErrorMessage(error))
       return
@@ -355,12 +376,13 @@ export function GroupsPage() {
       (acc, g) => acc + g.credentialCount + g.clientKeyCount,
       0,
     )
+    const defaultHint = skippedDefault ? '（已自动跳过内置分组 default）' : ''
 
     let force = false
     if (referencedGroups.length > 0) {
       const ok = await confirm({
         title: `批量强制删除 ${names.length} 个分组？`,
-        description: `选中的分组中，有 ${referencedGroups.length} 个分组正被 ${totalRefs} 处凭据/Key 引用。继续将级联清理所有引用（凭据移除分组标签，Key 解绑分组）。此操作不可撤销。`,
+        description: `选中的分组中，有 ${referencedGroups.length} 个分组正被 ${totalRefs} 处凭据/Key 引用。继续将级联清理所有引用（凭据移除分组标签，Key 解绑分组）。${defaultHint}此操作不可撤销。`,
         confirmText: '强制批量删除',
         destructive: true,
       })
@@ -369,7 +391,7 @@ export function GroupsPage() {
     } else {
       const ok = await confirm({
         title: `批量删除 ${names.length} 个分组？`,
-        description: `确定要删除选中的 ${names.length} 个分组吗？所选分组当前均无引用。此操作不可撤销。`,
+        description: `确定要删除选中的 ${names.length} 个分组吗？所选分组当前均无引用。${defaultHint}此操作不可撤销。`,
         confirmText: '确认删除',
         destructive: true,
       })
@@ -412,6 +434,11 @@ export function GroupsPage() {
         cell: (g) => (
           <div className="flex items-center gap-2">
             <span className="font-medium text-foreground">{g.name}</span>
+            {g.name === 'default' && (
+              <Badge variant="secondary" title="系统内置默认分组，不可改名或删除">
+                内置
+              </Badge>
+            )}
           </div>
         ),
       },
@@ -525,11 +552,12 @@ export function GroupsPage() {
         size="icon"
         variant="ghost"
         className="text-destructive hover:text-destructive"
+        disabled={g.name === 'default'}
         onClick={(e) => {
           e.stopPropagation()
           handleDelete(g)
         }}
-        title="删除"
+        title={g.name === 'default' ? '系统内置分组不可删除' : '删除'}
       >
         <Trash2 className="h-3.5 w-3.5" />
       </Button>
@@ -752,8 +780,13 @@ export function GroupsPage() {
                 <Input
                   value={editNewName}
                   onChange={(e) => setEditNewName(e.target.value)}
-                  disabled={updateGroup.isPending}
+                  disabled={updateGroup.isPending || editTarget?.name === 'default'}
                 />
+                {editTarget?.name === 'default' && (
+                  <p className="text-[11px] text-muted-foreground">
+                    系统内置默认分组不可改名，仅可调整备注与调度/防护策略。
+                  </p>
+                )}
               </div>
               <div className="space-y-1">
                 <label className="text-sm font-medium">备注</label>
