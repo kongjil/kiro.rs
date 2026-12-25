@@ -102,9 +102,12 @@ function AccountProxySetting() {
       queryClient.invalidateQueries({ queryKey: ['proxy-pool'] })
       queryClient.invalidateQueries({ queryKey: ['credentials'] })
       queryClient.invalidateQueries({ queryKey: ['proxy-quality-config'] })
-      toast.success(
-        `预检完成：已检查 ${result.checked} 条，干净 ${result.clean} 条，新增 ${result.generated} 条；账号 ${result.requiredCredentials} 个，干净 IP ${result.availableClean} 条，分配/更新 ${result.assigned} 个，删除旧链接 ${result.removed} 条。`
-      )
+      const msg = `预检完成：已检查 ${result.checked} 条，干净 ${result.clean} 条，脏 ${result.dirty} 条，错误 ${result.errors} 条，新增 ${result.generated} 条；账号 ${result.requiredCredentials} 个，干净 IP ${result.availableClean} 条，分配/更新 ${result.assigned} 个，删除旧链接 ${result.removed} 条。`
+      if (result.errors > 0) {
+        toast.warning(msg)
+      } else {
+        toast.success(msg)
+      }
     },
     onError: (error) => toast.error(`预检失败：${extractErrorMessage(error)}`),
   })
@@ -233,8 +236,17 @@ function AccountProxySetting() {
                   {proxy.credentialCount > 0 && <span>绑定 {proxy.credentialCount} 个账号</span>}
                 </div>
               </div>
-              <Badge variant={proxy.qualityStatus === 'clean' ? 'secondary' : 'outline'}>
-                {proxy.qualityStatus === 'clean' ? '纯净' : proxy.qualityStatus === 'dirty' ? '脏 IP' : proxy.qualityStatus === 'error' ? '检查错误' : '待检查'}
+              <Badge
+                variant={proxy.qualityStatus === 'clean' ? 'secondary' : 'outline'}
+                title={proxy.qualityReason}
+              >
+                {proxy.qualityStatus === 'clean'
+                  ? `纯净${proxy.qualityScore != null ? ` ${proxy.qualityScore}` : ''}`
+                  : proxy.qualityStatus === 'dirty'
+                    ? `脏 IP${proxy.qualityReason ? ` (${proxy.qualityReason})` : ''}`
+                    : proxy.qualityStatus === 'error'
+                      ? '检查异常'
+                      : '待检查'}
               </Badge>
             </div>
           ))}

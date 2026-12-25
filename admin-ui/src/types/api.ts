@@ -423,6 +423,8 @@ export interface ProxyQualityConfigResponse {
   precheckMinIps: number
   ipEchoUrl: string
   qualityUrl: string
+  hasQualityApiKey: boolean
+  qualityApiKeyMasked?: string
   autoAssign: boolean
 }
 
@@ -434,6 +436,7 @@ export interface SetProxyQualityConfigRequest {
   precheckMinIps?: number
   ipEchoUrl?: string
   qualityUrl?: string
+  qualityApiKey?: string
   autoAssign?: boolean
 }
 

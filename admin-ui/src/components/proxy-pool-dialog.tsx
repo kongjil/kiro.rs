@@ -80,6 +80,10 @@ export function ProxyPoolDialog({ open, onOpenChange, onSelectProxy }: ProxyPool
   const [precheckMinIps, setPrecheckMinIps] = useState<string | undefined>()
   const [qualityInterval, setQualityInterval] = useState<string | undefined>()
   const [qualityConcurrency, setQualityConcurrency] = useState<string | undefined>()
+  const [qualityUrlDraft, setQualityUrlDraft] = useState<string | undefined>()
+  const [ipEchoUrlDraft, setIpEchoUrlDraft] = useState<string | undefined>()
+  const [qualityApiKeyDraft, setQualityApiKeyDraft] = useState('')
+  const [showQualityEndpoints, setShowQualityEndpoints] = useState(false)
   const queryClient = useQueryClient()
 
   const { data, isLoading } = useQuery({
@@ -106,6 +110,9 @@ export function ProxyPoolDialog({ open, onOpenChange, onSelectProxy }: ProxyPool
       setPrecheckMinIps(undefined)
       setQualityInterval(undefined)
       setQualityConcurrency(undefined)
+      setQualityUrlDraft(undefined)
+      setIpEchoUrlDraft(undefined)
+      setQualityApiKeyDraft('')
     }
   }, [open])
 
@@ -127,6 +134,9 @@ export function ProxyPoolDialog({ open, onOpenChange, onSelectProxy }: ProxyPool
       precheckMinIps: parseIntDraft(precheckMinIps, qualityConfig?.precheckMinIps ?? 0, 0),
       intervalSecs: parseIntDraft(qualityInterval, qualityConfig?.intervalSecs ?? 6000, 60),
       concurrency: parseIntDraft(qualityConcurrency, qualityConfig?.concurrency ?? 10, 1, 64),
+      ...(qualityUrlDraft !== undefined ? { qualityUrl: qualityUrlDraft.trim() } : {}),
+      ...(ipEchoUrlDraft !== undefined ? { ipEchoUrl: ipEchoUrlDraft.trim() } : {}),
+      ...(qualityApiKeyDraft.trim() !== '' ? { qualityApiKey: qualityApiKeyDraft.trim() } : {}),
       autoAssign: true,
     }),
     onSuccess: (updated) => {
@@ -134,11 +144,25 @@ export function ProxyPoolDialog({ open, onOpenChange, onSelectProxy }: ProxyPool
       setPrecheckMinIps(undefined)
       setQualityInterval(undefined)
       setQualityConcurrency(undefined)
+      setQualityUrlDraft(undefined)
+      setIpEchoUrlDraft(undefined)
+      setQualityApiKeyDraft('')
       queryClient.setQueryData(['proxy-quality-config'], updated)
       toast.success('纯净度配置已保存')
       queryClient.invalidateQueries({ queryKey: ['proxy-quality-config'] })
     },
     onError: (err) => toast.error(`保存失败: ${extractErrorMessage(err)}`),
+  })
+
+  const clearQualityKeyMutation = useMutation({
+    mutationFn: () => setProxyQualityConfig({ qualityApiKey: '' }),
+    onSuccess: (updated) => {
+      setQualityApiKeyDraft('')
+      queryClient.setQueryData(['proxy-quality-config'], updated)
+      toast.success('已清除纯净度 API Key，后续自动使用免 Key 分片与双源备用降级')
+      queryClient.invalidateQueries({ queryKey: ['proxy-quality-config'] })
+    },
+    onError: (err) => toast.error(`清除失败: ${extractErrorMessage(err)}`),
   })
 
   const qualityToggleMutation = useMutation({
@@ -150,7 +174,12 @@ export function ProxyPoolDialog({ open, onOpenChange, onSelectProxy }: ProxyPool
   const qualityRunMutation = useMutation({
     mutationFn: runProxyQualityCheck,
     onSuccess: (res) => {
-      toast.success(`纯净度检查完成：干净 ${res.clean}，脏 ${res.dirty}，生成 ${res.generated}，分配 ${res.assigned}，删除旧链接 ${res.removed}`)
+      const msg = `纯净度检查完成：检查 ${res.checked}，干净 ${res.clean}，脏 ${res.dirty}，错误 ${res.errors}，生成 ${res.generated}，分配 ${res.assigned}，删除旧链接 ${res.removed}`
+      if (res.errors > 0) {
+        toast.warning(msg)
+      } else {
+        toast.success(msg)
+      }
       queryClient.invalidateQueries({ queryKey: ['proxy-pool'] })
       queryClient.invalidateQueries({ queryKey: ['credentials'] })
     },
@@ -456,13 +485,76 @@ export function ProxyPoolDialog({ open, onOpenChange, onSelectProxy }: ProxyPool
                 <Input type="number" min={0} value={precheckMinIps ?? String(qualityConfig?.precheckMinIps ?? 0)} onChange={(e) => setPrecheckMinIps(e.target.value)} className="mt-1 h-8" />
               </label>
             </div>
-            <div className="flex gap-2">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs text-muted-foreground">
+                  纯净度 API Key（可选，如 proxycheck.io 免费 1000 次/日密钥；留空自动按出口 IP 分片并启用双源免 Key 降级）
+                </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="h-6 px-2 text-xs"
+                  onClick={() => setShowQualityEndpoints((v) => !v)}
+                >
+                  {showQualityEndpoints ? '收起接口地址' : '自定义接口地址'}
+                </Button>
+              </div>
+              <div className="flex items-center gap-2">
+                <Input
+                  type="password"
+                  placeholder={
+                    qualityConfig?.hasQualityApiKey
+                      ? `已配置密钥（${qualityConfig.qualityApiKeyMasked ?? '***'}），留空保持不变`
+                      : '留空免 Key 运行，或填入 proxycheck.io API Key'
+                  }
+                  value={qualityApiKeyDraft}
+                  onChange={(e) => setQualityApiKeyDraft(e.target.value)}
+                  className="h-8 flex-1 font-mono text-xs"
+                />
+                {qualityConfig?.hasQualityApiKey && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-8 text-xs text-destructive hover:text-destructive"
+                    onClick={() => clearQualityKeyMutation.mutate()}
+                    disabled={clearQualityKeyMutation.isPending}
+                  >
+                    清除密钥
+                  </Button>
+                )}
+              </div>
+              {showQualityEndpoints && (
+                <div className="grid grid-cols-1 gap-2 pt-1">
+                  <label className="text-xs text-muted-foreground">
+                    纯净度风控接口 URL（须包含 {'{ip}'} 占位符，留空恢复默认）
+                    <Input
+                      value={qualityUrlDraft ?? (qualityConfig?.qualityUrl ?? '')}
+                      onChange={(e) => setQualityUrlDraft(e.target.value)}
+                      placeholder="https://proxycheck.io/v2/{ip}?vpn=1&asn=1&risk=1"
+                      className="mt-1 h-8 font-mono text-xs"
+                    />
+                  </label>
+                  <label className="text-xs text-muted-foreground">
+                    出口 IP 回显接口 URL（留空恢复默认）
+                    <Input
+                      value={ipEchoUrlDraft ?? (qualityConfig?.ipEchoUrl ?? '')}
+                      onChange={(e) => setIpEchoUrlDraft(e.target.value)}
+                      placeholder="https://api.ipify.org?format=json"
+                      className="mt-1 h-8 font-mono text-xs"
+                    />
+                  </label>
+                </div>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-2">
               <Button size="sm" variant="outline" onClick={() => saveQualityMutation.mutate()} disabled={saveQualityMutation.isPending}>保存配置</Button>
               <Button size="sm" onClick={() => qualityRunMutation.mutate()} disabled={qualityRunMutation.isPending || !qualityConfig?.enabled}>
                 <Activity className="h-3 w-3 mr-1" />
                 {qualityRunMutation.isPending ? '检查中...' : '立即检查并分配'}
               </Button>
-              <span className="text-xs text-muted-foreground self-center">默认 6000 秒 / 100 分钟，10 并发</span>
+              <span className="text-xs text-muted-foreground self-center">默认 6000 秒 / 100 分钟，6 小时同 IP 评分缓存</span>
             </div>
           </div>
 
@@ -590,10 +682,27 @@ export function ProxyPoolDialog({ open, onOpenChange, onSelectProxy }: ProxyPool
                       )}
                       {renderHealthBadge(proxy)}
                       {proxy.qualityStatus === 'clean' && (
-                        <Badge variant="outline" className="text-xs border-green-500/50 text-green-600 dark:text-green-400">纯净{proxy.qualityScore != null ? ` ${proxy.qualityScore}` : ''}</Badge>
+                        <Badge variant="outline" className="text-xs border-green-500/50 text-green-600 dark:text-green-400">
+                          纯净{proxy.qualityScore != null ? ` ${proxy.qualityScore}` : ''}
+                        </Badge>
                       )}
                       {proxy.qualityStatus === 'dirty' && (
-                        <Badge variant="outline" className="text-xs border-destructive/50 text-destructive">脏 IP</Badge>
+                        <Badge
+                          variant="outline"
+                          className="text-xs border-destructive/50 text-destructive"
+                          title={proxy.qualityReason ?? '未通过纯净度校验'}
+                        >
+                          脏 IP{proxy.qualityReason ? ` (${proxy.qualityReason})` : ''}
+                        </Badge>
+                      )}
+                      {proxy.qualityStatus === 'error' && (
+                        <Badge
+                          variant="outline"
+                          className="text-xs border-amber-500/50 text-amber-600 dark:text-amber-400"
+                          title={proxy.qualityReason ?? '纯净度检查异常'}
+                        >
+                          检查异常
+                        </Badge>
                       )}
                       {proxy.autoDetected && (
                         <Badge
@@ -623,6 +732,11 @@ export function ProxyPoolDialog({ open, onOpenChange, onSelectProxy }: ProxyPool
                         </span>
                       )}
                       {proxy.observedIp && <span className="text-xs text-muted-foreground">出口 {proxy.observedIp}</span>}
+                      {proxy.qualityStatus === 'error' && proxy.qualityReason && (
+                        <span className="text-xs text-amber-600 dark:text-amber-400 truncate max-w-[260px]" title={proxy.qualityReason}>
+                          原因: {proxy.qualityReason}
+                        </span>
+                      )}
                     </div>
                   </div>
                   <div className="flex items-center gap-1 shrink-0">

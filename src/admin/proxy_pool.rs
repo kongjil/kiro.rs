@@ -20,9 +20,10 @@ use futures::stream::{self, StreamExt};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// 健康检查探测端点：返回 204 No Content 的轻量公网地址，不依赖上游 Kiro。
 const PROXY_HEALTH_CHECK_URL: &str = "https://www.gstatic.com/generate_204";
@@ -35,7 +36,16 @@ pub const DEFAULT_QUALITY_INTERVAL_SECS: u64 = 6_000;
 pub const DEFAULT_QUALITY_CONCURRENCY: usize = 10;
 pub const DEFAULT_QUALITY_MIN_SCORE: u8 = 50;
 const DEFAULT_IP_ECHO_URL: &str = "https://api.ipify.org?format=json";
-const DEFAULT_QUALITY_URL: &str = "https://proxycheck.io/v2/{ip}?vpn=1&asn=1";
+const FALLBACK_IP_ECHO_URL: &str = "https://checkip.amazonaws.com";
+const LEGACY_DEFAULT_QUALITY_URL: &str = "https://proxycheck.io/v2/{ip}?vpn=1&asn=1";
+const DEFAULT_QUALITY_URL: &str = "https://proxycheck.io/v2/{ip}?vpn=1&asn=1&risk=1";
+const FALLBACK_IP_API_URL: &str = "http://ip-api.com/json/{ip}?fields=status,message,countryCode,isp,org,as,asname,mobile,proxy,hosting,query";
+const FALLBACK_IPWHOIS_URL: &str = "https://ipwho.is/{ip}";
+/// 同一出口 IP 风控评分缓存有效期（6 小时），大幅节省外部纯净度 API 日配额。
+const IP_SCORE_CACHE_TTL_SECS: i64 = 6 * 3600;
+const IP_SCORE_CACHE_MAX_ENTRIES: usize = 4096;
+/// 主纯净度接口配额耗尽后的直连冷却时间（1 小时）。
+const PRIMARY_QUOTA_COOLDOWN: Duration = Duration::from_secs(3600);
 const SID_PLACEHOLDER: &str = "{sid}";
 
 /// 代理健康状态
@@ -132,6 +142,9 @@ pub struct ProxyQualityConfig {
     pub ip_echo_url: String,
     #[serde(default = "default_quality_url")]
     pub quality_url: String,
+    /// 可选的纯净度服务 API Key（如 proxycheck.io 免费 1,000 次/日密钥）；不在配置查询接口明文回显。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_api_key: Option<String>,
     #[serde(default = "default_true")]
     pub auto_assign: bool,
 }
@@ -152,6 +165,7 @@ impl Default for ProxyQualityConfig {
             precheck_min_ips: 0,
             ip_echo_url: default_ip_echo_url(),
             quality_url: default_quality_url(),
+            quality_api_key: None,
             auto_assign: true,
         }
     }
@@ -166,12 +180,88 @@ impl ProxyQualityConfig {
         self.ip_echo_url = self.ip_echo_url.trim().to_string();
         self.quality_url = self.quality_url.trim().to_string();
         if self.ip_echo_url.is_empty() { self.ip_echo_url = default_ip_echo_url(); }
-        if self.quality_url.is_empty() { self.quality_url = default_quality_url(); }
+        let (stripped_url, embedded_key) = extract_and_strip_api_key_from_url(&self.quality_url);
+        self.quality_url = stripped_url;
+        if self.quality_url.is_empty() || self.quality_url == LEGACY_DEFAULT_QUALITY_URL {
+            self.quality_url = default_quality_url();
+        }
+        let explicit_key = self
+            .quality_api_key
+            .take()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
+        self.quality_api_key = explicit_key.or(embedded_key);
         self
+    }
+
+    pub fn masked_api_key(&self) -> Option<String> {
+        self.quality_api_key.as_deref().map(mask_api_key)
     }
 }
 
-fn validate_quality_endpoint_url(raw: &str, field: &str) -> anyhow::Result<()> {
+fn mask_api_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.is_empty() {
+        String::new()
+    } else if chars.len() <= 6 {
+        "***".to_string()
+    } else {
+        let prefix: String = chars[..2].iter().collect();
+        let suffix: String = chars[chars.len() - 2..].iter().collect();
+        format!("{prefix}***{suffix}")
+    }
+}
+
+/// 若用户在 `qualityUrl` 中直接粘贴了 `?key=xxx` / `&api_key=xxx`，自动提取到独立的
+/// `quality_api_key` 字段并从 URL 模板剥离，避免 `GET /api/admin/proxy-quality` 明文回显密钥。
+fn extract_and_strip_api_key_from_url(raw: &str) -> (String, Option<String>) {
+    let Some((base, rest)) = raw.split_once('?') else {
+        return (raw.to_string(), None);
+    };
+    let (query, fragment) = match rest.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (rest, None),
+    };
+    let mut kept = Vec::new();
+    let mut extracted: Option<String> = None;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = pair.split_once('=')
+            && matches!(k.trim().to_ascii_lowercase().as_str(), "key" | "api_key" | "apikey")
+        {
+            let decoded = urlencoding::decode(v)
+                .map(|cow| cow.into_owned())
+                .unwrap_or_else(|_| v.to_string());
+            let trimmed = decoded.trim().to_string();
+            if !trimmed.is_empty() && extracted.is_none() {
+                extracted = Some(trimmed);
+            }
+            continue;
+        }
+        kept.push(pair);
+    }
+    let mut rebuilt = base.to_string();
+    if !kept.is_empty() {
+        rebuilt.push('?');
+        rebuilt.push_str(&kept.join("&"));
+    }
+    if let Some(frag) = fragment {
+        rebuilt.push('#');
+        rebuilt.push_str(frag);
+    }
+    (rebuilt, extracted)
+}
+
+fn validate_quality_endpoint_url(raw: &str, field: &str, require_ip_placeholder: bool) -> anyhow::Result<()> {
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        anyhow::bail!("{} 不能包含空白或控制字符", field);
+    }
+    if require_ip_placeholder && !raw.contains("{ip}") {
+        anyhow::bail!("{} 必须包含 {{ip}} 占位符", field);
+    }
     let sample = raw.replace("{ip}", "1.1.1.1");
     let parsed = reqwest::Url::parse(&sample)
         .map_err(|e| anyhow::anyhow!("{} 不是有效的 URL: {}", field, e))?;
@@ -230,6 +320,10 @@ pub struct QualityRunSummary {
     pub clean: usize,
     pub dirty: usize,
     pub errors: usize,
+    /// 第二阶段（已成功经代理拿到出口 IP，但外部纯净度 API 全部失败/限流）错误数。
+    /// 用于区分「代理本身断连」与「外部纯净度服务故障」，防止风控接口故障时无休止生成 `{sid}` 候选。
+    #[serde(skip)]
+    pub stage2_errors: usize,
     pub disabled: usize,
     pub generated: usize,
 }
@@ -246,6 +340,29 @@ struct QualityResult {
     score: Option<u8>,
     dirty: bool,
     reason: Option<String>,
+}
+
+enum InspectOutcome {
+    Ok(QualityResult),
+    Stage1Error(String),
+    Stage2Error { ip: String, error: String },
+}
+
+#[derive(Debug, Clone)]
+struct CachedIpQuality {
+    checked_at_epoch: i64,
+    cache_sig: String,
+    score: Option<u8>,
+    dirty: bool,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct QualityQuotaCooldown {
+    /// 本机直连请求主源（如免 Key proxycheck.io 100 次/日）配额耗尽冷却截止时刻。
+    direct_until: Option<Instant>,
+    /// 主源全局冷却截止时刻（如绑定 API Key 后账号级 1,000 次/日配额耗尽）。
+    global_until: Option<Instant>,
 }
 
 /// 一次探测回写后的状态迁移结果，用于摘要统计
@@ -271,6 +388,12 @@ pub struct ProxyPoolManager {
     templates_path: Option<PathBuf>,
     quality_config: Mutex<ProxyQualityConfig>,
     quality_config_path: Option<PathBuf>,
+    /// 出口 IP 固有风控结果缓存（6 小时 TTL），跨轮与重启复用，避免重复消耗外部 API 配额。
+    ip_score_cache: Mutex<HashMap<String, CachedIpQuality>>,
+    /// 主纯净度接口配额耗尽冷却状态。
+    quota_cooldown: Mutex<QualityQuotaCooldown>,
+    #[cfg(test)]
+    test_fallback_override: Mutex<Option<(String, String)>>,
     /// 串行化纯净度调度：一轮结束会删除旧链接，与另一轮并发会误删对方刚检出的链接。
     quality_run_lock: tokio::sync::Mutex<()>,
 }
@@ -361,6 +484,7 @@ impl ProxyPoolManager {
             .normalized();
 
         let next_id = entries.iter().map(|e| e.id).max().unwrap_or(0) + 1;
+        let ip_score_cache = hydrate_ip_score_cache(&entries, &quality_config);
 
         Self {
             entries: Mutex::new(entries),
@@ -371,6 +495,10 @@ impl ProxyPoolManager {
             templates_path,
             quality_config: Mutex::new(quality_config),
             quality_config_path,
+            ip_score_cache: Mutex::new(ip_score_cache),
+            quota_cooldown: Mutex::new(QualityQuotaCooldown::default()),
+            #[cfg(test)]
+            test_fallback_override: Mutex::new(None),
             quality_run_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -491,12 +619,17 @@ impl ProxyPoolManager {
 
     pub fn delete(&self, id: u64) -> anyhow::Result<()> {
         let mut entries = self.entries.lock();
+        let template = entries
+            .iter()
+            .find(|e| e.id == id && !e.auto_detected)
+            .and_then(|e| e.source_template.clone().or_else(|| derive_template(&e.url)));
         let len_before = entries.len();
         entries.retain(|e| e.id != id);
         if entries.len() == len_before {
             anyhow::bail!("代理不存在: {}", id);
         }
         drop(entries);
+        self.remember_template(template);
         self.persist()?;
         Ok(())
     }
@@ -504,7 +637,7 @@ impl ProxyPoolManager {
     /// 设置代理启用/禁用状态
     ///
     /// 用户手动启用时清除「健康检查自动禁用」标记与连续失败计数，
-    /// 让该代理重新参与健康检查与分配。
+    /// 若此前处于纯净度判脏/检查错误状态也重置为 `Unknown`，让该代理重新参与探测与分配。
     pub fn set_enabled(&self, id: u64, enabled: bool) -> anyhow::Result<()> {
         let mut entries = self.entries.lock();
         let entry = entries
@@ -515,6 +648,13 @@ impl ProxyPoolManager {
         entry.auto_disabled = false;
         if enabled {
             entry.consecutive_failures = 0;
+            if matches!(
+                entry.quality_status,
+                ProxyQualityStatus::Dirty | ProxyQualityStatus::Error
+            ) {
+                entry.quality_status = ProxyQualityStatus::Unknown;
+                entry.quality_reason = None;
+            }
         }
         drop(entries);
         self.persist()?;
@@ -544,16 +684,33 @@ impl ProxyPoolManager {
             })
     }
 
-    /// 获取所有「可用于分配」的代理 URL：已启用且非 Unhealthy
+    /// 获取所有「可用于分配」的代理 URL：已启用且非 Unhealthy。
+    ///
+    /// 开启纯净度检查时优先只返回 `Clean` 代理；仅当全池无任何 `Clean` 代理且存在连通健康但
+    /// 外部纯净度接口报错（`Error`）的代理时，才将这类健康非脏代理作为降级兜底，防止第三方风控
+    /// 服务全部故障时凭据故障转移无代理可换而掉回直连。
     pub fn assignable_urls(&self) -> Vec<String> {
         let quality_enabled = self.quality_config.lock().enabled;
-        self.entries
-            .lock()
+        let entries = self.entries.lock();
+        let primary: Vec<String> = entries
             .iter()
             .filter(|e| {
                 e.enabled
                     && e.health != ProxyHealth::Unhealthy
                     && (!quality_enabled || e.quality_status == ProxyQualityStatus::Clean)
+                    && (!e.auto_detected || Self::detected_entry_shareable(e))
+            })
+            .map(|e| e.url.clone())
+            .collect();
+        if !primary.is_empty() || !quality_enabled {
+            return primary;
+        }
+        entries
+            .iter()
+            .filter(|e| {
+                e.enabled
+                    && e.health == ProxyHealth::Healthy
+                    && e.quality_status == ProxyQualityStatus::Error
                     && (!e.auto_detected || Self::detected_entry_shareable(e))
             })
             .map(|e| e.url.clone())
@@ -872,15 +1029,171 @@ impl ProxyPoolManager {
 
     pub fn set_quality_config(&self, config: ProxyQualityConfig) -> anyhow::Result<ProxyQualityConfig> {
         let config = config.normalized();
-        validate_quality_endpoint_url(&config.ip_echo_url, "ipEchoUrl")?;
-        validate_quality_endpoint_url(&config.quality_url, "qualityUrl")?;
+        validate_quality_endpoint_url(&config.ip_echo_url, "ipEchoUrl", false)?;
+        validate_quality_endpoint_url(&config.quality_url, "qualityUrl", true)?;
         let mut guard = self.quality_config.lock();
+        let scoring_changed = guard.quality_url != config.quality_url
+            || guard.quality_api_key != config.quality_api_key
+            || guard.min_score != config.min_score;
         if let Some(path) = &self.quality_config_path {
             let json = serde_json::to_string_pretty(&config)?;
             crate::model::config::atomic_write_file(path, json.as_bytes())?;
         }
         *guard = config.clone();
+        drop(guard);
+        if scoring_changed {
+            self.ip_score_cache.lock().clear();
+            *self.quota_cooldown.lock() = QualityQuotaCooldown::default();
+        }
         Ok(config)
+    }
+
+    fn lookup_cached_ip_quality(&self, ip: &str, cache_sig: &str) -> Option<QualityResult> {
+        let now_epoch = chrono::Utc::now().timestamp();
+        let guard = self.ip_score_cache.lock();
+        let cached = guard.get(ip)?;
+        if cached.cache_sig != cache_sig
+            || now_epoch.saturating_sub(cached.checked_at_epoch) >= IP_SCORE_CACHE_TTL_SECS
+        {
+            return None;
+        }
+        Some(QualityResult {
+            ip: Some(ip.to_string()),
+            score: cached.score,
+            dirty: cached.dirty,
+            reason: cached.reason.clone(),
+        })
+    }
+
+    fn store_cached_ip_quality(&self, ip: &str, cache_sig: String, parsed: &ParsedQuality) {
+        let now_epoch = chrono::Utc::now().timestamp();
+        let mut guard = self.ip_score_cache.lock();
+        if guard.len() >= IP_SCORE_CACHE_MAX_ENTRIES && !guard.contains_key(ip) {
+            guard.retain(|_, v| now_epoch.saturating_sub(v.checked_at_epoch) < IP_SCORE_CACHE_TTL_SECS);
+            if guard.len() >= IP_SCORE_CACHE_MAX_ENTRIES
+                && let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.checked_at_epoch)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(
+            ip.to_string(),
+            CachedIpQuality {
+                checked_at_epoch: now_epoch,
+                cache_sig,
+                score: parsed.score,
+                dirty: parsed.dirty,
+                reason: parsed.reason.clone(),
+            },
+        );
+    }
+
+    async fn fetch_exit_ip_via_proxy(
+        via_proxy: &reqwest::Client,
+        ip_echo_url: &str,
+    ) -> anyhow::Result<String> {
+        let primary_resp = via_proxy.get(ip_echo_url).send().await;
+        let ip_body = match primary_resp {
+            Ok(resp) if resp.status().is_success() => resp.text().await?,
+            Ok(resp) if ip_echo_url == DEFAULT_IP_ECHO_URL => {
+                let primary_status = resp.status();
+                let fallback_resp = via_proxy
+                    .get(FALLBACK_IP_ECHO_URL)
+                    .send()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("出口 IP 服务返回 {}", primary_status))?;
+                if !fallback_resp.status().is_success() {
+                    anyhow::bail!("出口 IP 服务返回 {}", primary_status);
+                }
+                fallback_resp.text().await?
+            }
+            Ok(resp) => anyhow::bail!("出口 IP 服务返回 {}", resp.status()),
+            Err(err) => return Err(err.into()),
+        };
+
+        let raw_ip = extract_exit_ip_text(&ip_body)
+            .ok_or_else(|| anyhow::anyhow!("出口 IP 服务响应中没有 ip 字段"))?;
+        // 严格校验为合法 IPv4/IPv6，防止不可信代理返回恶意字符串注入 qualityUrl 触发 SSRF
+        let parsed_ip: std::net::IpAddr = raw_ip
+            .trim()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("出口 IP 服务返回了非法 IP 地址"))?;
+        Ok(parsed_ip.to_string())
+    }
+
+    async fn query_single_quality_endpoint(
+        client: &reqwest::Client,
+        url: &str,
+        ip: &str,
+        min_score: u8,
+    ) -> Result<ParsedQuality, PurityApiError> {
+        let response = client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| PurityApiError::Transport(sanitize_quality_error(&e.to_string())))?;
+        let status = response.status();
+        let status_code = status.as_u16();
+        let text = response
+            .text()
+            .await
+            .map_err(|e| PurityApiError::Transport(sanitize_quality_error(&e.to_string())))?;
+
+        if !status.is_success() {
+            // 部分风控服务在 402/403/429 时仍返回 JSON message，尝试提取明确原因
+            if let Ok(body) = serde_json::from_str::<Value>(&text)
+                && let Err(rejected @ PurityApiError::UpstreamRejected { .. }) =
+                    parse_quality_payload(&body, ip, min_score)
+            {
+                return Err(rejected);
+            }
+            return Err(PurityApiError::HttpStatus {
+                code: status_code,
+                quota_exhausted: matches!(status_code, 402 | 403 | 429),
+            });
+        }
+
+        let body: Value = serde_json::from_str(&text).map_err(|_| {
+            PurityApiError::InvalidPayload("纯净度服务返回非 JSON 响应".to_string())
+        })?;
+        parse_quality_payload(&body, ip, min_score)
+    }
+
+    async fn query_dual_consensus_fallbacks(
+        &self,
+        direct: &reqwest::Client,
+        ip: &str,
+        min_score: u8,
+    ) -> Result<ParsedQuality, PurityApiError> {
+        #[cfg(test)]
+        let (tpl_a, tpl_b) = self
+            .test_fallback_override
+            .lock()
+            .clone()
+            .unwrap_or_else(|| {
+                (
+                    FALLBACK_IP_API_URL.to_string(),
+                    FALLBACK_IPWHOIS_URL.to_string(),
+                )
+            });
+        #[cfg(not(test))]
+        let (tpl_a, tpl_b) = (FALLBACK_IP_API_URL, FALLBACK_IPWHOIS_URL);
+
+        let ip_api_url = tpl_a.replace("{ip}", ip);
+        let ipwho_url = tpl_b.replace("{ip}", ip);
+        let (r_ipapi, r_ipwho) = tokio::join!(
+            Self::query_single_quality_endpoint(direct, &ip_api_url, ip, min_score),
+            Self::query_single_quality_endpoint(direct, &ipwho_url, ip, min_score),
+        );
+        match (r_ipapi, r_ipwho) {
+            (Ok(a), Ok(b)) => Ok(merge_parsed_qualities(a, b, min_score)),
+            (Ok(a), Err(_)) => Ok(a),
+            (Err(_), Ok(b)) => Ok(b),
+            (Err(err_a), Err(_)) => Err(err_a),
+        }
     }
 
     async fn inspect_quality(
@@ -888,59 +1201,159 @@ impl ProxyPoolManager {
         proxy: &ProxyConfig,
         config: &ProxyQualityConfig,
         direct: &reqwest::Client,
-    ) -> anyhow::Result<QualityResult> {
-        let proxy = proxy.clone();
-        let via_proxy = build_client(Some(&proxy), PROXY_PROBE_TIMEOUT_SECS, self.tls_backend)?;
-        let ip_response = via_proxy.get(&config.ip_echo_url).send().await?;
-        if !ip_response.status().is_success() {
-            anyhow::bail!("出口 IP 服务返回 {}", ip_response.status());
-        }
-        let ip_body = ip_response.text().await?;
-        let raw_ip = serde_json::from_str::<Value>(&ip_body)
-            .ok()
-            .and_then(|v| v.get("ip").and_then(Value::as_str).map(str::to_owned))
-            .or_else(|| {
-                let value = ip_body.trim();
-                (!value.is_empty() && value.len() <= 128).then(|| value.to_string())
-            })
-            .ok_or_else(|| anyhow::anyhow!("出口 IP 服务响应中没有 ip 字段"))?;
-        // 严格校验为合法 IPv4/IPv6，防止不可信代理返回恶意字符串注入 qualityUrl 触发 SSRF
-        let parsed_ip: std::net::IpAddr = raw_ip
-            .trim()
-            .parse()
-            .map_err(|_| anyhow::anyhow!("出口 IP 服务返回了非法 IP 地址"))?;
-        let ip = parsed_ip.to_string();
+    ) -> InspectOutcome {
+        let via_proxy = match build_client(Some(proxy), PROXY_PROBE_TIMEOUT_SECS, self.tls_backend) {
+            Ok(client) => client,
+            Err(err) => return InspectOutcome::Stage1Error(sanitize_quality_error(&err.to_string())),
+        };
+        let ip = match Self::fetch_exit_ip_via_proxy(&via_proxy, &config.ip_echo_url).await {
+            Ok(ip) => ip,
+            Err(err) => return InspectOutcome::Stage1Error(sanitize_quality_error(&err.to_string())),
+        };
 
-        let quality_url = config.quality_url.replace("{ip}", &ip);
-        let quality_response = direct.get(quality_url).send().await?;
-        if !quality_response.status().is_success() {
-            anyhow::bail!("纯净度服务返回 {}", quality_response.status());
+        let cache_sig = quality_cache_signature(config);
+        if let Some(cached) = self.lookup_cached_ip_quality(&ip, &cache_sig) {
+            return InspectOutcome::Ok(cached);
         }
-        let body: Value = quality_response.json().await?;
-        let details = body.get(&ip).or_else(|| body.get("data")).unwrap_or(&body);
-        let score = details
-            .get("score").or_else(|| details.get("risk"))
-            .and_then(parse_score)
-            .map(|value| if details.get("score").is_some() { value } else { 100u8.saturating_sub(value) });
-        let proxy_flag = quality_flag(details, &["proxy", "is_proxy"]);
-        let vpn = quality_flag(details, &["vpn", "is_vpn"]);
-        let tor = quality_flag(details, &["tor", "is_tor"]);
-        let hosting = quality_flag(details, &["hosting", "is_hosting", "datacenter"]);
-        let mut reasons = Vec::new();
-        if proxy_flag { reasons.push("proxy"); }
-        if vpn { reasons.push("vpn"); }
-        if tor { reasons.push("tor"); }
-        if hosting { reasons.push("hosting"); }
-        if let Some(score) = score.filter(|value| *value < config.min_score) {
-            reasons.push("score_low");
-            return Ok(QualityResult { ip: Some(ip), score: Some(score), dirty: true, reason: Some(reasons.join(",")) });
+
+        let effective_primary_url = build_effective_quality_url(
+            &config.quality_url,
+            &ip,
+            config.quality_api_key.as_deref(),
+        );
+        #[cfg(test)]
+        let has_test_fallback = self.test_fallback_override.lock().is_some();
+        #[cfg(not(test))]
+        let has_test_fallback = false;
+        let fallback_eligible =
+            is_builtin_fallback_eligible(&config.quality_url) || has_test_fallback;
+        let has_api_key = config
+            .quality_api_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty())
+            || url_contains_api_key_param(&config.quality_url);
+
+        let now = Instant::now();
+        let (skip_direct_primary, skip_all_primary) = if fallback_eligible {
+            let cd = self.quota_cooldown.lock();
+            (
+                cd.direct_until.is_some_and(|until| now < until),
+                cd.global_until.is_some_and(|until| now < until),
+            )
+        } else {
+            (false, false)
+        };
+
+        let mut primary_err: Option<PurityApiError> = None;
+
+        // 第 1 层：本机直连请求主纯净度接口（零代理流量损耗）
+        if !skip_all_primary && !skip_direct_primary {
+            match Self::query_single_quality_endpoint(
+                direct,
+                &effective_primary_url,
+                &ip,
+                config.min_score,
+            )
+            .await
+            {
+                Ok(parsed) => {
+                    self.store_cached_ip_quality(&ip, cache_sig, &parsed);
+                    return InspectOutcome::Ok(QualityResult {
+                        ip: Some(ip),
+                        score: parsed.score,
+                        dirty: parsed.dirty,
+                        reason: parsed.reason,
+                    });
+                }
+                Err(err) => {
+                    if fallback_eligible && err.is_quota_exhausted() {
+                        let mut cd = self.quota_cooldown.lock();
+                        let deadline = Instant::now() + PRIMARY_QUOTA_COOLDOWN;
+                        if has_api_key {
+                            let newly_cooled = cd.global_until.is_none_or(|u| Instant::now() >= u);
+                            cd.global_until = Some(deadline);
+                            drop(cd);
+                            if newly_cooled {
+                                tracing::warn!(
+                                    "主纯净度接口 API Key 配额已耗尽或限流（{}），自动切换双源免 Key 备用接口（冷却 {}s）",
+                                    err.display_reason(),
+                                    PRIMARY_QUOTA_COOLDOWN.as_secs()
+                                );
+                            }
+                        } else {
+                            let newly_cooled = cd.direct_until.is_none_or(|u| Instant::now() >= u);
+                            cd.direct_until = Some(deadline);
+                            drop(cd);
+                            if newly_cooled {
+                                tracing::warn!(
+                                    "主纯净度接口本机直连免 Key 配额已耗尽（{}），自动启用按代理出口 IP 分片查询与双源备用降级（直连冷却 {}s）",
+                                    err.display_reason(),
+                                    PRIMARY_QUOTA_COOLDOWN.as_secs()
+                                );
+                            }
+                        }
+                    }
+                    primary_err = Some(err);
+                }
+            }
         }
-        Ok(QualityResult {
-            ip: Some(ip),
-            score,
-            dirty: !reasons.is_empty(),
-            reason: (!reasons.is_empty()).then(|| reasons.join(",")),
-        })
+
+        // 第 2 层：当使用免 Key proxycheck.io 且本机直连 100 次/日耗尽时，改走被测代理自身出口 IP 请求 proxycheck.io
+        // （proxycheck.io 免 Key 额度按源 IP 独立计费 100 次/日，单次响应 < 1KB，可继续保留原生 0–100 risk 评分与完整标签）
+        let try_via_proxy_primary = fallback_eligible
+            && !has_api_key
+            && !skip_all_primary
+            && (skip_direct_primary
+                || primary_err
+                    .as_ref()
+                    .is_some_and(PurityApiError::is_quota_exhausted));
+        if try_via_proxy_primary {
+            if let Ok(parsed) = Self::query_single_quality_endpoint(
+                &via_proxy,
+                &effective_primary_url,
+                &ip,
+                config.min_score,
+            )
+            .await
+            {
+                self.store_cached_ip_quality(&ip, cache_sig, &parsed);
+                return InspectOutcome::Ok(QualityResult {
+                    ip: Some(ip),
+                    score: parsed.score,
+                    dirty: parsed.dirty,
+                    reason: parsed.reason,
+                });
+            }
+        }
+
+        // 第 3 层：双源互补免 Key 备用风控源（ip-api.com 代理/VPN 黑名单 + ipwho.is RIR 机房托管 ASN 识别）
+        if fallback_eligible {
+            match self
+                .query_dual_consensus_fallbacks(direct, &ip, config.min_score)
+                .await
+            {
+                Ok(parsed) => {
+                    self.store_cached_ip_quality(&ip, cache_sig, &parsed);
+                    return InspectOutcome::Ok(QualityResult {
+                        ip: Some(ip),
+                        score: parsed.score,
+                        dirty: parsed.dirty,
+                        reason: parsed.reason,
+                    });
+                }
+                Err(fb_err) => {
+                    let err_msg = primary_err
+                        .map(|p| format!("{}; fallback_failed: {}", p.display_reason(), fb_err.display_reason()))
+                        .unwrap_or_else(|| fb_err.display_reason());
+                    return InspectOutcome::Stage2Error { ip, error: err_msg };
+                }
+            }
+        }
+
+        let reason = primary_err
+            .map(|e| e.display_reason())
+            .unwrap_or_else(|| "纯净度检查未知错误".to_string());
+        InspectOutcome::Stage2Error { ip, error: reason }
     }
 
     #[allow(dead_code)]
@@ -975,8 +1388,9 @@ impl ProxyPoolManager {
                     if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
                         entry.last_quality_checked_at = Some(chrono::Utc::now().to_rfc3339());
                         entry.quality_status = ProxyQualityStatus::Error;
-                        entry.quality_reason = Some(error.to_string());
+                        entry.quality_reason = Some(sanitize_quality_error(&error.to_string()));
                         summary.errors += 1;
+                        summary.stage2_errors += 1;
                     }
                 }
                 return summary;
@@ -984,7 +1398,7 @@ impl ProxyPoolManager {
         };
 
         let concurrency = config.concurrency.clamp(1, 64);
-        let results: Vec<(u64, anyhow::Result<QualityResult>)> = stream::iter(targets)
+        let results: Vec<(u64, InspectOutcome)> = stream::iter(targets)
             .map(|(id, proxy)| {
                 let config = config.clone();
                 let direct = direct.clone();
@@ -996,11 +1410,11 @@ impl ProxyPoolManager {
         let mut summary = QualityRunSummary { checked: results.len(), ..Default::default() };
         {
             let mut entries = self.entries.lock();
-            for (id, result) in results {
+            for (id, outcome) in results {
                 let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) else { continue };
                 entry.last_quality_checked_at = Some(chrono::Utc::now().to_rfc3339());
-                match result {
-                    Ok(result) => {
+                match outcome {
+                    InspectOutcome::Ok(result) => {
                         entry.observed_ip = result.ip.clone();
                         entry.quality_score = result.score;
                         entry.quality_reason = result.reason.clone();
@@ -1024,10 +1438,17 @@ impl ProxyPoolManager {
                             summary.errors += 1;
                         }
                     }
-                    Err(error) => {
+                    InspectOutcome::Stage1Error(error) => {
                         entry.quality_status = ProxyQualityStatus::Error;
-                        entry.quality_reason = Some(error.to_string());
+                        entry.quality_reason = Some(error);
                         summary.errors += 1;
+                    }
+                    InspectOutcome::Stage2Error { ip, error } => {
+                        entry.observed_ip = Some(ip);
+                        entry.quality_status = ProxyQualityStatus::Error;
+                        entry.quality_reason = Some(error);
+                        summary.errors += 1;
+                        summary.stage2_errors += 1;
                     }
                 }
             }
@@ -1142,14 +1563,453 @@ impl ProxyPoolManager {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ParsedQuality {
+    score: Option<u8>,
+    dirty: bool,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum PurityApiError {
+    UpstreamRejected {
+        status: String,
+        message: String,
+        quota_exhausted: bool,
+    },
+    HttpStatus {
+        code: u16,
+        quota_exhausted: bool,
+    },
+    InvalidPayload(String),
+    Transport(String),
+}
+
+impl PurityApiError {
+    fn is_quota_exhausted(&self) -> bool {
+        match self {
+            Self::UpstreamRejected { quota_exhausted, .. } => *quota_exhausted,
+            Self::HttpStatus { quota_exhausted, .. } => *quota_exhausted,
+            _ => false,
+        }
+    }
+
+    fn display_reason(&self) -> String {
+        match self {
+            Self::UpstreamRejected { status, message, .. } => {
+                format!("upstream_{status}: {message}")
+            }
+            Self::HttpStatus { code, .. } => format!("纯净度服务返回 HTTP {code}"),
+            Self::InvalidPayload(msg) => msg.clone(),
+            Self::Transport(msg) => msg.clone(),
+        }
+    }
+}
+
+fn quality_cache_signature(config: &ProxyQualityConfig) -> String {
+    let key_tag = config
+        .quality_api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(mask_api_key)
+        .unwrap_or_default();
+    format!("{}|{}|{}", config.quality_url, key_tag, config.min_score)
+}
+
+fn hydrate_ip_score_cache(
+    entries: &[ProxyEntry],
+    config: &ProxyQualityConfig,
+) -> HashMap<String, CachedIpQuality> {
+    let mut cache = HashMap::new();
+    let now_epoch = chrono::Utc::now().timestamp();
+    let cache_sig = quality_cache_signature(config);
+    for entry in entries {
+        if !matches!(
+            entry.quality_status,
+            ProxyQualityStatus::Clean | ProxyQualityStatus::Dirty
+        ) {
+            continue;
+        }
+        // `duplicate_exit_ip` 是单轮运行期去重结论，并非该 IP 固有脏标签，严禁写入跨轮评分缓存
+        if entry.quality_reason.as_deref() == Some("duplicate_exit_ip") {
+            continue;
+        }
+        // 仅复用携带明确评分的近期记录，使旧版缺省 `&risk=1` 留下的无评分条目在升级后自动重评一次
+        if entry.quality_score.is_none() {
+            continue;
+        }
+        let Some(raw_ip) = entry.observed_ip.as_deref() else {
+            continue;
+        };
+        let Ok(parsed_ip) = raw_ip.trim().parse::<std::net::IpAddr>() else {
+            continue;
+        };
+        let Some(checked_ts) = entry
+            .last_quality_checked_at
+            .as_deref()
+            .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+            .map(|dt| dt.timestamp())
+        else {
+            continue;
+        };
+        if now_epoch.saturating_sub(checked_ts) >= IP_SCORE_CACHE_TTL_SECS {
+            continue;
+        }
+        cache.insert(
+            parsed_ip.to_string(),
+            CachedIpQuality {
+                checked_at_epoch: checked_ts,
+                cache_sig: cache_sig.clone(),
+                score: entry.quality_score,
+                dirty: entry.quality_status == ProxyQualityStatus::Dirty,
+                reason: entry.quality_reason.clone(),
+            },
+        );
+    }
+    cache
+}
+
+fn extract_exit_ip_text(ip_body: &str) -> Option<String> {
+    if let Ok(v) = serde_json::from_str::<Value>(ip_body) {
+        if let Some(ip) = v
+            .get("ip")
+            .or_else(|| v.get("origin"))
+            .or_else(|| v.get("query"))
+            .and_then(Value::as_str)
+        {
+            let first = ip.split(',').next().unwrap_or(ip).trim();
+            if !first.is_empty() && first.len() <= 128 {
+                return Some(first.to_string());
+            }
+        }
+    }
+    let value = ip_body.trim();
+    (!value.is_empty() && value.len() <= 128 && !value.starts_with('{') && !value.starts_with('<'))
+        .then(|| value.split(',').next().unwrap_or(value).trim().to_string())
+}
+
+fn is_proxycheck_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "proxycheck.io" || h.ends_with(".proxycheck.io")
+}
+
+fn is_builtin_fallback_eligible(quality_url: &str) -> bool {
+    let sample = quality_url.replace("{ip}", "1.1.1.1");
+    reqwest::Url::parse(&sample)
+        .ok()
+        .and_then(|u| u.host_str().map(is_proxycheck_host))
+        .unwrap_or(false)
+}
+
+fn url_contains_api_key_param(quality_url: &str) -> bool {
+    let sample = quality_url.replace("{ip}", "1.1.1.1");
+    reqwest::Url::parse(&sample)
+        .ok()
+        .is_some_and(|u| {
+            u.query_pairs().any(|(k, v)| {
+                matches!(k.to_ascii_lowercase().as_str(), "key" | "api_key" | "apikey")
+                    && !v.trim().is_empty()
+            })
+        })
+}
+
+fn build_effective_quality_url(template: &str, ip: &str, api_key: Option<&str>) -> String {
+    let replaced = template.replace("{ip}", ip);
+    let Ok(mut parsed) = reqwest::Url::parse(&replaced) else {
+        return replaced;
+    };
+    let is_proxycheck = parsed.host_str().is_some_and(is_proxycheck_host);
+    let existing_keys: Vec<String> = parsed
+        .query_pairs()
+        .map(|(k, _)| k.to_ascii_lowercase())
+        .collect();
+    let has_risk = existing_keys.iter().any(|k| k == "risk");
+    let has_key = existing_keys
+        .iter()
+        .any(|k| matches!(k.as_str(), "key" | "api_key" | "apikey"));
+
+    if is_proxycheck && parsed.path().starts_with("/v2/") && !has_risk {
+        parsed.query_pairs_mut().append_pair("risk", "1");
+    }
+    if !has_key
+        && let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty())
+    {
+        parsed.query_pairs_mut().append_pair("key", key);
+    }
+    parsed.to_string()
+}
+
+fn sanitize_quality_error(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for token in raw.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let cleaned = redact_url_token(token);
+        out.push_str(&cleaned);
+    }
+    truncate_chars(&out, 160)
+}
+
+fn redact_url_token(token: &str) -> String {
+    let trimmed = token.trim_matches(|c| matches!(c, '(' | ')' | '"' | '\'' | ',' | ';'));
+    let prefix_len = token.find(trimmed).unwrap_or(0);
+    let prefix = &token[..prefix_len];
+    let suffix = &token[prefix_len + trimmed.len()..];
+
+    let masked_auth = if trimmed.contains("://") && trimmed.contains('@') {
+        mask_proxy_url(trimmed)
+    } else {
+        trimmed.to_string()
+    };
+
+    let sanitized = if let Some((base, query)) = masked_auth.split_once('?') {
+        let pairs: Vec<String> = query
+            .split('&')
+            .map(|pair| {
+                if let Some((k, _)) = pair.split_once('=')
+                    && matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "key" | "api_key" | "apikey" | "token" | "access_token"
+                    )
+                {
+                    format!("{k}=***")
+                } else {
+                    pair.to_string()
+                }
+            })
+            .collect();
+        format!("{base}?{}", pairs.join("&"))
+    } else {
+        masked_auth
+    };
+    format!("{prefix}{sanitized}{suffix}")
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn is_quota_message(status_lower: &str, msg_lower: &str) -> bool {
+    status_lower == "denied"
+        || msg_lower.contains("queries exhausted")
+        || msg_lower.contains("limit exceeded")
+        || msg_lower.contains("monthly limit")
+        || msg_lower.contains("daily limit")
+        || msg_lower.contains("rate limit")
+        || msg_lower.contains("too many requests")
+        || msg_lower.contains("quota")
+}
+
+fn has_recognized_quality_fields(details: &Value) -> bool {
+    const KNOWN_KEYS: &[&str] = &[
+        "proxy",
+        "is_proxy",
+        "abuser",
+        "is_abuser",
+        "vpn",
+        "is_vpn",
+        "tor",
+        "is_tor",
+        "hosting",
+        "is_hosting",
+        "datacenter",
+        "is_datacenter",
+        "score",
+        "risk",
+        "fraud_score",
+        "type",
+        "company",
+        "connection",
+        "security",
+        "asn",
+        "as",
+    ];
+    KNOWN_KEYS.iter().any(|k| details.get(*k).is_some())
+}
+
+fn merge_parsed_qualities(a: ParsedQuality, b: ParsedQuality, min_score: u8) -> ParsedQuality {
+    let mut merged_reasons: Vec<String> = Vec::new();
+    for src in [&a.reason, &b.reason] {
+        if let Some(r) = src {
+            for item in r.split(',') {
+                let item = item.trim();
+                if !item.is_empty()
+                    && item != "score_low"
+                    && !merged_reasons.iter().any(|existing| existing == item)
+                {
+                    merged_reasons.push(item.to_string());
+                }
+            }
+        }
+    }
+    let score = match (a.score, b.score) {
+        (Some(sa), Some(sb)) => Some(sa.min(sb)),
+        (Some(sa), None) => Some(sa),
+        (None, Some(sb)) => Some(sb),
+        (None, None) => Some(if merged_reasons.is_empty() { 100 } else { 20 }),
+    };
+    let final_score = if !merged_reasons.is_empty() {
+        score.map(|s| s.min(20))
+    } else {
+        score
+    };
+    if let Some(s) = final_score
+        && s < min_score
+    {
+        merged_reasons.push("score_low".to_string());
+    }
+    ParsedQuality {
+        score: final_score,
+        dirty: !merged_reasons.is_empty(),
+        reason: (!merged_reasons.is_empty()).then(|| merged_reasons.join(",")),
+    }
+}
+
+fn parse_quality_payload(
+    body: &Value,
+    ip: &str,
+    min_score: u8,
+) -> Result<ParsedQuality, PurityApiError> {
+    if !body.is_object() {
+        return Err(PurityApiError::InvalidPayload(
+            "纯净度服务响应不是 JSON 对象".to_string(),
+        ));
+    }
+
+    let top_status = body
+        .get("status")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    let top_success = body.get("success").and_then(Value::as_bool);
+    let ip_subrecord = body.get(ip).filter(|v| v.is_object());
+    let data_subrecord = body.get("data").filter(|v| v.is_object());
+
+    // 拦截 HTTP 200 下的业务拒绝/配额耗尽/查询失败（如 proxycheck.io `status: "denied"`、ip-api `status: "fail"`、ipwho.is `success: false`）
+    if top_success == Some(false)
+        || matches!(
+            top_status.as_deref(),
+            Some("denied" | "error" | "fail")
+        )
+        || (top_status.as_deref() == Some("warning")
+            && ip_subrecord.is_none()
+            && data_subrecord.is_none())
+    {
+        let status_label = top_status.unwrap_or_else(|| "error".to_string());
+        let raw_msg = body
+            .get("message")
+            .or_else(|| body.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or(&status_label);
+        let clean_msg = sanitize_quality_error(raw_msg);
+        let quota_exhausted = is_quota_message(&status_label, &clean_msg.to_ascii_lowercase());
+        return Err(PurityApiError::UpstreamRejected {
+            status: status_label,
+            message: clean_msg,
+            quota_exhausted,
+        });
+    }
+
+    let details = ip_subrecord.or(data_subrecord).unwrap_or(body);
+    if !details.is_object() || !has_recognized_quality_fields(details) {
+        return Err(PurityApiError::InvalidPayload(
+            "纯净度服务响应缺少有效风控字段".to_string(),
+        ));
+    }
+
+    let security_obj = details.get("security").filter(|v| v.is_object());
+    let explicit_score = details
+        .get("score")
+        .or_else(|| security_obj.and_then(|s| s.get("score")))
+        .and_then(parse_score);
+    let risk_score = details
+        .get("risk")
+        .or_else(|| details.get("fraud_score"))
+        .or_else(|| security_obj.and_then(|s| s.get("risk").or_else(|| s.get("fraud_score"))))
+        .and_then(parse_score)
+        .map(|risk| 100u8.saturating_sub(risk));
+
+    let mut proxy_flag = quality_flag(details, &["proxy", "is_proxy", "abuser", "is_abuser"])
+        || security_obj.is_some_and(|s| quality_flag(s, &["proxy", "is_proxy", "abuser"]));
+    let mut vpn = quality_flag(details, &["vpn", "is_vpn"])
+        || security_obj.is_some_and(|s| quality_flag(s, &["vpn", "is_vpn"]));
+    let mut tor = quality_flag(details, &["tor", "is_tor"])
+        || security_obj.is_some_and(|s| quality_flag(s, &["tor", "is_tor"]));
+    let mut hosting = quality_flag(
+        details,
+        &["hosting", "is_hosting", "datacenter", "is_datacenter"],
+    ) || security_obj.is_some_and(|s| {
+        quality_flag(s, &["hosting", "is_hosting", "datacenter", "is_datacenter"])
+    });
+
+    // 兼容 proxycheck.io `type`、ipapi.is `company.type` 与 ipwho.is `connection.type`
+    for type_val in [
+        details.get("type").and_then(Value::as_str),
+        details
+            .get("company")
+            .and_then(|c| c.get("type"))
+            .and_then(Value::as_str),
+        details
+            .get("connection")
+            .and_then(|c| c.get("type"))
+            .and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        match type_val.trim().to_ascii_lowercase().as_str() {
+            "vpn" => vpn = true,
+            "tor" => tor = true,
+            "hosting" | "datacenter" | "data center" => hosting = true,
+            "proxy" | "compromised server" | "compromised" => proxy_flag = true,
+            _ => {}
+        }
+    }
+
+    let mut reasons = Vec::new();
+    if proxy_flag { reasons.push("proxy"); }
+    if vpn { reasons.push("vpn"); }
+    if tor { reasons.push("tor"); }
+    if hosting { reasons.push("hosting"); }
+
+    let score = explicit_score
+        .or(risk_score)
+        .or(Some(if reasons.is_empty() { 100 } else { 20 }));
+
+    if let Some(s) = score.filter(|value| *value < min_score) {
+        reasons.push("score_low");
+        return Ok(ParsedQuality {
+            score: Some(s),
+            dirty: true,
+            reason: Some(reasons.join(",")),
+        });
+    }
+    Ok(ParsedQuality {
+        score,
+        dirty: !reasons.is_empty(),
+        reason: (!reasons.is_empty()).then(|| reasons.join(",")),
+    })
+}
+
 fn parse_score(value: &Value) -> Option<u8> {
-    value.as_u64().or_else(|| value.as_str().and_then(|text| text.parse::<u64>().ok())).map(|value| value.min(100) as u8)
+    value
+        .as_u64()
+        .or_else(|| value.as_f64().filter(|v| v.is_finite() && *v >= 0.0).map(|v| v.round() as u64))
+        .or_else(|| value.as_str().and_then(|text| text.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0).map(|v| v.round() as u64))
+        .map(|value| value.min(100) as u8)
 }
 
 fn quality_flag(value: &Value, keys: &[&str]) -> bool {
     keys.iter().find_map(|key| value.get(*key)).is_some_and(|value| match value {
         Value::Bool(flag) => *flag,
-        Value::String(text) => matches!(text.to_ascii_lowercase().as_str(), "yes" | "true" | "1" | "y"),
+        Value::String(text) => matches!(text.trim().to_ascii_lowercase().as_str(), "yes" | "true" | "1" | "y"),
         Value::Number(number) => number.as_u64().is_some_and(|number| number > 0),
         _ => false,
     })
@@ -1536,10 +2396,318 @@ mod tests {
         bad_q.quality_url = "ftp://example.com/{ip}".to_string();
         assert!(mgr.set_quality_config(bad_q).is_err());
 
+        let mut bad_no_ip = ProxyQualityConfig::default();
+        bad_no_ip.quality_url = "https://proxycheck.io/v2/1.1.1.1?vpn=1".to_string();
+        assert!(mgr.set_quality_config(bad_no_ip).is_err());
+
         let mut ok = ProxyQualityConfig::default();
         ok.ip_echo_url = "http://127.0.0.1:8080/ip".to_string();
         ok.quality_url = "https://proxycheck.io/v2/{ip}?vpn=1".to_string();
         assert!(mgr.set_quality_config(ok).is_ok());
+    }
+
+    #[test]
+    fn parse_quality_payload_rejects_http_200_denied_fail_and_unrecognized_schemas() {
+        let denied = serde_json::json!({
+            "status": "denied",
+            "message": "100 queries exhausted, if you sign up for a free API key you'll be able to make 1,000 free queries per day."
+        });
+        let err = parse_quality_payload(&denied, "24.5.28.56", 80).unwrap_err();
+        assert!(err.is_quota_exhausted());
+        assert!(err.display_reason().starts_with("upstream_denied:"));
+        assert!(err.display_reason().contains("100 queries exhausted"));
+
+        let ipapi_fail = serde_json::json!({
+            "status": "fail",
+            "message": "private range"
+        });
+        let err_fail = parse_quality_payload(&ipapi_fail, "10.0.0.1", 80).unwrap_err();
+        assert!(err_fail.display_reason().starts_with("upstream_fail:"));
+
+        let ipwho_limit = serde_json::json!({
+            "ip": "24.5.28.56",
+            "success": false,
+            "message": "You've hit the monthly limit"
+        });
+        let err_ipwho = parse_quality_payload(&ipwho_limit, "24.5.28.56", 80).unwrap_err();
+        assert!(err_ipwho.is_quota_exhausted());
+
+        let unknown_schema = serde_json::json!({
+            "hello": "world",
+            "code": 200
+        });
+        assert!(matches!(
+            parse_quality_payload(&unknown_schema, "24.5.28.56", 80),
+            Err(PurityApiError::InvalidPayload(_))
+        ));
+
+        // proxycheck.io 临近配额上限返回 status="warning" 但仍包含有效 IP 子对象时应正常解析
+        let warning_with_data = serde_json::json!({
+            "status": "warning",
+            "message": "Warning: 95 of 100 queries used",
+            "24.5.28.56": {
+                "proxy": "no",
+                "type": "Residential",
+                "risk": 0
+            }
+        });
+        let parsed = parse_quality_payload(&warning_with_data, "24.5.28.56", 80).unwrap();
+        assert!(!parsed.dirty);
+        assert_eq!(parsed.score, Some(100));
+        assert_eq!(parsed.reason, None);
+    }
+
+    #[test]
+    fn parse_quality_payload_detects_proxycheck_type_hosting_and_dual_fallback_schemas() {
+        // 实测机房 IP：proxy="no" 但 type="Hosting"、risk=33，在 min_score=80 下必须同时命中 hosting 与 score_low
+        let pc_hosting = serde_json::json!({
+            "status": "ok",
+            "38.246.112.147": {
+                "asn": "AS26042",
+                "provider": "FiberState, LLC",
+                "risk": 33,
+                "proxy": "no",
+                "type": "Hosting"
+            }
+        });
+        let parsed_pc = parse_quality_payload(&pc_hosting, "38.246.112.147", 80).unwrap();
+        assert!(parsed_pc.dirty);
+        assert_eq!(parsed_pc.score, Some(67));
+        assert_eq!(parsed_pc.reason.as_deref(), Some("hosting,score_low"));
+
+        // ipwho.is RIR connection.type="hosting" 识别
+        let ipwho_hosting = serde_json::json!({
+            "ip": "38.246.112.147",
+            "success": true,
+            "connection": {
+                "asn": 26042,
+                "isp": "FiberState, LLC",
+                "type": "hosting"
+            }
+        });
+        let parsed_ipwho = parse_quality_payload(&ipwho_hosting, "38.246.112.147", 80).unwrap();
+        assert!(parsed_ipwho.dirty);
+        assert_eq!(parsed_ipwho.score, Some(20));
+        assert!(parsed_ipwho.reason.as_deref().unwrap().contains("hosting"));
+
+        // ip-api.com 干净住宅 ISP
+        let ipapi_res = serde_json::json!({
+            "status": "success",
+            "as": "AS7922 Comcast Cable Communications, LLC",
+            "proxy": false,
+            "hosting": false,
+            "query": "24.5.28.56"
+        });
+        let parsed_res = parse_quality_payload(&ipapi_res, "24.5.28.56", 80).unwrap();
+        assert!(!parsed_res.dirty);
+        assert_eq!(parsed_res.score, Some(100));
+    }
+
+    #[test]
+    fn quality_config_extracts_embedded_key_upgrades_legacy_url_and_sanitizes_errors() {
+        let legacy = ProxyQualityConfig {
+            quality_url: "https://proxycheck.io/v2/{ip}?vpn=1&asn=1".to_string(),
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(legacy.quality_url, DEFAULT_QUALITY_URL);
+        assert_eq!(legacy.quality_api_key, None);
+
+        let with_embedded = ProxyQualityConfig {
+            quality_url: "https://proxycheck.io/v2/{ip}?vpn=1&key=pc_super_secret_key_99&asn=1"
+                .to_string(),
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(with_embedded.quality_url, DEFAULT_QUALITY_URL);
+        assert_eq!(
+            with_embedded.quality_api_key.as_deref(),
+            Some("pc_super_secret_key_99")
+        );
+        assert_eq!(with_embedded.masked_api_key().as_deref(), Some("pc***99"));
+
+        let eff = build_effective_quality_url(
+            &with_embedded.quality_url,
+            "24.5.28.56",
+            with_embedded.quality_api_key.as_deref(),
+        );
+        assert!(eff.contains("risk=1"), "expected auto risk=1 in {eff}");
+        assert!(
+            eff.contains("key=pc_super_secret_key_99"),
+            "expected key param in {eff}"
+        );
+
+        let sanitized = sanitize_quality_error(
+            "error sending request for url (https://proxycheck.io/v2/24.5.28.56?vpn=1&key=pc_super_secret_key_99) via socks5://user:topsecret@us2.cliproxy.io:3010",
+        );
+        assert!(!sanitized.contains("pc_super_secret_key_99"));
+        assert!(!sanitized.contains("topsecret"));
+        assert!(sanitized.contains("key=***"));
+    }
+
+    #[test]
+    fn hydrate_ip_score_cache_skips_duplicate_exit_ip_and_unscored_legacy_entries() {
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut clean_scored = make_entry("socks5://127.0.0.1:1081");
+        clean_scored.observed_ip = Some("24.5.28.56".to_string());
+        clean_scored.quality_status = ProxyQualityStatus::Clean;
+        clean_scored.quality_score = Some(100);
+        clean_scored.last_quality_checked_at = Some(now.clone());
+
+        let mut dup_dirty = make_entry("socks5://127.0.0.1:1082");
+        dup_dirty.observed_ip = Some("174.67.251.224".to_string());
+        dup_dirty.quality_status = ProxyQualityStatus::Dirty;
+        dup_dirty.quality_score = Some(100);
+        dup_dirty.quality_reason = Some("duplicate_exit_ip".to_string());
+        dup_dirty.last_quality_checked_at = Some(now.clone());
+
+        let mut unscored_legacy = make_entry("socks5://127.0.0.1:1083");
+        unscored_legacy.observed_ip = Some("47.156.90.136".to_string());
+        unscored_legacy.quality_status = ProxyQualityStatus::Clean;
+        unscored_legacy.quality_score = None;
+        unscored_legacy.last_quality_checked_at = Some(now);
+
+        let cfg = ProxyQualityConfig::default();
+        let cache = hydrate_ip_score_cache(&[clean_scored, dup_dirty, unscored_legacy], &cfg);
+        assert!(cache.contains_key("24.5.28.56"));
+        assert!(!cache.contains_key("174.67.251.224"));
+        assert!(!cache.contains_key("47.156.90.136"));
+    }
+
+    #[tokio::test]
+    async fn quota_exhaustion_waterfall_falls_back_enters_cooldown_and_caches_scores() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 模拟两台 HTTP 代理（分别回显住宅 IP 与机房 IP），对非回显主机返回 403 以验证直连双源降级链路
+        let spawn_proxy = |exit_ip: &'static str| async move {
+            let app = axum::Router::new().fallback(move |uri: axum::http::Uri| async move {
+                if uri.path().ends_with("/echo") {
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(serde_json::json!({ "ip": exit_ip })),
+                    )
+                        .into_response()
+                } else {
+                    axum::http::StatusCode::FORBIDDEN.into_response()
+                }
+            });
+            use axum::response::IntoResponse;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            addr
+        };
+
+        let proxy_res_addr = spawn_proxy("24.5.28.56").await;
+        let proxy_dc_addr = spawn_proxy("38.246.112.147").await;
+
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let ipapi_hits = Arc::new(AtomicUsize::new(0));
+        let ipwho_hits = Arc::new(AtomicUsize::new(0));
+
+        let p_hits = primary_hits.clone();
+        let ia_hits = ipapi_hits.clone();
+        let iw_hits = ipwho_hits.clone();
+        let stage2_app = axum::Router::new()
+            .route(
+                "/primary/{ip}",
+                axum::routing::get(move || {
+                    let p_hits = p_hits.clone();
+                    async move {
+                        p_hits.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(serde_json::json!({
+                            "status": "denied",
+                            "message": "100 queries exhausted, if you sign up for a free API key you'll be able to make 1,000 free queries per day."
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/ipapi/{ip}",
+                axum::routing::get(move |axum::extract::Path(ip): axum::extract::Path<String>| {
+                    let ia_hits = ia_hits.clone();
+                    async move {
+                        ia_hits.fetch_add(1, Ordering::SeqCst);
+                        // 模拟 ip-api 漏报 AS26042 FiberState hosting，由 ipwho.is 互补捕获
+                        axum::Json(serde_json::json!({
+                            "status": "success",
+                            "proxy": false,
+                            "hosting": false,
+                            "query": ip
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/ipwho/{ip}",
+                axum::routing::get(move |axum::extract::Path(ip): axum::extract::Path<String>| {
+                    let iw_hits = iw_hits.clone();
+                    async move {
+                        iw_hits.fetch_add(1, Ordering::SeqCst);
+                        let conn_type = if ip == "38.246.112.147" { "hosting" } else { "isp" };
+                        axum::Json(serde_json::json!({
+                            "ip": ip,
+                            "success": true,
+                            "connection": { "type": conn_type }
+                        }))
+                    }
+                }),
+            );
+        let stage2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stage2_addr = stage2_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(stage2_listener, stage2_app).await;
+        });
+
+        let mgr = ProxyPoolManager::new(None, TlsBackend::Rustls);
+        *mgr.test_fallback_override.lock() = Some((
+            format!("http://{stage2_addr}/ipapi/{{ip}}"),
+            format!("http://{stage2_addr}/ipwho/{{ip}}"),
+        ));
+        mgr.set_quality_config(ProxyQualityConfig {
+            enabled: true,
+            min_score: 80,
+            ip_echo_url: "http://ip-echo.test/echo".to_string(),
+            quality_url: format!("http://{stage2_addr}/primary/{{ip}}"),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let p1 = mgr.add(format!("http://{proxy_res_addr}"), None).unwrap();
+        // 第 1 次检查：主源报 100 queries exhausted -> 进入冷却并由双源备用接口判定为 Clean (100)
+        let s1 = mgr
+            .quality_check_urls(Some(&std::collections::HashSet::from([p1.url.clone()])))
+            .await;
+        assert_eq!(s1.clean, 1);
+        assert_eq!(s1.errors, 0);
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(ipapi_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(ipwho_hits.load(Ordering::SeqCst), 1);
+
+        // 第 2 次重查同一出口 IP：命中 6 小时内存缓存，0 次额外 Stage-2 请求
+        let s2 = mgr
+            .quality_check_urls(Some(&std::collections::HashSet::from([p1.url.clone()])))
+            .await;
+        assert_eq!(s2.clean, 1);
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(ipapi_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(ipwho_hits.load(Ordering::SeqCst), 1);
+
+        // 第 3 次检查机房 IP：直连冷却期内跳过主源直连，双源互补由 ipwho.is 检出 hosting 自动禁用
+        let p2 = mgr.add(format!("http://{proxy_dc_addr}"), None).unwrap();
+        let s3 = mgr
+            .quality_check_urls(Some(&std::collections::HashSet::from([p2.url.clone()])))
+            .await;
+        assert_eq!(s3.dirty, 1);
+        assert_eq!(s3.disabled, 1);
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        let entry_dc = mgr.list().into_iter().find(|e| e.id == p2.id).unwrap();
+        assert_eq!(entry_dc.quality_status, ProxyQualityStatus::Dirty);
+        assert!(!entry_dc.enabled);
+        assert!(entry_dc.quality_reason.as_deref().unwrap().contains("hosting"));
     }
 
     #[test]

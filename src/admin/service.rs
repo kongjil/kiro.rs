@@ -4868,6 +4868,7 @@ impl AdminService {
 
     pub fn get_proxy_quality_config(&self) -> ProxyQualityConfigResponse {
         let config = self.proxy_pool.quality_config();
+        let quality_api_key_masked = config.masked_api_key();
         ProxyQualityConfigResponse {
             enabled: config.enabled,
             interval_secs: config.interval_secs,
@@ -4876,6 +4877,8 @@ impl AdminService {
             precheck_min_ips: config.precheck_min_ips,
             ip_echo_url: config.ip_echo_url,
             quality_url: config.quality_url,
+            has_quality_api_key: quality_api_key_masked.is_some(),
+            quality_api_key_masked,
             auto_assign: config.auto_assign,
         }
     }
@@ -4892,6 +4895,10 @@ impl AdminService {
         if let Some(value) = request.precheck_min_ips { config.precheck_min_ips = value; }
         if let Some(value) = request.ip_echo_url { config.ip_echo_url = value; }
         if let Some(value) = request.quality_url { config.quality_url = value; }
+        if let Some(value) = request.quality_api_key {
+            let trimmed = value.trim();
+            config.quality_api_key = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
         if let Some(value) = request.auto_assign { config.auto_assign = value; }
         let config = self.proxy_pool.set_quality_config(config).map_err(|error| {
             let msg = error.to_string();
@@ -4901,6 +4908,7 @@ impl AdminService {
                 AdminServiceError::InternalError(format!("保存代理纯净度配置失败: {}", msg))
             }
         })?;
+        let quality_api_key_masked = config.masked_api_key();
         Ok(ProxyQualityConfigResponse {
             enabled: config.enabled,
             interval_secs: config.interval_secs,
@@ -4909,6 +4917,8 @@ impl AdminService {
             precheck_min_ips: config.precheck_min_ips,
             ip_echo_url: config.ip_echo_url,
             quality_url: config.quality_url,
+            has_quality_api_key: quality_api_key_masked.is_some(),
+            quality_api_key_masked,
             auto_assign: config.auto_assign,
         })
     }
@@ -4981,11 +4991,12 @@ impl AdminService {
         let mut summary = proxy_pool
             .quality_check_urls_with_known_ips(Some(&used_urls), &mut observed_ips)
             .await;
+        let mut stage2_outage = summary.clean == 0 && summary.dirty == 0 && summary.stage2_errors > 0;
         let required_credentials = target_credentials.len();
         let required = required_credentials.max(proxy_pool.quality_config().precheck_min_ips);
         let mut clean = proxy_pool.clean_entries();
         clean.retain(|entry| entry.last_quality_checked_at.as_deref().is_some_and(|checked_at| checked_at >= run_started.as_str()));
-        if proxy_pool.quality_config().auto_assign && clean.len() < required {
+        if proxy_pool.quality_config().auto_assign && clean.len() < required && !stage2_outage {
             // 先检查池中已有的备用链接，只有备用链接不足时才生成新的 sid。
             let standby_urls: HashSet<String> = proxy_pool
                 .candidate_urls(&used_urls, required - clean.len())
@@ -4996,16 +5007,22 @@ impl AdminService {
                 let standby_summary = proxy_pool
                     .quality_check_urls_with_known_ips(Some(&standby_urls), &mut observed_ips)
                     .await;
+                let batch_outage = standby_summary.clean == 0
+                    && standby_summary.dirty == 0
+                    && standby_summary.stage2_errors > 0;
                 summary.checked += standby_summary.checked;
                 summary.clean += standby_summary.clean;
                 summary.dirty += standby_summary.dirty;
                 summary.errors += standby_summary.errors;
+                summary.stage2_errors += standby_summary.stage2_errors;
                 summary.disabled += standby_summary.disabled;
+                stage2_outage = batch_outage
+                    || (summary.clean == 0 && summary.dirty == 0 && summary.stage2_errors > 0);
                 clean = proxy_pool.clean_entries();
                 clean.retain(|entry| entry.last_quality_checked_at.as_deref().is_some_and(|checked_at| checked_at >= run_started.as_str()));
             }
         }
-        if proxy_pool.quality_config().auto_assign && clean.len() < required {
+        if proxy_pool.quality_config().auto_assign && clean.len() < required && !stage2_outage {
             let needed = required - clean.len();
             let generated_urls: HashSet<String> = proxy_pool
                 .generate_candidates_urls(needed)
@@ -5021,6 +5038,7 @@ impl AdminService {
                 summary.clean += generated_summary.clean;
                 summary.dirty += generated_summary.dirty;
                 summary.errors += generated_summary.errors;
+                summary.stage2_errors += generated_summary.stage2_errors;
                 summary.disabled += generated_summary.disabled;
                 clean = proxy_pool.clean_entries();
                 clean.retain(|entry| entry.last_quality_checked_at.as_deref().is_some_and(|checked_at| checked_at >= run_started.as_str()));
@@ -5029,6 +5047,7 @@ impl AdminService {
 
         // 外部纯净度/IP 回显服务完全异常（零干净 IP、零脏 IP、全为检查错误）时，避免误清空所有账号现有代理导致直连暴露。
         let total_check_outage = clean.is_empty() && summary.dirty == 0 && summary.errors > 0;
+        let all_pool_entries = proxy_pool.list();
         let mut used_ips = HashSet::new();
         let mut assigned = 0;
         let mut clean_iter = clean.iter();
@@ -5045,7 +5064,26 @@ impl AdminService {
                     .find(|entry| entry.observed_ip.as_ref().is_some_and(|ip| !used_ips.contains(ip)))
             });
             let Some(selected) = selected else {
-                if credential.proxy_url.is_some() && !total_check_outage {
+                // 若该账号当前绑定的代理仅遇到外部风控接口异常（`Error`）且代理自身仍启用、未失联、未判脏，
+                // 绝不因外部纯净度服务波动而剥离现有代理导致账号裸连暴露。
+                let current_only_quality_error = credential.proxy_url.as_deref().is_some_and(|url| {
+                    all_pool_entries.iter().any(|entry| {
+                        entry.url == url
+                            && entry.enabled
+                            && entry.health != crate::admin::proxy_pool::ProxyHealth::Unhealthy
+                            && entry.quality_status == crate::admin::proxy_pool::ProxyQualityStatus::Error
+                    })
+                });
+                if current_only_quality_error {
+                    if let Some(ip) = credential
+                        .proxy_url
+                        .as_deref()
+                        .and_then(|url| all_pool_entries.iter().find(|e| e.url == url))
+                        .and_then(|e| e.observed_ip.as_ref())
+                    {
+                        used_ips.insert(ip.clone());
+                    }
+                } else if credential.proxy_url.is_some() && !total_check_outage {
                     let _ = token_manager.update_credential(credential.id, None, Some(None), None, None, None, None, None, None);
                 }
                 continue;
@@ -8296,6 +8334,130 @@ mod cache_metering_config_tests {
             err.status_code(),
             axum::http::StatusCode::BAD_REQUEST,
             "quality URL validation errors must map to 400"
+        );
+
+        let missing_placeholder = service
+            .set_proxy_quality_config(SetProxyQualityConfigRequest {
+                quality_url: Some("https://proxycheck.io/v2/1.1.1.1?vpn=1".to_string()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(
+            missing_placeholder.status_code(),
+            axum::http::StatusCode::BAD_REQUEST,
+            "qualityUrl without {{ip}} placeholder must map to 400"
+        );
+    }
+
+    #[tokio::test]
+    async fn stage2_quality_outage_halts_runaway_sid_generation_and_preserves_credential_proxies() {
+        use axum::response::IntoResponse;
+
+        // 搭建两台本地 HTTP 代理（包含 sid-xxxx 可生成模板特征），回显各自独立出口 IP
+        let spawn_sid_proxy = |exit_ip: &'static str| async move {
+            let app = axum::Router::new().fallback(move || async move {
+                (
+                    axum::http::StatusCode::OK,
+                    axum::Json(serde_json::json!({ "ip": exit_ip })),
+                )
+                    .into_response()
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            addr
+        };
+        let addr1 = spawn_sid_proxy("24.5.28.56").await;
+        let addr2 = spawn_sid_proxy("174.67.251.224").await;
+
+        // 自定义风控上游：场景 1 全部返回 denied；场景 2 仅放行 24.5.28.56，对 174.67.251.224 返回 denied
+        let partial_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pm = partial_mode.clone();
+        let quality_app = axum::Router::new().route(
+            "/risk/{ip}",
+            axum::routing::get(move |axum::extract::Path(ip): axum::extract::Path<String>| {
+                let pm = pm.clone();
+                async move {
+                    if pm.load(std::sync::atomic::Ordering::SeqCst) && ip == "24.5.28.56" {
+                        axum::Json(serde_json::json!({
+                            "status": "ok",
+                            "24.5.28.56": { "proxy": "no", "type": "Residential", "risk": 0 }
+                        }))
+                    } else {
+                        axum::Json(serde_json::json!({
+                            "status": "denied",
+                            "message": "100 queries exhausted"
+                        }))
+                    }
+                }
+            }),
+        );
+        let q_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let q_addr = q_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(q_listener, quality_app).await;
+        });
+
+        let url1 = format!("http://user-sid-CredA001:pass@{addr1}");
+        let url2 = format!("http://user-sid-CredB002:pass@{addr2}");
+        let c1 = KiroCredentials {
+            kiro_api_key: Some("ksk_quality_outage_c1".to_string()),
+            auth_method: Some("api_key".to_string()),
+            proxy_url: Some(url1.clone()),
+            ..KiroCredentials::default()
+        };
+        let c2 = KiroCredentials {
+            kiro_api_key: Some("ksk_quality_outage_c2".to_string()),
+            auth_method: Some("api_key".to_string()),
+            proxy_url: Some(url2.clone()),
+            ..KiroCredentials::default()
+        };
+        let manager = Arc::new(
+            MultiTokenManager::new(Config::default(), vec![c1, c2], None, None, false).unwrap(),
+        );
+        let service = AdminService::new(manager, Vec::new());
+        service
+            .set_proxy_quality_config(SetProxyQualityConfigRequest {
+                enabled: Some(true),
+                auto_assign: Some(true),
+                precheck_min_ips: Some(4),
+                ip_echo_url: Some("http://ip-echo.test/echo".to_string()),
+                quality_url: Some(format!("http://{q_addr}/risk/{{ip}}")),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let cred_proxy = |id: u64| -> Option<String> {
+            service
+                .token_manager
+                .snapshot()
+                .entries
+                .into_iter()
+                .find(|e| e.id == id)
+                .and_then(|e| e.proxy_url)
+        };
+
+        // 场景 1：Stage-2 全量故障时，绝不能触发 Phase 3 无休止生成 sid 候选，且两个凭据的原有代理保持不变
+        let res1 = service.run_proxy_quality_check().await;
+        assert_eq!(res1.checked, 2);
+        assert_eq!(res1.clean, 0);
+        assert_eq!(res1.dirty, 0);
+        assert_eq!(res1.errors, 2);
+        assert_eq!(res1.generated, 0, "stage2 outage must not spawn sid candidates");
+        assert_eq!(res1.removed, 0);
+        assert_eq!(cred_proxy(1).as_deref(), Some(url1.as_str()));
+        assert_eq!(cred_proxy(2).as_deref(), Some(url2.as_str()));
+
+        // 场景 2：部分错误（#1 干净、#2 的风控查询报 Error 且生成的离线 sid 无法连通），#2 的原有未判脏代理仍不得被清空为直连
+        partial_mode.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _res2 = service.run_proxy_quality_check().await;
+        assert_eq!(cred_proxy(1).as_deref(), Some(url1.as_str()));
+        assert_eq!(
+            cred_proxy(2).as_deref(),
+            Some(url2.as_str()),
+            "partial quality API error must not wipe healthy credential proxy to direct"
         );
     }
 }

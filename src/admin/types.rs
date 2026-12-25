@@ -1173,6 +1173,9 @@ pub struct ProxyQualityConfigResponse {
     pub precheck_min_ips: usize,
     pub ip_echo_url: String,
     pub quality_url: String,
+    pub has_quality_api_key: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quality_api_key_masked: Option<String>,
     pub auto_assign: bool,
 }
 
@@ -1193,6 +1196,9 @@ pub struct SetProxyQualityConfigRequest {
     pub ip_echo_url: Option<String>,
     #[serde(default)]
     pub quality_url: Option<String>,
+    /// `None` 表示不改动现有密钥；`Some("")` 表示清空密钥；`Some("...")` 表示设置新密钥。
+    #[serde(default)]
+    pub quality_api_key: Option<String>,
     #[serde(default)]
     pub auto_assign: Option<bool>,
 }
