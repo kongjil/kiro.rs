@@ -1843,7 +1843,7 @@ pub(super) async fn run_web_search_loop(
         super::handlers::attach_custom_headers(
             &mut resp,
             custom_headers.as_ref(),
-            &tracer.header_context(None, group.as_deref()),
+            &tracer.header_context(tracer.final_credential_id(), group.as_deref()),
         );
         return resp;
     }
@@ -1918,7 +1918,7 @@ pub(super) async fn run_web_search_loop(
         super::handlers::attach_custom_headers(
             &mut early_resp,
             custom_headers.as_ref(),
-            &tracer.header_context(None, group.as_deref()),
+            &tracer.header_context(tracer.final_credential_id(), group.as_deref()),
         );
         return early_resp;
     }
@@ -1927,7 +1927,7 @@ pub(super) async fn run_web_search_loop(
     super::handlers::attach_custom_headers(
         &mut resp,
         custom_headers.as_ref(),
-        &tracer.header_context(None, group.as_deref()),
+        &tracer.header_context(tracer.final_credential_id(), group.as_deref()),
     );
     resp
 }

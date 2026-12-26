@@ -20,11 +20,11 @@ use crate::kiro::model::requests::kiro::KiroRequest;
 use crate::token;
 
 use super::super::converter::{
-    ConversionPurpose, convert_request_with_purpose, map_tool_use_id_for_kiro,
+    ConversionPurpose, convert_request_with_purpose_and_shield_ex, map_tool_use_id_for_kiro,
 };
 use super::super::handlers::{
-    NonStreamExecutionError, UsageRecordHook, execute_non_stream_request, map_provider_error,
-    new_non_stream_request_tracer,
+    NonStreamExecutionError, RequestTracer, UsageRecordHook, attach_custom_headers,
+    execute_non_stream_request_with_shield, map_provider_error, new_non_stream_request_tracer,
 };
 use super::super::middleware::{AppState, KeyContext};
 use super::super::openai::{
@@ -86,6 +86,8 @@ pub(super) async fn handle(
     let state = state.snapshot_tool_compatibility_mode();
     let want_stream = req.stream;
     let client_keys = state.client_keys.clone();
+    let custom_headers = state.custom_headers.clone();
+    let group_for_headers = key_ctx.group.clone();
     let key_id = key_ctx.key_id;
     let model = req.model.clone();
     tracing::info!(
@@ -110,6 +112,7 @@ pub(super) async fn handle(
         }
     };
 
+    let mut last_tracer: Option<std::sync::Arc<RequestTracer>>;
     let first_attempt = match run_attempt(
         state.clone(),
         key_ctx.clone(),
@@ -119,8 +122,14 @@ pub(super) async fn handle(
     )
     .await
     {
-        Ok(parsed) => Some(parsed),
-        Err(AttemptError::ContextOverflow) => None,
+        Ok((parsed, tracer)) => {
+            last_tracer = Some(tracer);
+            Some(parsed)
+        }
+        Err(AttemptError::ContextOverflow(tracer)) => {
+            last_tracer = Some(tracer);
+            None
+        }
         Err(AttemptError::Response(response)) => return response,
     };
     let mut accumulated_usage = CompactionUsage::default();
@@ -162,11 +171,15 @@ pub(super) async fn handle(
             )
             .await
             {
-                Ok(parsed) => {
+                Ok((parsed, tracer)) => {
+                    last_tracer = Some(tracer);
                     accumulated_usage.add(&parsed);
                     Some(parsed)
                 }
-                Err(AttemptError::ContextOverflow) => None,
+                Err(AttemptError::ContextOverflow(tracer)) => {
+                    last_tracer = Some(tracer);
+                    None
+                }
                 Err(AttemptError::Response(response)) => return response,
             };
         } else {
@@ -197,11 +210,15 @@ pub(super) async fn handle(
         )
         .await
         {
-            Ok(parsed) => {
+            Ok((parsed, tracer)) => {
+                last_tracer = Some(tracer);
                 accumulated_usage.add(&parsed);
                 Some(parsed)
             }
-            Err(AttemptError::ContextOverflow) => None,
+            Err(AttemptError::ContextOverflow(tracer)) => {
+                last_tracer = Some(tracer);
+                None
+            }
             Err(AttemptError::Response(response)) => return response,
         };
     }
@@ -216,11 +233,19 @@ pub(super) async fn handle(
     {
         manager.record_successful_call(key_id);
     }
-    if want_stream {
+    let mut resp = if want_stream {
         render_stream(outcome, &model)
     } else {
         render_json(outcome, &model)
+    };
+    if let Some(ref tracer) = last_tracer {
+        attach_custom_headers(
+            &mut resp,
+            custom_headers.as_ref(),
+            &tracer.header_context(tracer.final_credential_id(), group_for_headers.as_deref()),
+        );
     }
+    resp
 }
 
 fn prepare_request(
@@ -267,7 +292,7 @@ fn prepare_fallback_request(
 }
 
 enum AttemptError {
-    ContextOverflow,
+    ContextOverflow(std::sync::Arc<RequestTracer>),
     Response(Response),
 }
 
@@ -277,7 +302,7 @@ async fn run_attempt(
     anthropic_req: MessagesRequest,
     model: &str,
     purpose: ConversionPurpose,
-) -> Result<ParsedResponse, AttemptError> {
+) -> Result<(ParsedResponse, std::sync::Arc<RequestTracer>), AttemptError> {
     let provider = match &state.kiro_provider {
         Some(provider) => provider.clone(),
         None => {
@@ -289,11 +314,14 @@ async fn run_attempt(
         }
     };
 
+    let identity_shield = state.resolve_identity_shield(&key_ctx);
     let client_effort = super::super::converter::describe_client_effort(&anthropic_req);
-    let conversion = convert_request_with_purpose(
+    let conversion = convert_request_with_purpose_and_shield_ex(
         &anthropic_req,
         state.tool_compatibility_mode,
         purpose,
+        &identity_shield,
+        key_ctx.polarity_already_applied,
     )
     .map_err(|error| {
         AttemptError::Response(responses_error(
@@ -334,7 +362,8 @@ async fn run_attempt(
     };
     let tracer = new_non_stream_request_tracer(&state, key_ctx.clone(), model.to_string());
     tracer.set_thinking_request(client_effort, upstream_thinking);
-    let (anthropic, _credential_id) = execute_non_stream_request(
+    let tracer_for_err = tracer.clone();
+    let (mut anthropic, _credential_id) = execute_non_stream_request_with_shield(
         provider,
         &request_body,
         model,
@@ -344,9 +373,11 @@ async fn run_attempt(
         hook,
         cache_usage,
         key_ctx.billing_policy,
-        tracer,
+        tracer.clone(),
         key_ctx.group.clone(),
         None,
+        conversion.effective_shield.clone(),
+        conversion.injected_input_tokens_delta,
     )
     .await
     .map_err(|error| match error {
@@ -355,13 +386,28 @@ async fn run_attempt(
                 .downcast_ref::<crate::kiro::error::UpstreamContextOverflowError>()
                 .is_some() =>
         {
-            AttemptError::ContextOverflow
+            AttemptError::ContextOverflow(tracer_for_err)
         }
         NonStreamExecutionError::Provider(error) => {
             AttemptError::Response(map_provider_error(error))
         }
         NonStreamExecutionError::Response(response) => AttemptError::Response(response),
     })?;
+
+    if conversion.effective_shield.is_enabled()
+        && let Some(blocks) = anthropic.get_mut("content").and_then(Value::as_array_mut)
+    {
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) == Some("text")
+                && let Some(text) = block.get("text").and_then(Value::as_str)
+            {
+                let (cleaned, changed) = conversion.effective_shield.replace_sync(text);
+                if changed {
+                    block["text"] = Value::String(cleaned);
+                }
+            }
+        }
+    }
 
     let parsed = parse_anthropic_message(&anthropic, model);
     tracing::info!(
@@ -371,7 +417,7 @@ async fn run_attempt(
         output_tokens = parsed.completion_tokens,
         "Kiro compaction attempt finished"
     );
-    Ok(parsed)
+    Ok((parsed, tracer))
 }
 
 /// Keep the last real turn as Kiro's current message whenever it is already a
@@ -827,6 +873,7 @@ pub(super) fn restored_context(summary: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::anthropic::converter::convert_request_with_purpose;
 
     fn convert_compact(
         request: &MessagesRequest,

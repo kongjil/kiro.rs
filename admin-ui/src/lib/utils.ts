@@ -79,24 +79,41 @@ export function parseError(error: unknown): ParsedError {
   return { title: '未知错误' }
 }
 
+const GENERIC_ERROR_WRAPPER_RE =
+  /^(上游服务错误|上游错误|保存失败|操作失败|请求失败|内部服务错误|服务器内部错误|内部错误)\s*[:：]\s*(.*)$/
+
 /**
  * 解析嵌套的错误消息
  * 例如："上游服务错误: 权限不足，无法获取使用额度: 403 Forbidden {...}"
+ * 仅剥离已知的通用包装前缀，保留普通业务消息中的冒号内容（如 "分组已存在: teamA"、"时间格式无效: 25:99"）。
  */
 function parseNestedErrorMessage(message: string): { title: string; detail?: string } {
-  // 尝试提取 HTTP 状态码（如 403、502 等）
-  const statusMatch = message.match(/(\d{3})\s+\w+/)
+  const trimmed = message.trim()
+  if (!trimmed) {
+    return { title: '未知错误' }
+  }
+
+  // 尝试提取 HTTP 状态码（如 403 Forbidden、502 Bad Gateway 等）
+  const statusMatch = trimmed.match(/\b(\d{3})\s+[A-Za-z]+/)
   const statusCode = statusMatch ? statusMatch[1] : null
 
-  // 尝试提取 JSON 中的 message 字段
-  const jsonMatch = message.match(/\{[^{}]*"message"\s*:\s*"([^"]+)"[^{}]*\}/)
+  let body = trimmed
+  const wrapperMatch = body.match(GENERIC_ERROR_WRAPPER_RE)
+  if (wrapperMatch) {
+    const [, prefix, rest] = wrapperMatch
+    body = rest.trim() || prefix.trim()
+  }
+
+  // 尝试提取内嵌 JSON 中的 message 字段
+  const jsonMatch = body.match(/\{[^{}]*"message"\s*:\s*"([^"]+)"[^{}]*\}/)
   if (jsonMatch) {
     const innerMessage = jsonMatch[1]
-    // 提取主要错误原因（去掉前缀）
-    const parts = message.split(':').map(s => s.trim())
-    const mainReason = parts.length > 1 ? parts[1].split(':')[0] : parts[0]
+    const beforeJson = body.slice(0, jsonMatch.index ?? body.length).trim()
+    const mainReason = beforeJson
+      .replace(/[:：]?\s*\b\d{3}\s+[A-Za-z][A-Za-z\s]*[:：]?\s*$/, '')
+      .replace(/[:：]\s*$/, '')
+      .trim()
 
-    // 在 title 中包含状态码
     const title = statusCode
       ? `${mainReason || '服务错误'} (${statusCode})`
       : (mainReason || '服务错误')
@@ -107,19 +124,16 @@ function parseNestedErrorMessage(message: string): { title: string; detail?: str
     }
   }
 
-  // 尝试按冒号分割，提取主要信息
-  const colonParts = message.split(':')
-  if (colonParts.length >= 2) {
-    const mainPart = colonParts[1].trim().split(':')[0].trim() || colonParts[0].trim() || message
-    const title = statusCode ? `${mainPart} (${statusCode})` : mainPart
-
+  if (wrapperMatch && statusCode && !body.includes(`(${statusCode})`)) {
+    const cleanReason = body
+      .replace(/[:：]?\s*\b\d{3}\s+[A-Za-z][A-Za-z\s]*$/, '')
+      .trim()
     return {
-      title,
-      detail: colonParts.slice(2).join(':').trim() || undefined,
+      title: `${cleanReason || body} (${statusCode})`,
     }
   }
 
-  return { title: message }
+  return { title: body }
 }
 
 

@@ -23,6 +23,7 @@ export type CredentialState =
   | 'quotaExceeded' // 已超额但仍启用
   | 'authFailed' // 鉴权 / token 失效类禁用
   | 'suspended' // 账号封禁
+  | 'proxyPrecheck' // 代理纯净度预检隔离中，等待一对一分配干净出口 IP
   | 'refreshFailing' // token 刷新在失败，但还没到禁用阈值
   | 'manualDisabled' // 手动禁用
   | 'otherDisabled' // 其他原因禁用
@@ -93,6 +94,15 @@ export function getDisposition(
         stateLabel: '已封禁 · 账号锁定',
         actionLabel: '重新登录',
         action: 'relogin',
+      }
+    }
+    if (reason === 'ProxyPrecheck') {
+      return {
+        state: 'proxyPrecheck',
+        tone: 'cool',
+        stateLabel: '已隔离 · 代理预检中',
+        actionLabel: null,
+        action: 'none',
       }
     }
     if (reason && AUTH_REASONS.has(reason)) {
@@ -263,6 +273,7 @@ export function matchesStateFilter(
     case 'dead':
       return (
         state === 'authFailed' ||
+        state === 'proxyPrecheck' ||
         state === 'manualDisabled' ||
         state === 'otherDisabled'
       )

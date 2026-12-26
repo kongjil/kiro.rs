@@ -272,7 +272,7 @@ function ConsoleTableImpl<T>({
                       <td
                         className={cn(
                           'w-8 px-1.5 text-center',
-                          !selectable && tone && railClass(tone(row)),
+                          tone && railClass(tone(row)),
                         )}
                         onClick={(e) => {
                           e.stopPropagation()

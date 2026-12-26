@@ -194,9 +194,10 @@ export function OverviewPage() {
 
 function useOverviewFilters() {
   const today = useMemo(() => toDateInputValue(new Date()), [])
-  const [timeFilter, setTimeFilter] = useState<StatsTimeFilter>(() =>
-    customTimeFilter(presetStartDate('24h', today), today, 'hour'),
-  )
+  const [timeFilter, setTimeFilter] = useState<StatsTimeFilter>(() => ({
+    range: '24h',
+    granularity: 'hour',
+  }))
   const [customStartDate, setCustomStartDate] = useState(() => presetStartDate('24h', today))
   const [customEndDate, setCustomEndDate] = useState(today)
   const [draftGranularity, setDraftGranularity] = useState<StatsGranularity>('hour')
@@ -211,7 +212,11 @@ function useOverviewFilters() {
     return f
   }, [keyFilter, groupFilter, view])
   const applyCustomRange = () => {
-    setTimeFilter(customTimeFilter(customStartDate, customEndDate, draftGranularity))
+    setTimeFilter(
+      draftRange
+        ? { range: draftRange, granularity: draftGranularity }
+        : customTimeFilter(customStartDate, customEndDate, draftGranularity),
+    )
   }
   const updateCustomStartDate = (value: string) => {
     setCustomStartDate(value)
@@ -221,11 +226,22 @@ function useOverviewFilters() {
     setCustomEndDate(value)
     setDraftRange(undefined)
   }
+  const updateGranularity = (nextGranularity: StatsGranularity) => {
+    setDraftGranularity(nextGranularity)
+    setTimeFilter((prev) =>
+      prev.range
+        ? { range: prev.range, granularity: nextGranularity }
+        : customTimeFilter(customStartDate, customEndDate, nextGranularity),
+    )
+  }
   const selectPresetRange = (range: StatsRange) => {
     const endDate = toDateInputValue(new Date())
+    const nextGranularity: StatsGranularity = range === '30d' ? 'day' : 'hour'
     setCustomStartDate(presetStartDate(range, endDate))
     setCustomEndDate(endDate)
     setDraftRange(range)
+    setDraftGranularity(nextGranularity)
+    setTimeFilter({ range, granularity: nextGranularity })
   }
   return {
     applyCustomRange,
@@ -238,7 +254,7 @@ function useOverviewFilters() {
     selectPresetRange,
     setCustomEndDate: updateCustomEndDate,
     setCustomStartDate: updateCustomStartDate,
-    setDraftGranularity,
+    setDraftGranularity: updateGranularity,
     setKeyFilter,
     setGroupFilter,
     setView,

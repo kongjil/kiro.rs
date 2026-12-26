@@ -77,6 +77,17 @@ fn normalize_json_schema(schema: serde_json::Value) -> serde_json::Value {
         _ => { obj.insert("properties".to_string(), serde_json::Value::Object(serde_json::Map::new())); }
     }
 
+    // 顶层 $defs / definitions 同样递归规范化为 Draft-07
+    for map_key in ["$defs", "definitions"] {
+        if let Some(serde_json::Value::Object(defs)) = obj.remove(map_key) {
+            let normalized: serde_json::Map<String, serde_json::Value> = defs
+                .into_iter()
+                .map(|(k, v)| (k, normalize_property_schema(v)))
+                .collect();
+            obj.insert(map_key.to_string(), serde_json::Value::Object(normalized));
+        }
+    }
+
     // required（必须是 string 数组）
     let required = match obj.remove("required") {
         Some(serde_json::Value::Array(arr)) => serde_json::Value::Array(
@@ -88,10 +99,20 @@ fn normalize_json_schema(schema: serde_json::Value) -> serde_json::Value {
     };
     obj.insert("required".to_string(), required);
 
-    // additionalProperties（允许 bool 或 object，其他按 true 处理）
-    match obj.get("additionalProperties") {
-        Some(serde_json::Value::Bool(_)) | Some(serde_json::Value::Object(_)) => {}
-        _ => { obj.insert("additionalProperties".to_string(), serde_json::Value::Bool(true)); }
+    // additionalProperties（允许 bool 或 object，其他按 true 处理；对象形态递归规范化）
+    match obj.remove("additionalProperties") {
+        Some(serde_json::Value::Bool(b)) => {
+            obj.insert("additionalProperties".to_string(), serde_json::Value::Bool(b));
+        }
+        Some(ap @ serde_json::Value::Object(_)) => {
+            obj.insert(
+                "additionalProperties".to_string(),
+                normalize_property_schema(ap),
+            );
+        }
+        _ => {
+            obj.insert("additionalProperties".to_string(), serde_json::Value::Bool(true));
+        }
     }
 
     serde_json::Value::Object(obj)
@@ -140,8 +161,14 @@ fn strip_top_level_combinators(obj: &mut serde_json::Map<String, serde_json::Val
 /// - `exclusiveMinimum`/`exclusiveMaximum` 为数字时（Draft 2019-09+）移除（Draft 07 仅支持 bool）
 /// - `maximum`/`minimum` 超过 i32 范围时移除（部分 AWS validator 不接受超大整数约束）
 fn normalize_property_schema(schema: serde_json::Value) -> serde_json::Value {
-    let serde_json::Value::Object(mut obj) = schema else {
-        return schema;
+    let mut obj = match schema {
+        serde_json::Value::Object(obj) => obj,
+        serde_json::Value::Array(arr) => {
+            return serde_json::Value::Array(
+                arr.into_iter().map(normalize_property_schema).collect(),
+            );
+        }
+        other => return other,
     };
 
     obj.remove("$schema");
@@ -163,18 +190,58 @@ fn normalize_property_schema(schema: serde_json::Value) -> serde_json::Value {
         }
     }
 
-    // 递归处理嵌套 properties
-    if let Some(serde_json::Value::Object(props)) = obj.remove("properties") {
-        let normalized: serde_json::Map<String, serde_json::Value> = props
-            .into_iter()
-            .map(|(k, v)| (k, normalize_property_schema(v)))
-            .collect();
-        obj.insert("properties".to_string(), serde_json::Value::Object(normalized));
+    // 嵌套子 schema 的 required：过滤非字符串或空字符串项，若结果为空则剥离（兼容要求嵌套 required 非空的严格校验器）
+    if let Some(req_val) = obj.remove("required") {
+        if let serde_json::Value::Array(arr) = req_val {
+            let filtered: Vec<serde_json::Value> = arr
+                .into_iter()
+                .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+                .collect();
+            if !filtered.is_empty() {
+                obj.insert("required".to_string(), serde_json::Value::Array(filtered));
+            }
+        }
     }
 
-    // 递归处理 items（数组元素 schema）
+    // 递归处理嵌套对象映射类子 schema（properties / $defs / definitions）
+    for map_key in ["properties", "$defs", "definitions"] {
+        if let Some(serde_json::Value::Object(props)) = obj.remove(map_key) {
+            let normalized: serde_json::Map<String, serde_json::Value> = props
+                .into_iter()
+                .map(|(k, v)| (k, normalize_property_schema(v)))
+                .collect();
+            obj.insert(map_key.to_string(), serde_json::Value::Object(normalized));
+        }
+    }
+
+    // 递归处理 items（单对象 schema 或元组数组 schema）
     if let Some(items) = obj.remove("items") {
         obj.insert("items".to_string(), normalize_property_schema(items));
+    }
+
+    // 递归处理对象形态的 additionalProperties（布尔形态原样保留）
+    if matches!(obj.get("additionalProperties"), Some(serde_json::Value::Object(_)))
+        && let Some(ap) = obj.remove("additionalProperties")
+    {
+        obj.insert(
+            "additionalProperties".to_string(),
+            normalize_property_schema(ap),
+        );
+    }
+
+    // 递归处理组合子 schema（anyOf / oneOf / allOf）
+    for comb_key in ["anyOf", "oneOf", "allOf"] {
+        if let Some(serde_json::Value::Array(variants)) = obj.remove(comb_key) {
+            obj.insert(
+                comb_key.to_string(),
+                serde_json::Value::Array(
+                    variants
+                        .into_iter()
+                        .map(normalize_property_schema)
+                        .collect(),
+                ),
+            );
+        }
     }
 
     serde_json::Value::Object(obj)
@@ -2129,55 +2196,47 @@ fn validate_tool_pairing(
 ) -> (Vec<ToolResult>, std::collections::HashSet<String>) {
     use std::collections::HashSet;
 
-    // 1. 收集所有历史中的 tool_use_id
+    // 按相邻轮次局部配对（Assistant[i] <-> User[i+1]，末尾 Assistant <-> current_message），
+    // 防止跨轮次复用相同 tool_use_id（如 OpenAI/Codex 常见的 call_0 / call_1）被全局集合去重误丢弃。
     let mut all_tool_use_ids: HashSet<String> = HashSet::new();
-    // 2. 收集历史中已经有 tool_result 的 tool_use_id
-    let mut history_tool_result_ids: HashSet<String> = HashSet::new();
+    let mut pending_from_prev_assistant: HashSet<String> = HashSet::new();
+    let mut unpaired_tool_use_ids: HashSet<String> = HashSet::new();
 
     for msg in history {
         match msg {
             Message::Assistant(assistant_msg) => {
+                unpaired_tool_use_ids.extend(pending_from_prev_assistant.drain());
                 if let Some(ref tool_uses) = assistant_msg.assistant_response_message.tool_uses {
                     for tool_use in tool_uses {
                         all_tool_use_ids.insert(tool_use.tool_use_id.clone());
+                        pending_from_prev_assistant.insert(tool_use.tool_use_id.clone());
                     }
                 }
             }
             Message::User(user_msg) => {
-                // 收集历史 user 消息中的 tool_results
                 for result in &user_msg
                     .user_input_message
                     .user_input_message_context
                     .tool_results
                 {
-                    history_tool_result_ids.insert(result.tool_use_id.clone());
+                    pending_from_prev_assistant.remove(&result.tool_use_id);
                 }
+                unpaired_tool_use_ids.extend(pending_from_prev_assistant.drain());
             }
         }
     }
 
-    // 3. 计算真正未配对的 tool_use_ids（排除历史中已配对的）
-    let mut unpaired_tool_use_ids: HashSet<String> = all_tool_use_ids
-        .difference(&history_tool_result_ids)
-        .cloned()
-        .collect();
-
-    // 4. 过滤并验证当前消息的 tool_results
+    // 过滤并验证当前消息的 tool_results：仅与历史末尾紧邻的 Assistant 待响应调用配对
     let mut filtered_results = Vec::new();
-
     for result in tool_results {
-        if unpaired_tool_use_ids.contains(&result.tool_use_id) {
-            // 配对成功
+        if pending_from_prev_assistant.remove(&result.tool_use_id) {
             filtered_results.push(result.clone());
-            unpaired_tool_use_ids.remove(&result.tool_use_id);
         } else if all_tool_use_ids.contains(&result.tool_use_id) {
-            // tool_use 存在但已经在历史中配对过了，这是重复的 tool_result
             tracing::warn!(
                 "跳过重复的 tool_result：该 tool_use 已在历史中配对，tool_use_id={}",
                 result.tool_use_id
             );
         } else {
-            // 孤立 tool_result - 找不到对应的 tool_use
             tracing::warn!(
                 "跳过孤立的 tool_result：找不到对应的 tool_use，tool_use_id={}",
                 result.tool_use_id
@@ -2185,7 +2244,8 @@ fn validate_tool_pairing(
         }
     }
 
-    // 5. 检测真正孤立的 tool_use（有 tool_use 但在历史和当前消息中都没有 tool_result）
+    unpaired_tool_use_ids.extend(pending_from_prev_assistant);
+
     for orphaned_id in &unpaired_tool_use_ids {
         tracing::warn!(
             "检测到孤立的 tool_use：找不到对应的 tool_result，将补一条中断结果，tool_use_id={}",
@@ -2271,11 +2331,11 @@ fn pair_orphaned_tool_uses(
     if orphaned_ids.is_empty() {
         return Vec::new();
     }
-    let mut handled: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut pending: Vec<ToolResult> = Vec::new();
     for msg in history.iter_mut() {
         match msg {
             Message::Assistant(assistant_msg) => {
+                let mut turn_seen = std::collections::HashSet::new();
                 for tool_use in assistant_msg
                     .assistant_response_message
                     .tool_uses
@@ -2283,7 +2343,7 @@ fn pair_orphaned_tool_uses(
                     .flatten()
                 {
                     if orphaned_ids.contains(&tool_use.tool_use_id)
-                        && handled.insert(tool_use.tool_use_id.clone())
+                        && turn_seen.insert(tool_use.tool_use_id.clone())
                     {
                         pending.push(ToolResult::error(
                             &tool_use.tool_use_id,
@@ -2294,11 +2354,15 @@ fn pair_orphaned_tool_uses(
             }
             Message::User(user_msg) => {
                 if !pending.is_empty() {
-                    user_msg
+                    let existing = &mut user_msg
                         .user_input_message
                         .user_input_message_context
-                        .tool_results
-                        .append(&mut pending);
+                        .tool_results;
+                    for item in pending.drain(..) {
+                        if !existing.iter().any(|r| r.tool_use_id == item.tool_use_id) {
+                            existing.push(item);
+                        }
+                    }
                 }
             }
         }
@@ -2314,6 +2378,16 @@ fn resent_tool_result_notes(history: &[Message], tool_results: &[ToolResult]) ->
     if tool_results.is_empty() {
         return Vec::new();
     }
+    let mut pending_last_turn: std::collections::HashSet<&str> = match history.last() {
+        Some(Message::Assistant(assistant_msg)) => assistant_msg
+            .assistant_response_message
+            .tool_uses
+            .iter()
+            .flatten()
+            .map(|tu| tu.tool_use_id.as_str())
+            .collect(),
+        _ => std::collections::HashSet::new(),
+    };
     let mut earlier: HashMap<&str, String> = HashMap::new();
     for msg in history {
         if let Message::User(user_msg) = msg {
@@ -2331,6 +2405,10 @@ fn resent_tool_result_notes(history: &[Message], tool_results: &[ToolResult]) ->
     tool_results
         .iter()
         .filter_map(|result| {
+            // 若当前结果正用于配对历史最后一条 Assistant 的新一轮同名 tool_use_id（如跨轮复用 call_0），不视为历史重发
+            if pending_last_turn.remove(result.tool_use_id.as_str()) {
+                return None;
+            }
             let previous = earlier.get(result.tool_use_id.as_str())?;
             let text = tool_result_text(result);
             if *previous == text {
@@ -3595,16 +3673,18 @@ fn finished_assistant_turns(messages: &[super::types::Message]) -> usize {
         m.role == "user"
             && match &m.content {
                 serde_json::Value::String(s) => !s.trim().is_empty(),
-                serde_json::Value::Array(blocks) => blocks.iter().any(|b| {
-                    match b.get("type").and_then(|v| v.as_str()) {
-                        Some("tool_result") => false,
-                        Some("text") => b
-                            .get("text")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|t| !t.trim().is_empty()),
-                        _ => true,
-                    }
-                }),
+                serde_json::Value::Array(blocks) => {
+                    !blocks
+                        .iter()
+                        .any(|b| b.get("type").and_then(|v| v.as_str()) == Some("tool_result"))
+                        && blocks.iter().any(|b| match b.get("type").and_then(|v| v.as_str()) {
+                            Some("text") => b
+                                .get("text")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|t| !t.trim().is_empty()),
+                            _ => true,
+                        })
+                }
                 _ => false,
             }
     };
@@ -3692,7 +3772,7 @@ fn build_history(
     let finished_turns = if model_keeps_prior_thinking(model_id) {
         0
     } else {
-        finished_assistant_turns(&req.messages)
+        finished_assistant_turns(messages)
     };
     let mut assistant_ordinal = 0usize;
     let mut buffer_keeps_thinking = true;
@@ -3707,6 +3787,9 @@ fn build_history(
         if msg.role == "user" {
             // 先处理累积的 assistant 消息
             if !assistant_buffer.is_empty() {
+                if history.is_empty() || matches!(history.last(), Some(Message::Assistant(_))) {
+                    history.push(Message::User(HistoryUserMessage::new("...", model_id)));
+                }
                 let merged = merge_assistant_messages(
                     &assistant_buffer,
                     tool_name_map,
@@ -3742,6 +3825,9 @@ fn build_history(
 
     // 处理末尾累积的 assistant 消息
     if !assistant_buffer.is_empty() {
+        if history.is_empty() || matches!(history.last(), Some(Message::Assistant(_))) {
+            history.push(Message::User(HistoryUserMessage::new("...", model_id)));
+        }
         let merged = merge_assistant_messages(
             &assistant_buffer,
             tool_name_map,
@@ -5415,7 +5501,7 @@ mod tests {
         );
 
         let bash = tool_schema_json(&out[0]);
-        assert_eq!(bash["required"], serde_json::json!(["command"]));
+        assert_eq!(bash["required"], serde_json::json!([]));
         let editor = tool_schema_json(&out[1]);
         assert_eq!(editor["required"], serde_json::json!(["command", "path"]));
         let computer = tool_schema_json(&out[2]);
@@ -9059,5 +9145,114 @@ mod native_history_reasoning_tests {
                 "mismatch for blocks={blocks_text:?}"
             );
         }
+    }
+
+    #[test]
+    fn reused_tool_use_ids_across_turns_and_tool_result_with_system_reminder_preserve_pairing_and_union_schemas() {
+        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 1024,
+            "tools": [{
+                "name": "my_union_tool",
+                "description": "test nested union schema",
+                "input_schema": {
+                    "type": "object",
+                    "$defs": {
+                        "Sub": {
+                            "$schema": "http://json-schema.org/draft-07/schema#",
+                            "type": "object",
+                            "properties": { "x": { "type": "string" } },
+                            "required": []
+                        }
+                    },
+                    "properties": {
+                        "choice": {
+                            "anyOf": [
+                                { "$schema": "http://json-schema.org/draft-07/schema#", "type": "string" },
+                                { "type": "array", "items": [{ "$schema": "http://json-schema.org/draft-07/schema#", "type": "integer" }] }
+                            ]
+                        }
+                    }
+                }
+            }],
+            "messages": [
+                { "role": "user", "content": "step 1" },
+                {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "thinking", "thinking": "turn 1 thought", "signature": "sig_turn1" },
+                        { "type": "tool_use", "id": "call_0", "name": "my_union_tool", "input": { "choice": "a" } }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "tool_result", "tool_use_id": "call_0", "content": "ok-1" },
+                        { "type": "text", "text": "<system-reminder>hook note</system-reminder>" }
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "thinking", "thinking": "turn 2 active thought", "signature": "sig_turn2" },
+                        { "type": "tool_use", "id": "call_0", "name": "my_union_tool", "input": { "choice": "b" } }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "tool_result", "tool_use_id": "call_0", "content": "ok-2" }
+                    ]
+                }
+            ],
+            "thinking": { "type": "enabled", "budget_tokens": 4096 }
+        }))
+        .unwrap();
+
+        let res = convert_request_with_mode(&req, ToolCompatibilityMode::Raw).unwrap();
+        let serialized_tools = serde_json::to_string(
+            &res.conversation_state
+                .current_message
+                .user_input_message
+                .user_input_message_context
+                .tools,
+        )
+        .unwrap();
+        assert!(
+            !serialized_tools.contains("$schema"),
+            "nested union/defs/tuple schemas must strip $schema: {serialized_tools}"
+        );
+        let tool_json: serde_json::Value = serde_json::from_str(&serialized_tools).unwrap();
+        assert!(
+            tool_json[0]["toolSpecification"]["inputSchema"]["json"]["$defs"]["Sub"]
+                .get("required")
+                .is_none(),
+            "nested $defs.Sub must strip empty required array: {serialized_tools}"
+        );
+
+        let cur_results = &res
+            .conversation_state
+            .current_message
+            .user_input_message
+            .user_input_message_context
+            .tool_results;
+        assert_eq!(
+            cur_results.len(),
+            1,
+            "second turn reusing call_0 must retain its current tool_result"
+        );
+
+        // On claude-sonnet-4-5 (where model_keeps_prior_thinking == false), Turn 1's user reply
+        // contains tool_result + `<system-reminder>` text, so both Turn 1 and Turn 2 remain inside
+        // the active tool loop and preserve their signed reasoningContent without dropping call_0.
+        let history_json = serde_json::to_string(&res.conversation_state.history).unwrap();
+        assert!(
+            history_json.contains("ok-1"),
+            "turn 1 tool_result must remain paired in history: {history_json}"
+        );
+        assert!(
+            history_json.contains("turn 1 thought") && history_json.contains("turn 2 active thought"),
+            "active tool-loop thinking across <system-reminder> tool_result must be preserved: {history_json}"
+        );
     }
 }

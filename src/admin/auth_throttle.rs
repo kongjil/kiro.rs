@@ -200,20 +200,11 @@ pub fn extract_client_ip<B>(request: &Request<B>) -> IpAddr {
 fn forwarded_client_ip<B>(request: &Request<B>) -> Option<IpAddr> {
     if let Some(raw) = request
         .headers()
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Ok(ip) = raw.trim().parse::<IpAddr>() {
-            return Some(canonicalize_ip(ip));
-        }
-    }
-    if let Some(raw) = request
-        .headers()
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
     {
-        // 从右向左扫描，优先取最右侧非回环 IP（即直接连到本机可信反代的真实对端），
-        // 防止客户端通过预置伪造的 X-Forwarded-For 左侧地址绕过按 IP 限流。
+        // 优先检查 X-Forwarded-For 并从右向左扫描，取最右侧非回环 IP（即直接连到本机可信反代的真实对端），
+        // 防止反代仅追加 X-Forwarded-For 而未覆写客户端伪造的 X-Real-IP 时被绕过按 IP 限流锁定。
         let mut rightmost_valid = None;
         for part in raw.rsplit(',') {
             if let Ok(ip) = part.trim().parse::<IpAddr>() {
@@ -228,6 +219,15 @@ fn forwarded_client_ip<B>(request: &Request<B>) -> Option<IpAddr> {
         }
         if rightmost_valid.is_some() {
             return rightmost_valid;
+        }
+    }
+    if let Some(raw) = request
+        .headers()
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Ok(ip) = raw.trim().parse::<IpAddr>() {
+            return Some(canonicalize_ip(ip));
         }
     }
     None
@@ -415,5 +415,20 @@ mod tests {
             ),
             AuthThrottleVerdict::Locked { .. }
         ));
+    }
+
+    #[test]
+    fn xff_takes_precedence_over_spoofed_x_real_ip() {
+        let mut req = Request::builder()
+            .header("x-real-ip", "1.2.3.4")
+            .header("x-forwarded-for", "1.2.3.4, 203.0.113.77, 127.0.0.1")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54321))));
+        assert_eq!(
+            extract_client_ip(&req),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77))
+        );
     }
 }

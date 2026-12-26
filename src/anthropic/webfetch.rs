@@ -643,6 +643,8 @@ fn is_blocked_v4(v4: Ipv4Addr) -> bool {
         || a >= 240
         // 100.64.0.0/10：运营商级 NAT，常被用作内网跳板
         || (a == 100 && (64..128).contains(&b))
+        // 198.18.0.0/15：基准测试保留网段（RFC 2544 / RFC 6890）
+        || (a == 198 && (b & 0xfe) == 18)
 }
 
 fn starts_with_ignore_ascii_case(bytes: &[u8], prefix: &[u8]) -> bool {
@@ -1546,5 +1548,12 @@ mod tests {
         .await;
         assert_eq!(res.unwrap_err(), "url_too_long");
         server.abort();
+    }
+
+    #[test]
+    fn blocked_ip_includes_rfc2544_benchmark_range() {
+        assert!(is_blocked_ip("198.18.0.1".parse().unwrap()));
+        assert!(is_blocked_ip("198.19.255.254".parse().unwrap()));
+        assert!(!is_blocked_ip("198.20.0.1".parse().unwrap()));
     }
 }

@@ -59,18 +59,17 @@ enum ModelApi429Action {
 }
 
 /// HTTP Client 缓存容量上限（不含常驻的全局代理 client）。
-/// 代理池条目较多时，避免每个不同代理都常驻一个 reqwest::Client 导致内存无界增长。
-const CLIENT_CACHE_CAP: usize = 64;
+/// 提升至 256 并采用真 LRU 淘汰，避免百号独立代理均衡轮询时每轮缓存击穿重建 TLS 连接池。
+const CLIENT_CACHE_CAP: usize = 256;
 
-/// 带容量上限的 HTTP Client 缓存。
+/// 带容量上限的真 LRU HTTP Client 缓存。
 ///
 /// - key 为 effective proxy 配置（None = 直连/全局回退）
 /// - 受保护 key 始终跟随当前全局代理，旧全局代理切换后释放缓存引用
-/// - 超出容量时按插入顺序淘汰最旧的「非受保护」条目
+/// - 超出容量时按最近最少使用时间戳淘汰最久未访问的「非受保护」条目
 struct ClientCache {
-    map: HashMap<Option<ProxyConfig>, Client>,
-    /// 插入顺序（仅记录可淘汰的非受保护 key）
-    order: std::collections::VecDeque<Option<ProxyConfig>>,
+    map: HashMap<Option<ProxyConfig>, (Client, u64)>,
+    clock: u64,
     /// 受保护、不参与淘汰的 key（全局代理）
     protected: Option<ProxyConfig>,
     cap: usize,
@@ -79,44 +78,56 @@ struct ClientCache {
 impl ClientCache {
     fn new(protected: Option<ProxyConfig>, initial: Client, cap: usize) -> Self {
         let mut map = HashMap::new();
-        map.insert(protected.clone(), initial);
+        map.insert(protected.clone(), (initial, 1));
         Self {
             map,
-            order: std::collections::VecDeque::new(),
+            clock: 1,
             protected,
             cap,
         }
     }
 
-    fn get(&self, key: &Option<ProxyConfig>) -> Option<Client> {
-        self.map.get(key).cloned()
+    fn get(&mut self, key: &Option<ProxyConfig>) -> Option<Client> {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        self.map.get_mut(key).map(|(client, ts)| {
+            *ts = tick;
+            client.clone()
+        })
     }
 
     /// 切换全局代理时释放旧连接池；在途请求持有的 Client 克隆仍可完成响应。
     fn set_global_proxy(&mut self, proxy: Option<ProxyConfig>) {
         if self.protected != proxy {
             self.map.remove(&self.protected);
-            // 新全局代理可能原本是凭据专属代理，升级为常驻条目后不再参与淘汰。
-            self.order.retain(|key| key != &proxy);
             self.protected = proxy;
         }
     }
 
-    /// 插入新条目，必要时淘汰最旧的非受保护条目
+    /// 插入新条目，必要时按真 LRU 淘汰最久未使用的非受保护条目
     fn insert(&mut self, key: Option<ProxyConfig>, client: Client) {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
         if key == self.protected || self.map.contains_key(&key) {
-            self.map.insert(key, client);
+            self.map.insert(key, (client, tick));
             return;
         }
-        while self.order.len() >= self.cap {
-            if let Some(evict) = self.order.pop_front() {
-                self.map.remove(&evict);
-            } else {
-                break;
-            }
+        let non_protected_count = self
+            .map
+            .keys()
+            .filter(|k| **k != self.protected)
+            .count();
+        if non_protected_count >= self.cap
+            && let Some(victim) = self
+                .map
+                .iter()
+                .filter(|(k, _)| **k != self.protected)
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+        {
+            self.map.remove(&victim);
         }
-        self.order.push_back(key.clone());
-        self.map.insert(key, client);
+        self.map.insert(key, (client, tick));
     }
 }
 
@@ -399,7 +410,21 @@ impl KiroProvider {
                 if is_rate_limit_error(&e) {
                     return Err(e);
                 }
-                // 网络/瞬态错误：下次请求再试；本次按原 profileArn 继续
+                // 企业 / IdC 账号若继续携带 BuilderID 占位符请求主接口必返 403 并误累加连续失败，直接返回错误触发换号重试
+                let requires_real_arn = ctx.credentials.is_external_idp_credential()
+                    || ctx
+                        .credentials
+                        .client_id
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
+                if requires_real_arn {
+                    return Err(anyhow::anyhow!(
+                        "凭据 #{} 解析企业/IdC 真实 profileArn 失败: {}",
+                        ctx.id,
+                        e
+                    ));
+                }
+                // 纯个人账号网络/瞬态错误：下次请求再试；本次按原 profileArn 继续
                 tracing::warn!("凭据 #{} 解析真实 profileArn 失败（按原 profileArn 继续）: {}", ctx.id, e);
             }
         }
@@ -526,12 +551,18 @@ impl KiroProvider {
         let max_retries = (total_credentials * MAX_RETRIES_PER_CREDENTIAL).min(MAX_TOTAL_RETRIES);
         let mut last_error: Option<anyhow::Error> = None;
         let mut force_refreshed: HashSet<u64> = HashSet::new();
+        let mut avoid_in_request: HashSet<u64> = HashSet::new();
         let mut cred_invocations: HashMap<u64, (String, usize)> = HashMap::new();
 
         for attempt in 0..max_retries {
             let attempt_start = Instant::now();
-            // MCP 调用不涉及模型选择，但必须遵守客户端 Key 的凭据分组隔离。
-            let mut ctx = match self.token_manager.acquire_context(None, group).await {
+            // MCP 调用不涉及模型选择，但必须遵守客户端 Key 的凭据分组隔离与当次故障避让集合。
+            let mut ctx = match self
+                .token_manager
+                .acquire_context_routed_avoiding(None, group, None, &avoid_in_request)
+                .await
+                .map(|(c, _)| c)
+            {
                 Ok(c) => c,
                 Err(e) => {
                     if is_rate_limit_error(&e) {
@@ -588,7 +619,12 @@ impl KiroProvider {
                     Some(&e.to_string()),
                     attempt_start,
                 );
-                return Err(e);
+                if is_rate_limit_error(&e) {
+                    return Err(e);
+                }
+                avoid_in_request.insert(ctx.id);
+                last_error = Some(e);
+                continue;
             }
 
             let config = self.token_manager.config();
@@ -658,6 +694,7 @@ impl KiroProvider {
                         Some(&e.to_string()),
                         attempt_start,
                     );
+                    avoid_in_request.insert(ctx.id);
                     let has_own_proxy = ctx
                         .credentials
                         .proxy_url
@@ -677,7 +714,8 @@ impl KiroProvider {
                         last_error = Some(e);
                         continue;
                     }
-                    return Err(e);
+                    last_error = Some(e);
+                    continue;
                 }
             };
             let base = client
@@ -715,6 +753,10 @@ impl KiroProvider {
                         Some(&e.to_string()),
                         attempt_start,
                     );
+                    if !e.is_connect() && e.is_timeout() {
+                        return Err(UpstreamTimeoutError { source: e }.into());
+                    }
+                    avoid_in_request.insert(ctx.id);
                     // 凭据专属代理故障时，跳过该凭据换下一个。
                     let has_own_proxy = ctx
                         .credentials
@@ -847,6 +889,7 @@ impl KiroProvider {
                     tracing::warn!("凭据 #{} token 强制刷新失败，计入失败", ctx.id);
                 }
 
+                avoid_in_request.insert(ctx.id);
                 let has_available = self
                     .token_manager
                     .report_failure_for_request(ctx.id, None, group);
@@ -1120,7 +1163,12 @@ impl KiroProvider {
                     Some(&e.to_string()),
                     attempt_start,
                 );
-                return Err(e);
+                if is_rate_limit_error(&e) {
+                    return Err(e);
+                }
+                overloaded.insert(ctx.id);
+                last_error = Some(e);
+                continue;
             }
 
             let config = self.token_manager.config();
@@ -1232,12 +1280,16 @@ impl KiroProvider {
                         Some(&e.to_string()),
                         attempt_start,
                     );
+                    overloaded.insert(ctx.id);
                     let has_own_proxy = ctx
                         .credentials
                         .proxy_url
                         .as_deref()
                         .is_some_and(|u| !u.trim().is_empty());
                     if has_own_proxy {
+                        if let Some(sid) = session_id.as_deref() {
+                            self.token_manager.session_affinity().unbind_if_matches(sid, ctx.id);
+                        }
                         let has_available = self.token_manager.report_failure_for_request(
                             ctx.id,
                             model.as_deref(),
@@ -1253,7 +1305,8 @@ impl KiroProvider {
                         last_error = Some(e);
                         continue;
                     }
-                    return Err(e);
+                    last_error = Some(e);
+                    continue;
                 }
             };
             let request = if use_responses {
@@ -1305,11 +1358,12 @@ impl KiroProvider {
                         sink, attempt, ctx.id, active_endpoint_name, None,
                         outcome::NETWORK_ERROR, Some(&e.to_string()), attempt_start,
                     );
-                    if e.is_timeout() {
+                    // 仅对已建立连接后的上游响应总超时直接返回 504；代理/TCP 连接超时应继续参与凭据故障转移
+                    if !e.is_connect() && e.is_timeout() {
                         return Err(UpstreamTimeoutError { source: e }.into());
                     }
-                    // 凭据专属代理故障时，重试同一凭据无意义，应跳过该凭据换下一个。
-                    // 没有专属代理时（直连或仅全局代理），切换凭据不解决问题，保持重试。
+                    overloaded.insert(ctx.id);
+                    // 凭据专属代理故障时，重试同一凭据无意义，应解绑粘性并跳过该凭据换下一个。
                     let has_own_proxy = ctx.credentials.proxy_url.as_deref()
                         .map_or(false, |u| !u.trim().is_empty());
                     if has_own_proxy {
@@ -1317,6 +1371,9 @@ impl KiroProvider {
                             "凭据 #{} 有专属代理且网络请求失败，跳过该凭据",
                             ctx.id
                         );
+                        if let Some(sid) = session_id.as_deref() {
+                            self.token_manager.session_affinity().unbind_if_matches(sid, ctx.id);
+                        }
                         self.token_manager
                             .report_failure_for_request(ctx.id, model.as_deref(), group);
                     }
@@ -1634,6 +1691,10 @@ impl KiroProvider {
                     tracing::warn!("凭据 #{} token 强制刷新失败，计入失败", ctx.id);
                 }
 
+                overloaded.insert(ctx.id);
+                if let Some(sid) = session_id.as_deref() {
+                    self.token_manager.session_affinity().unbind_if_matches(sid, ctx.id);
+                }
                 let has_available =
                     self.token_manager
                         .report_failure_for_request(ctx.id, model.as_deref(), group);

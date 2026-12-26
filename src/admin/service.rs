@@ -1598,8 +1598,10 @@ impl AdminService {
             });
         }
 
-        // 从 trace 存储拉取各凭据的错误日志与结果分类
-        let error_logs = trace_store.query_credential_error_logs()
+        // 从 trace 存储按候选凭据集合拉取错误日志与结果分类
+        let candidate_vec: Vec<u64> = candidate_creds.iter().copied().collect();
+        let error_logs = trace_store
+            .query_credential_error_logs_for(&candidate_vec)
             .map_err(|error| AdminServiceError::InternalError(format!("查询封禁历史日志失败: {error}")))?;
 
         // 匹配封号检查逻辑
@@ -2818,7 +2820,12 @@ impl AdminService {
             .map_err(|e| self.classify_add_error(e))?;
 
         if wait_for_proxy_precheck {
-            self.spawn_proxy_quality_precheck();
+            if fetch_balance {
+                // 验活路径需主动查询余额：先同步完成代理预检与独立干净 IP 绑定，避免在预检完成前用本机直连 IP 调 getUsageLimits
+                let _ = self.run_proxy_quality_check().await;
+            } else {
+                self.spawn_proxy_quality_precheck();
+            }
         }
 
         // 主动获取余额（含订阅等级 / 邮箱）并写入缓存，添加后立即可见。
@@ -3012,7 +3019,9 @@ impl AdminService {
             .map_err(|e| self.classify_error(e, id))?;
         self.token_manager
             .set_credential_limits(id, req.max_concurrency, req.rpm_limit)
-            .map_err(|e| self.classify_error(e, id))
+            .map_err(|e| self.classify_error(e, id))?;
+        let _ = self.token_manager.release_proxy_precheck_if_pending(id);
+        Ok(())
     }
 
     /// 删除凭据
@@ -3377,10 +3386,14 @@ impl AdminService {
         Ok(self.get_custom_headers())
     }
 
-    /// 持久化新的登录API密钥（adminApiKey）到配置文件（内存中的 key 由 handler 层负责更新）
-    pub fn persist_admin_key(&self, new_key: &str) {
+    /// 持久化新的登录API密钥（adminApiKey）到配置文件（内存中的 key 由 handler 层在落盘成功后更新）
+    pub fn persist_admin_key(&self, new_key: &str) -> Result<(), AdminServiceError> {
         let key = new_key.to_string();
-        self.update_config_file(move |c| c.admin_api_key = Some(key));
+        self.token_manager
+            .update_config_file(move |c| c.admin_api_key = Some(key))
+            .map_err(|error| {
+                AdminServiceError::InternalError(format!("保存配置文件失败: {error}"))
+            })
     }
 
     /// 将系统密钥写回 `config.json`。
@@ -4808,8 +4821,8 @@ impl AdminService {
                 credential_id,
                 None,            // email 不修改
                 Some(proxy_url), // 设置或清除 proxy_url（Some(None) = 清除，Some(Some(url)) = 设置）
-                None,            // proxy_username 不修改
-                None,            // proxy_password 不修改
+                Some(None),      // 清除旧代理残留用户名
+                Some(None),      // 清除旧代理残留密码
                 None,            // groups 不修改
                 None,            // source_channel 不修改
                 None,            // metadata 不修改
@@ -4822,7 +4835,11 @@ impl AdminService {
                 } else {
                     AdminServiceError::InternalError(msg)
                 }
-            })
+            })?;
+        let _ = self
+            .token_manager
+            .release_proxy_precheck_if_pending(credential_id);
+        Ok(())
     }
 
     /// 即时探测单个代理的连通性（供 UI「测试」按钮调用）
@@ -4965,38 +4982,95 @@ impl AdminService {
         token_manager: &Arc<MultiTokenManager>,
     ) -> ProxyQualityRunResponse {
         let _run_guard = proxy_pool.lock_quality_run().await;
+        let quality_cfg = proxy_pool.quality_config();
         let snapshot = token_manager.snapshot();
-        // 正常账号 + 等待代理预检的新账号都需要占用一个独立出口；手动禁用或
-        // 因额度/鉴权失败禁用的账号不参与本轮预检。
-        let target_credentials: Vec<_> = snapshot.entries.iter()
-            .filter(|entry| !entry.disabled || entry.disabled_reason.as_deref() == Some("ProxyPrecheck"))
+        // 正常账号 + 等待代理预检的新账号都需要占用一个独立出口；
+        // 手动禁用、因额度/鉴权失败禁用的账号，以及显式指定 `"direct"` 直连的账号不参与代理池分配。
+        let target_credentials: Vec<_> = snapshot
+            .entries
+            .iter()
+            .filter(|entry| {
+                (!entry.disabled || entry.disabled_reason.as_deref() == Some("ProxyPrecheck"))
+                    && !entry.proxy_url.as_deref().is_some_and(|u| {
+                        u.trim().eq_ignore_ascii_case(KiroCredentials::PROXY_DIRECT)
+                    })
+            })
             .collect();
-        let pending_ids: HashSet<u64> = target_credentials.iter()
+        let pending_ids: HashSet<u64> = target_credentials
+            .iter()
             .filter(|entry| entry.disabled_reason.as_deref() == Some("ProxyPrecheck"))
             .map(|entry| entry.id)
+            .collect();
+        let priority_urls: HashSet<String> = target_credentials
+            .iter()
+            .filter(|entry| !entry.disabled)
+            .filter_map(|entry| entry.proxy_url.clone())
             .collect();
         let run_started = Utc::now().to_rfc3339();
         // 兼容直接在凭据编辑器中填入代理的旧用法：先把这些 URL 纳入代理池，
         // 这样插件可以记录 sid 模板并在后续缺口时自动生成替代链接。
-        let known_urls: HashSet<String> = proxy_pool.list().into_iter().map(|entry| entry.url).collect();
-        for url in target_credentials.iter().filter_map(|entry| entry.proxy_url.clone()) {
+        let known_urls: HashSet<String> = proxy_pool
+            .list()
+            .into_iter()
+            .map(|entry| entry.url)
+            .collect();
+        for url in target_credentials
+            .iter()
+            .filter_map(|entry| entry.proxy_url.clone())
+        {
             if !known_urls.contains(&url) {
                 let _ = proxy_pool.add(url, Some("credential-imported".to_string()));
             }
         }
-        let mut used_urls: HashSet<String> = target_credentials.iter()
-            .filter_map(|entry| entry.proxy_url.clone()).collect();
+        let mut used_urls: HashSet<String> = target_credentials
+            .iter()
+            .filter_map(|entry| entry.proxy_url.clone())
+            .collect();
+        let required_credentials = target_credentials.len();
+        // 当 auto_assign 关闭时，仅探测池内代理纯净度，不改写任何账号的代理绑定或隔离状态。
+        if !quality_cfg.auto_assign {
+            let mut observed_ips: HashSet<String> = HashSet::new();
+            let summary = proxy_pool
+                .quality_check_urls_with_priority_ips(
+                    None,
+                    Some(&priority_urls),
+                    &mut observed_ips,
+                )
+                .await;
+            let available_clean = proxy_pool.clean_entries().len();
+            return ProxyQualityRunResponse {
+                checked: summary.checked,
+                clean: summary.clean,
+                dirty: summary.dirty,
+                errors: summary.errors,
+                disabled: summary.disabled,
+                generated: 0,
+                assigned: 0,
+                removed: 0,
+                available_clean,
+                required_credentials,
+            };
+        }
+
         // 跨三阶段共享已观测的干净出口 IP 集合：后续仅检查新增备用/生成代理，不重复探测在用代理，同时严格保留跨阶段出口 IP 去重
         let mut observed_ips: HashSet<String> = HashSet::new();
         let mut summary = proxy_pool
-            .quality_check_urls_with_known_ips(Some(&used_urls), &mut observed_ips)
+            .quality_check_urls_with_priority_ips(
+                Some(&used_urls),
+                Some(&priority_urls),
+                &mut observed_ips,
+            )
             .await;
         let mut stage2_outage = summary.clean == 0 && summary.dirty == 0 && summary.stage2_errors > 0;
-        let required_credentials = target_credentials.len();
-        let required = required_credentials.max(proxy_pool.quality_config().precheck_min_ips);
+        let required = required_credentials.max(quality_cfg.precheck_min_ips);
         let mut clean = proxy_pool.clean_entries();
-        clean.retain(|entry| entry.last_quality_checked_at.as_deref().is_some_and(|checked_at| checked_at >= run_started.as_str()));
-        if proxy_pool.quality_config().auto_assign && clean.len() < required && !stage2_outage {
+        clean.retain(|entry| {
+            entry
+                .last_quality_checked_at
+                .as_deref()
+                .is_some_and(|checked_at| checked_at >= run_started.as_str())
+        });
+        if clean.len() < required && !stage2_outage {
             // 先检查池中已有的备用链接，只有备用链接不足时才生成新的 sid。
             let standby_urls: HashSet<String> = proxy_pool
                 .candidate_urls(&used_urls, required - clean.len())
@@ -5019,29 +5093,50 @@ impl AdminService {
                 stage2_outage = batch_outage
                     || (summary.clean == 0 && summary.dirty == 0 && summary.stage2_errors > 0);
                 clean = proxy_pool.clean_entries();
-                clean.retain(|entry| entry.last_quality_checked_at.as_deref().is_some_and(|checked_at| checked_at >= run_started.as_str()));
+                clean.retain(|entry| {
+                    entry
+                        .last_quality_checked_at
+                        .as_deref()
+                        .is_some_and(|checked_at| checked_at >= run_started.as_str())
+                });
             }
         }
-        if proxy_pool.quality_config().auto_assign && clean.len() < required && !stage2_outage {
+        // 部分新生成 sid 可能命中脏 IP 或同出口 IP 去重，最多补充生成 3 轮以满足缺口；若模板为空、生成耗尽或遇故障立即停止
+        for _ in 0..3 {
+            if clean.len() >= required || stage2_outage {
+                break;
+            }
             let needed = required - clean.len();
             let generated_urls: HashSet<String> = proxy_pool
                 .generate_candidates_urls(needed)
                 .into_iter()
                 .collect();
-            summary.generated = generated_urls.len();
-            if !generated_urls.is_empty() {
-                used_urls.extend(generated_urls.iter().cloned());
-                let generated_summary = proxy_pool
-                    .quality_check_urls_with_known_ips(Some(&generated_urls), &mut observed_ips)
-                    .await;
-                summary.checked += generated_summary.checked;
-                summary.clean += generated_summary.clean;
-                summary.dirty += generated_summary.dirty;
-                summary.errors += generated_summary.errors;
-                summary.stage2_errors += generated_summary.stage2_errors;
-                summary.disabled += generated_summary.disabled;
-                clean = proxy_pool.clean_entries();
-                clean.retain(|entry| entry.last_quality_checked_at.as_deref().is_some_and(|checked_at| checked_at >= run_started.as_str()));
+            if generated_urls.is_empty() {
+                break;
+            }
+            summary.generated += generated_urls.len();
+            used_urls.extend(generated_urls.iter().cloned());
+            let generated_summary = proxy_pool
+                .quality_check_urls_with_known_ips(Some(&generated_urls), &mut observed_ips)
+                .await;
+            let batch_outage = generated_summary.clean == 0
+                && generated_summary.dirty == 0
+                && generated_summary.stage2_errors > 0;
+            summary.checked += generated_summary.checked;
+            summary.clean += generated_summary.clean;
+            summary.dirty += generated_summary.dirty;
+            summary.errors += generated_summary.errors;
+            summary.stage2_errors += generated_summary.stage2_errors;
+            summary.disabled += generated_summary.disabled;
+            clean = proxy_pool.clean_entries();
+            clean.retain(|entry| {
+                entry
+                    .last_quality_checked_at
+                    .as_deref()
+                    .is_some_and(|checked_at| checked_at >= run_started.as_str())
+            });
+            if batch_outage || generated_summary.clean == 0 {
+                break;
             }
         }
 
@@ -5056,24 +5151,33 @@ impl AdminService {
             let current = credential.proxy_url.as_deref().and_then(|url| {
                 clean.iter().find(|entry| {
                     entry.url == url
-                        && entry.observed_ip.as_ref().is_some_and(|ip| used_ips.insert(ip.clone()))
+                        && entry
+                            .observed_ip
+                            .as_ref()
+                            .is_some_and(|ip| used_ips.insert(ip.clone()))
                 })
             });
             let selected = current.or_else(|| {
-                clean_iter
-                    .find(|entry| entry.observed_ip.as_ref().is_some_and(|ip| !used_ips.contains(ip)))
+                clean_iter.find(|entry| {
+                    entry
+                        .observed_ip
+                        .as_ref()
+                        .is_some_and(|ip| !used_ips.contains(ip))
+                })
             });
             let Some(selected) = selected else {
                 // 若该账号当前绑定的代理仅遇到外部风控接口异常（`Error`）且代理自身仍启用、未失联、未判脏，
                 // 绝不因外部纯净度服务波动而剥离现有代理导致账号裸连暴露。
-                let current_only_quality_error = credential.proxy_url.as_deref().is_some_and(|url| {
-                    all_pool_entries.iter().any(|entry| {
-                        entry.url == url
-                            && entry.enabled
-                            && entry.health != crate::admin::proxy_pool::ProxyHealth::Unhealthy
-                            && entry.quality_status == crate::admin::proxy_pool::ProxyQualityStatus::Error
-                    })
-                });
+                let current_only_quality_error =
+                    credential.proxy_url.as_deref().is_some_and(|url| {
+                        all_pool_entries.iter().any(|entry| {
+                            entry.url == url
+                                && entry.enabled
+                                && entry.health != crate::admin::proxy_pool::ProxyHealth::Unhealthy
+                                && entry.quality_status
+                                    == crate::admin::proxy_pool::ProxyQualityStatus::Error
+                        })
+                    });
                 if current_only_quality_error {
                     if let Some(ip) = credential
                         .proxy_url
@@ -5083,8 +5187,9 @@ impl AdminService {
                     {
                         used_ips.insert(ip.clone());
                     }
-                } else if credential.proxy_url.is_some() && !total_check_outage {
-                    let _ = token_manager.update_credential(credential.id, None, Some(None), None, None, None, None, None, None);
+                } else if !total_check_outage {
+                    // 无干净替代 IP 且非检测源整体故障：移入 ProxyPrecheck 隔离态并清除脏代理，严禁保持启用态裸连
+                    let _ = token_manager.quarantine_for_proxy_precheck(credential.id);
                 }
                 continue;
             };
@@ -5095,19 +5200,30 @@ impl AdminService {
                 ready_pending_ids.insert(credential.id);
             }
             if credential.proxy_url.as_deref() != Some(selected.url.as_str()) {
-                if token_manager.update_credential(credential.id, None, Some(Some(selected.url.clone())), None, None, None, None, None, None).is_ok() {
+                if token_manager
+                    .update_credential(
+                        credential.id,
+                        None,
+                        Some(Some(selected.url.clone())),
+                        Some(None),
+                        Some(None),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .is_ok()
+                {
                     assigned += 1;
                 }
             }
         }
-        // 只有预检达到最低库存，且每个等待账号都已经拿到唯一 IP，才解除等待状态。
-        if clean.len() >= required {
-            for id in pending_ids.intersection(&ready_pending_ids) {
-                match token_manager.set_disabled(*id, false) {
-                    Ok(()) => token_manager.warm_model_cache_for(*id),
-                    Err(error) => {
-                        tracing::warn!("代理预检完成后启用凭据 #{} 失败: {}", id, error);
-                    }
+        // 已拿到独立唯一干净出口 IP 的等待中账号立即解除 ProxyPrecheck 隔离并预热模型缓存
+        for id in pending_ids.intersection(&ready_pending_ids) {
+            match token_manager.set_disabled(*id, false) {
+                Ok(()) => token_manager.warm_model_cache_for(*id),
+                Err(error) => {
+                    tracing::warn!("代理预检完成后启用凭据 #{} 失败: {}", id, error);
                 }
             }
         }
@@ -5115,8 +5231,12 @@ impl AdminService {
         let removed = if clean.is_empty() {
             0
         } else {
-            let mut keep: HashSet<String> = token_manager.snapshot().entries.into_iter()
-                .filter_map(|entry| entry.proxy_url).collect();
+            let mut keep: HashSet<String> = token_manager
+                .snapshot()
+                .entries
+                .into_iter()
+                .filter_map(|entry| entry.proxy_url)
+                .collect();
             keep.extend(clean.iter().map(|entry| entry.url.clone()));
             proxy_pool.prune_replaced(&keep)
         };
@@ -5172,15 +5292,25 @@ impl AdminService {
             return ProxyRotationResponse::default();
         }
 
+        let strict_unique = self.proxy_pool.quality_config().enabled;
         let available = self.proxy_pool.assignable_urls();
         let credentials = self.token_manager.credential_proxy_snapshot();
+        let mut occupied_urls: HashSet<String> = credentials
+            .iter()
+            .filter(|c| !c.disabled)
+            .filter(|c| {
+                c.in_use_proxy.as_ref().is_some_and(|p| {
+                    self.proxy_pool.availability_for_proxy(p) != ProxyAvailability::Unavailable
+                })
+            })
+            .filter_map(|c| c.in_use_proxy_url.clone())
+            .collect();
 
         let mut result = ProxyRotationResponse::default();
         let mut updates: Vec<ProxyRotationUpdate> = Vec::new();
-        // 轮换目标在可用代理间轮转，避免所有凭据挤到同一个代理上
+        // 轮换目标在可用代理间轮转，优先选择尚未被其他启用账号占用的代理；
+        // 当代理纯净度检查开启时严格执行一账号一代理，关闭时仅在无空闲代理时才回退均摊。
         let mut cursor = 0usize;
-        // 无可用代理的凭据汇总后只记一条日志：这类凭据可能成批出现（例如整批账号
-        // 共用一个失效代理），逐条打 ERROR 会把日志刷满
         let mut unresolved_ids: Vec<u64> = Vec::new();
 
         for cred in &credentials {
@@ -5198,42 +5328,78 @@ impl AdminService {
             let current_url = match &cred.in_use_proxy_url {
                 Some(url) => url.clone(),
                 None => {
-                    if cred.temporary_direct && cred.recovery_proxy.as_ref().is_some_and(|proxy| self.proxy_pool.availability_for_proxy(proxy) == ProxyAvailability::Available) {
+                    if cred.temporary_direct
+                        && cred.recovery_proxy.as_ref().is_some_and(|proxy| {
+                            self.proxy_pool.availability_for_proxy(proxy)
+                                == ProxyAvailability::Available
+                                && (!strict_unique || !occupied_urls.contains(&proxy.url))
+                        })
+                    {
+                        if let Some(ref proxy) = cred.recovery_proxy {
+                            occupied_urls.insert(proxy.url.clone());
+                        }
                         updates.push(update(None));
                         result.restored_to_proxy += 1;
                         continue;
                     }
                     // 当前直连。仅回收「自动回退直连」的凭据，用户显式配置的直连不动
                     if cred.explicit_direct && cred.auto_assigned && !available.is_empty() {
-                        let target = available[cursor % available.len()].clone();
-                        cursor += 1;
-                        tracing::info!(
-                            "凭据 #{} 此前因无可用代理回退直连，准备改回代理: {}",
-                            cred.id,
-                            mask_proxy_url(&target)
-                        );
-                        updates.push(update(Some(target)));
-                        result.restored_to_proxy += 1;
+                        let picked = (0..available.len())
+                            .find_map(|offset| {
+                                let idx = (cursor + offset) % available.len();
+                                (!occupied_urls.contains(&available[idx]))
+                                    .then(|| (idx, available[idx].clone()))
+                            })
+                            .or_else(|| {
+                                (!strict_unique).then(|| {
+                                    let idx = cursor % available.len();
+                                    (idx, available[idx].clone())
+                                })
+                            });
+                        if let Some((idx, target)) = picked {
+                            cursor = idx + 1;
+                            occupied_urls.insert(target.clone());
+                            tracing::info!(
+                                "凭据 #{} 此前因无可用代理回退直连，准备改回代理: {}",
+                                cred.id,
+                                mask_proxy_url(&target)
+                            );
+                            updates.push(update(Some(target)));
+                            result.restored_to_proxy += 1;
+                        }
                     }
                     continue;
                 }
             };
 
             // 未登记的代理没有探测记录，不做可用性推断
-            if cred.in_use_proxy.as_ref().is_none_or(|proxy| self.proxy_pool.availability_for_proxy(proxy) != ProxyAvailability::Unavailable) {
+            if cred.in_use_proxy.as_ref().is_none_or(|proxy| {
+                self.proxy_pool.availability_for_proxy(proxy) != ProxyAvailability::Unavailable
+            }) {
                 continue;
             }
 
-            // 从 cursor 起找第一个不等于当前地址的可用代理；命中后把 cursor 推到它之后，
-            // 让后续凭据继续往下轮转，避免都落到同一个代理上
-            let target = (0..available.len()).find_map(|offset| {
-                let index = (cursor + offset) % available.len();
-                (available[index] != current_url).then(|| (index, available[index].clone()))
-            });
+            let target = (0..available.len())
+                .find_map(|offset| {
+                    let index = (cursor + offset) % available.len();
+                    (available[index] != current_url && !occupied_urls.contains(&available[index]))
+                        .then(|| (index, available[index].clone()))
+                })
+                .or_else(|| {
+                    (!strict_unique).then(|| {
+                        (0..available.len()).find_map(|offset| {
+                            let index = (cursor + offset) % available.len();
+                            (available[index] != current_url)
+                                .then(|| (index, available[index].clone()))
+                        })
+                    })
+                    .flatten()
+                });
 
             match target {
                 Some((index, url)) => {
                     cursor = index + 1;
+                    occupied_urls.insert(url.clone());
                     tracing::warn!(
                         "凭据 #{} 在用代理不可用，准备轮换: {} -> {}",
                         cred.id,
@@ -5343,20 +5509,23 @@ impl AdminService {
             ));
         }
 
+        let snapshot = self.token_manager.snapshot();
         let target_ids: Vec<u64> = match credential_ids {
             Some(ids) if !ids.is_empty() => ids,
-            _ => self
-                .token_manager
-                .snapshot()
-                .entries
-                .iter()
-                .map(|c| c.id)
-                .collect(),
+            _ => snapshot.entries.iter().map(|c| c.id).collect(),
         };
+        let target_set: HashSet<u64> = target_ids.iter().copied().collect();
+        let occupied_by_others: HashSet<&str> = snapshot
+            .entries
+            .iter()
+            .filter(|c| !target_set.contains(&c.id))
+            .filter_map(|c| c.proxy_url.as_deref())
+            .collect();
+        urls.retain(|u| !occupied_by_others.contains(u.as_str()));
 
         if urls.len() < target_ids.len() {
             return Err(AdminServiceError::InvalidCredential(format!(
-                "一账号一代理需要至少 {} 条可用且互不重复的代理，当前只有 {} 条；未执行分配",
+                "一账号一代理需要至少 {} 条未被其他账号占用的可用代理，当前只有 {} 条；未执行分配",
                 target_ids.len(),
                 urls.len()
             )));
@@ -5370,8 +5539,8 @@ impl AdminService {
                     *cred_id,
                     None,
                     Some(Some(url.clone())),
-                    None,
-                    None,
+                    Some(None),
+                    Some(None),
                     None,
                     None,
                     None,
@@ -5379,6 +5548,7 @@ impl AdminService {
                 )
                 .is_ok()
             {
+                let _ = self.token_manager.release_proxy_precheck_if_pending(*cred_id);
                 assigned += 1;
             }
         }
@@ -5762,11 +5932,13 @@ impl AdminService {
                     .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
 
                 if wait_for_proxy_precheck {
-                    self.spawn_proxy_quality_precheck();
+                    let _ = self.run_proxy_quality_check().await;
                 }
 
-                if let Err(e) = self.get_balance(credential_id).await {
-                    tracing::warn!("Social 登录后刷新余额失败（不影响登录）: {}", e);
+                if self.credential_can_query_upstream_safely(credential_id, wait_for_proxy_precheck) {
+                    if let Err(e) = self.get_balance(credential_id).await {
+                        tracing::warn!("Social 登录后刷新余额失败（不影响登录）: {}", e);
+                    }
                 }
 
                 tracing::info!("Social 登录成功，已添加凭据 #{}", credential_id);
@@ -5868,11 +6040,13 @@ impl AdminService {
                     .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
 
                 if wait_for_proxy_precheck {
-                    self.spawn_proxy_quality_precheck();
+                    let _ = self.run_proxy_quality_check().await;
                 }
 
-                if let Err(e) = self.get_balance(credential_id).await {
-                    tracing::warn!("企业 SSO 登录后刷新余额失败（不影响登录）: {}", e);
+                if self.credential_can_query_upstream_safely(credential_id, wait_for_proxy_precheck) {
+                    if let Err(e) = self.get_balance(credential_id).await {
+                        tracing::warn!("企业 SSO 登录后刷新余额失败（不影响登录）: {}", e);
+                    }
                 }
 
                 tracing::info!("企业 SSO (external_idp) 登录成功，已添加凭据 #{}", credential_id);
@@ -5960,11 +6134,13 @@ impl AdminService {
                     .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
 
                 if wait_for_proxy_precheck {
-                    self.spawn_proxy_quality_precheck();
+                    let _ = self.run_proxy_quality_check().await;
                 }
 
-                if let Err(e) = self.get_balance(credential_id).await {
-                    tracing::warn!("AWS IdC 登录后刷新余额失败（不影响登录）: {}", e);
+                if self.credential_can_query_upstream_safely(credential_id, wait_for_proxy_precheck) {
+                    if let Err(e) = self.get_balance(credential_id).await {
+                        tracing::warn!("AWS IdC 登录后刷新余额失败（不影响登录）: {}", e);
+                    }
                 }
 
                 tracing::info!("AWS IdC (Portal) 登录成功，已添加凭据 #{}", credential_id);
@@ -6274,12 +6450,14 @@ impl AdminService {
                     .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
 
                 if wait_for_proxy_precheck {
-                    self.spawn_proxy_quality_precheck();
+                    let _ = self.run_proxy_quality_check().await;
                 }
 
                 // 主动刷新余额（含订阅等级 / 邮箱）并写入缓存，登录后立即可见
-                if let Err(e) = self.get_balance(credential_id).await {
-                    tracing::warn!("IdC 登录后刷新余额失败（不影响登录）: {}", e);
+                if self.credential_can_query_upstream_safely(credential_id, wait_for_proxy_precheck) {
+                    if let Err(e) = self.get_balance(credential_id).await {
+                        tracing::warn!("IdC 登录后刷新余额失败（不影响登录）: {}", e);
+                    }
                 }
 
                 tracing::info!("IdC 设备授权登录成功，已添加凭据 #{}", credential_id);
@@ -6336,6 +6514,90 @@ impl AdminService {
             Some(target_id),
         )
         .await
+    }
+
+    /// 判断新增登录凭据在完成预检后是否可安全发起上游余额拉取（避免仍在 `ProxyPrecheck` 且无全局代理时裸连暴露本机 IP）。
+    fn credential_can_query_upstream_safely(
+        &self,
+        credential_id: u64,
+        waited_for_precheck: bool,
+    ) -> bool {
+        if !waited_for_precheck {
+            return true;
+        }
+        let has_cred_proxy = self
+            .token_manager
+            .clone_credential(credential_id)
+            .and_then(|c| c.proxy_url)
+            .is_some_and(|u| !u.trim().is_empty());
+        has_cred_proxy || self.token_manager.proxy().is_some()
+    }
+
+    fn verify_social_relogin_session(
+        &self,
+        target_id: u64,
+        session_id: &str,
+    ) -> Result<(), AdminServiceError> {
+        let sessions = self.social_sessions.lock();
+        let session = sessions
+            .get(session_id)
+            .ok_or(AdminServiceError::NotFound { id: target_id })?;
+        if session.relogin_target_id != Some(target_id) {
+            return Err(AdminServiceError::InvalidCredential(format!(
+                "重新登录会话不属于凭据 #{}",
+                target_id
+            )));
+        }
+        Ok(())
+    }
+
+    fn verify_idc_relogin_session(
+        &self,
+        target_id: u64,
+        session_id: &str,
+    ) -> Result<(), AdminServiceError> {
+        let sessions = self.idc_sessions.lock();
+        let session = sessions
+            .get(session_id)
+            .ok_or(AdminServiceError::NotFound { id: target_id })?;
+        if session.relogin_target_id != Some(target_id) {
+            return Err(AdminServiceError::InvalidCredential(format!(
+                "重新登录会话不属于凭据 #{}",
+                target_id
+            )));
+        }
+        Ok(())
+    }
+
+    /// 轮询 Social 重新登录会话（强制校验路径 `:id` 与会话绑定的 `relogin_target_id` 一致）
+    pub async fn poll_social_relogin(
+        &self,
+        target_id: u64,
+        session_id: &str,
+    ) -> Result<PollIdcLoginResponse, AdminServiceError> {
+        self.verify_social_relogin_session(target_id, session_id)?;
+        self.poll_social_login(session_id).await
+    }
+
+    /// 手动完成 Social 重新登录会话（强制校验路径 `:id` 与会话绑定的 `relogin_target_id` 一致）
+    pub async fn complete_social_relogin(
+        &self,
+        target_id: u64,
+        session_id: &str,
+        req: CompleteSocialLoginRequest,
+    ) -> Result<PollIdcLoginResponse, AdminServiceError> {
+        self.verify_social_relogin_session(target_id, session_id)?;
+        self.complete_social_login(session_id, req).await
+    }
+
+    /// 轮询 IdC 重新登录会话（强制校验路径 `:id` 与会话绑定的 `relogin_target_id` 一致）
+    pub async fn poll_idc_relogin(
+        &self,
+        target_id: u64,
+        session_id: &str,
+    ) -> Result<PollIdcLoginResponse, AdminServiceError> {
+        self.verify_idc_relogin_session(target_id, session_id)?;
+        self.poll_idc_login(session_id).await
     }
 
     /// 发起 IdC 重新登录（更新已有凭据的 Token 而非创建新凭据）
@@ -8458,6 +8720,96 @@ mod cache_metering_config_tests {
             cred_proxy(2).as_deref(),
             Some(url2.as_str()),
             "partial quality API error must not wipe healthy credential proxy to direct"
+        );
+    }
+
+    #[tokio::test]
+    async fn dirty_active_proxy_without_replacement_quarantines_to_proxy_precheck_and_manual_assign_releases() {
+        use axum::response::IntoResponse;
+
+        // 本地静态代理（无 sid 模板，无法自动生成替代代理），回显机房脏 IP
+        let proxy_app = axum::Router::new().fallback(|| async move {
+            (
+                axum::http::StatusCode::OK,
+                axum::Json(serde_json::json!({ "ip": "38.246.112.147" })),
+            )
+                .into_response()
+        });
+        let p_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p_addr = p_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(p_listener, proxy_app).await;
+        });
+
+        let quality_app = axum::Router::new().route(
+            "/risk/{ip}",
+            axum::routing::get(|| async move {
+                axum::Json(serde_json::json!({
+                    "status": "ok",
+                    "38.246.112.147": { "proxy": "yes", "type": "Hosting", "risk": 90 }
+                }))
+            }),
+        );
+        let q_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let q_addr = q_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(q_listener, quality_app).await;
+        });
+
+        let dirty_url = format!("http://staticuser:pass@{p_addr}");
+        let cred = KiroCredentials {
+            kiro_api_key: Some("ksk_dirty_quarantine_001".to_string()),
+            auth_method: Some("api_key".to_string()),
+            proxy_url: Some(dirty_url),
+            ..KiroCredentials::default()
+        };
+        let manager = Arc::new(
+            MultiTokenManager::new(Config::default(), vec![cred], None, None, false).unwrap(),
+        );
+        let service = AdminService::new(manager, Vec::new());
+        service
+            .set_proxy_quality_config(SetProxyQualityConfigRequest {
+                enabled: Some(true),
+                auto_assign: Some(true),
+                precheck_min_ips: Some(1),
+                ip_echo_url: Some("http://ip-echo.test/echo".to_string()),
+                quality_url: Some(format!("http://{q_addr}/risk/{{ip}}")),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let res = service.run_proxy_quality_check().await;
+        assert_eq!(res.dirty, 1);
+        assert_eq!(res.clean, 0);
+
+        // 无替代干净 IP 时必须进入 ProxyPrecheck 隔离态并清除脏代理，绝不能保持启用态裸连
+        let snap = service.token_manager.snapshot();
+        assert!(snap.entries[0].disabled);
+        assert_eq!(
+            snap.entries[0].disabled_reason.as_deref(),
+            Some("ProxyPrecheck")
+        );
+        assert_eq!(snap.entries[0].proxy_url, None);
+
+        // 管理员手动为其指定池内可用代理后自动解除 ProxyPrecheck 隔离
+        let clean_pool_entry = service
+            .proxy_pool
+            .add("socks5://127.0.0.1:1080".to_string(), None)
+            .unwrap();
+        service
+            .assign_proxy_to_credential(
+                1,
+                AssignProxyRequest {
+                    proxy_id: Some(clean_pool_entry.id),
+                },
+            )
+            .unwrap();
+        let snap_after = service.token_manager.snapshot();
+        assert!(!snap_after.entries[0].disabled);
+        assert_eq!(snap_after.entries[0].disabled_reason, None);
+        assert_eq!(
+            snap_after.entries[0].proxy_url.as_deref(),
+            Some("socks5://127.0.0.1:1080")
         );
     }
 }

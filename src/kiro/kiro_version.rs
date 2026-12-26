@@ -18,7 +18,7 @@ use std::time::Duration;
 use parking_lot::RwLock;
 use serde::Deserialize;
 
-use crate::http_client::{ProxyConfig, build_client};
+use crate::http_client::{ProxyConfig, shared_management_client};
 use crate::model::config::TlsBackend;
 
 /// 官方稳定版元数据端点（`currentRelease` 即当前 IDE 版本，跨平台一致）。
@@ -79,13 +79,17 @@ fn parse_and_validate_release(body: &[u8]) -> anyhow::Result<String> {
     Ok(trimmed.to_string())
 }
 
-/// 拉取一次最新版本号
+/// 拉取一次最新版本号（复用持久管理 HTTP Client 池，单次请求超时 15 秒）
 pub async fn fetch_latest(
     proxy: Option<&ProxyConfig>,
     tls_backend: TlsBackend,
 ) -> anyhow::Result<String> {
-    let client = build_client(proxy, 15, tls_backend)?;
-    let mut resp = client.get(METADATA_URL).send().await?;
+    let client = shared_management_client(proxy, tls_backend)?;
+    let mut resp = client
+        .get(METADATA_URL)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await?;
     let status = resp.status();
     if !status.is_success() {
         anyhow::bail!("获取 Kiro 版本元数据失败: {}", status);

@@ -1234,6 +1234,7 @@ impl ClientKeyManager {
             }
             entry.total_calls += 1;
             entry.last_used_at = Some(Utc::now().to_rfc3339());
+            inner.version = inner.version.wrapping_add(1);
         }
         // 不在每次请求都落盘（高频写入），由 record_usage / 定期 flush 持久化
         KeyAuth::Ok(id)
@@ -1435,15 +1436,23 @@ pub fn generate_client_key() -> String {
     format!("sk-{}", body)
 }
 
-/// 脱敏展示：保留前 8 个字符（含前缀）和后 4 个字符
+/// 脱敏展示：长 Key 保留前 8 个字符（含前缀）和后 4 个字符；短 Key（<=12 字符）同样强制掩码，绝不原样回显明文。
 pub fn mask_client_key(key: &str) -> String {
     let char_count = key.chars().count();
-    if char_count <= 12 {
-        return key.to_string();
+    match char_count {
+        0 => String::new(),
+        1..=4 => "****".to_string(),
+        5..=12 => {
+            let start: String = key.chars().take(2).collect();
+            let end: String = key.chars().skip(char_count - 1).collect();
+            format!("{start}***{end}")
+        }
+        _ => {
+            let start: String = key.chars().take(8).collect();
+            let end: String = key.chars().skip(char_count - 4).collect();
+            format!("{start}...{end}")
+        }
     }
-    let start: String = key.chars().take(8).collect();
-    let end: String = key.chars().skip(char_count - 4).collect();
-    format!("{start}...{end}")
 }
 
 pub fn default_path_in(dir: &Path) -> PathBuf {
@@ -1935,7 +1944,9 @@ mod tests {
     #[test]
     fn mask_format() {
         assert_eq!(mask_client_key("sk-abcdefghijklmnop"), "sk-abcde...mnop");
-        assert_eq!(mask_client_key("short"), "short");
+        assert_eq!(mask_client_key("short"), "sh***t");
+        assert_eq!(mask_client_key("abc"), "****");
+        assert_eq!(mask_client_key(""), "");
         assert_eq!(mask_client_key("密钥🔐测试abcdefgh"), "密钥🔐测试abc...efgh");
     }
 

@@ -139,8 +139,9 @@ pub fn parse_frame(buffer: &[u8]) -> ParseResult<Option<(Frame, usize)>> {
         });
     }
 
-    // 解析头部
-    let headers = parse_headers(&buffer[headers_start..headers_end], header_length)?;
+    // 解析头部（双 CRC 已校验通过，头部内部错误统一映射为 HeaderParseFailed 以按 total_length 整帧跳过恢复）
+    let headers = parse_headers(&buffer[headers_start..headers_end], header_length)
+        .map_err(|e| ParseError::HeaderParseFailed(e.to_string()))?;
 
     // 提取 payload (去除最后4字节的 message_crc)
     let payload_start = headers_end;
@@ -201,5 +202,26 @@ mod tests {
 
         let result = parse_frame(&buffer);
         assert!(matches!(result, Err(ParseError::HeaderParseFailed(_))));
+    }
+
+    #[test]
+    fn test_frame_corrupt_header_inside_valid_crc_returns_header_parse_failed() {
+        // 构造双 CRC 均校验通过、但 header 内部声明 name_len=50 越界的损坏帧：
+        // 必须返回 HeaderParseFailed（使解码器按 total_length 整帧跳过，而非逐字节滑窗扫描）。
+        let header_bytes = [50u8, b'a', b'b'];
+        let total_len: u32 = 12 + (header_bytes.len() as u32) + 4;
+        let mut frame = Vec::with_capacity(total_len as usize);
+        frame.extend_from_slice(&total_len.to_be_bytes());
+        frame.extend_from_slice(&(header_bytes.len() as u32).to_be_bytes());
+        let p_crc = crc32(&frame[0..8]);
+        frame.extend_from_slice(&p_crc.to_be_bytes());
+        frame.extend_from_slice(&header_bytes);
+        let m_crc = crc32(&frame);
+        frame.extend_from_slice(&m_crc.to_be_bytes());
+
+        assert!(matches!(
+            parse_frame(&frame),
+            Err(ParseError::HeaderParseFailed(_))
+        ));
     }
 }

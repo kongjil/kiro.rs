@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQueryClient } from '@tanstack/react-query'
 import { CheckCircle2, XCircle, AlertCircle, Loader2 } from 'lucide-react'
 import {
   Dialog,
@@ -13,7 +13,6 @@ import { Button } from '@/components/ui/button'
 import { useCredentials } from '@/hooks/use-credentials'
 import {
   batchImportCredentials,
-  getProxyPool,
   type BatchImportItemEvent,
   type BatchImportSummary,
 } from '@/api/credentials'
@@ -90,11 +89,6 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
 
   const { data: existingCredentials } = useCredentials()
   const queryClient = useQueryClient()
-  const { data: proxyPool } = useQuery({
-    queryKey: ['proxy-pool'],
-    queryFn: getProxyPool,
-    enabled: open,
-  })
 
   const resetForm = () => {
     setJsonInput('')
@@ -151,10 +145,7 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
           .filter((hash): hash is string => Boolean(hash)) || []
       )
 
-      // 可用的代理池条目（用于无代理凭据的随机分配）
-      const enabledProxies = proxyPool?.proxies.filter(p => p.enabled) ?? []
-
-      // 本地预处理：代理分配 + 去重 + 校验 + 构造请求。
+      // 本地预处理：去重 + 校验 + 构造请求（未显式指定 proxyUrl 的凭据交由服务端 ProxyPrecheck 一对一分配干净出口 IP，严禁前端随机复用池内代理）。
       // 不通过的行直接标终态；通过的收集进 toImport，记录其原始下标，
       // 以便把服务端 SSE 事件（按 toImport 内位置返回 index）映射回对应行。
       const toImport: { index: number; req: AddCredentialRequest }[] = []
@@ -183,11 +174,6 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
           saleStatus: saleStatus as CredentialSaleStatus,
         }
 
-        // 若凭据未指定代理且代理池有可用代理，随机分配一个
-        if (!cred.proxyUrl?.trim() && enabledProxies.length > 0) {
-          const picked = enabledProxies[Math.floor(Math.random() * enabledProxies.length)]
-          cred.proxyUrl = picked.url
-        }
         const isApiKeyCred = !!(cred.kiroApiKey?.trim()) || cred.authMethod === 'api_key'
 
         updateResult(i, { status: 'checking' })

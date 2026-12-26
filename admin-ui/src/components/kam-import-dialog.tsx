@@ -1,6 +1,6 @@
 import { useEffect, useState, useMemo, useRef } from 'react'
 import { toast } from 'sonner'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQueryClient } from '@tanstack/react-query'
 import { CheckCircle2, XCircle, AlertCircle, Loader2, Upload } from 'lucide-react'
 import {
   Dialog,
@@ -13,7 +13,6 @@ import { Button } from '@/components/ui/button'
 import { useCredentials } from '@/hooks/use-credentials'
 import {
   batchImportCredentials,
-  getProxyPool,
   type BatchImportItemEvent,
   type BatchImportSummary,
 } from '@/api/credentials'
@@ -213,11 +212,6 @@ export function KamImportDialog({ open, onOpenChange }: KamImportDialogProps) {
 
   const { data: existingCredentials } = useCredentials()
   const queryClient = useQueryClient()
-  const { data: proxyPool } = useQuery({
-    queryKey: ['proxy-pool'],
-    queryFn: getProxyPool,
-    enabled: open,
-  })
 
   const resetForm = () => {
     setJsonInput('')
@@ -334,9 +328,7 @@ export function KamImportDialog({ open, onOpenChange }: KamImportDialogProps) {
           .filter((hash): hash is string => Boolean(hash)) || []
       )
 
-      const enabledProxies = proxyPool?.proxies.filter(p => p.enabled) ?? []
-
-      // 本地预处理：跳过 error 账号、去重、校验、构造请求。
+      // 本地预处理：跳过 error 账号、去重、校验、构造请求（未带代理的 KAM 账号交由服务端 ProxyPrecheck 一对一分配干净出口 IP）。
       // 通过的收集进 toImport（记录原始下标），不通过的行直接标终态。
       const toImport: { index: number; req: AddCredentialRequest }[] = []
 
@@ -386,11 +378,6 @@ export function KamImportDialog({ open, onOpenChange }: KamImportDialogProps) {
           account.idp?.trim() ||
           (isExternalIdp ? 'AzureAD' : undefined)
 
-        // KAM 账号无 proxyUrl 字段，无代理时从池中随机分配一个
-        const proxyUrl = enabledProxies.length > 0
-          ? enabledProxies[Math.floor(Math.random() * enabledProxies.length)].url
-          : undefined
-
         toImport.push({
           index: i,
           req: {
@@ -410,7 +397,6 @@ export function KamImportDialog({ open, onOpenChange }: KamImportDialogProps) {
             scopes: cred.scopes?.trim() || undefined,
             machineId: account.machineId?.trim() || undefined,
             email: account.email?.trim() || undefined,
-            proxyUrl,
           },
         })
       }

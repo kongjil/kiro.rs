@@ -93,6 +93,19 @@ test('extractErrorMessage and parseError extract structured backend, axios, Erro
   }
   assert.equal(extractErrorMessage(trailingColonAxios), '保存失败')
 
+  for (const businessMsg of [
+    '分组已存在: teamA',
+    '时间格式无效: 25:99（需 HH:MM）',
+    '代理 URL 已存在: socks5://***@127.0.0.1:1080',
+  ]) {
+    assert.equal(
+      extractErrorMessage({
+        response: { data: { error: { message: businessMsg } } },
+      }),
+      businessMsg,
+    )
+  }
+
   assert.equal(extractErrorMessage(new Error('network timeout')), 'network timeout')
   assert.equal(extractErrorMessage('plain failure'), 'plain failure')
   assert.equal(extractErrorMessage(null), '未知错误')

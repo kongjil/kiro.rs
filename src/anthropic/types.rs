@@ -127,7 +127,7 @@ fn deserialize_budget_tokens<'de, D>(deserializer: D) -> Result<i32, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = i32::deserialize(deserializer)?;
+    let value = Option::<i32>::deserialize(deserializer)?.unwrap_or_else(default_budget_tokens);
     Ok(value.min(MAX_BUDGET_TOKENS))
 }
 
@@ -508,7 +508,7 @@ pub struct CountTokensResponse {
 
 #[cfg(test)]
 mod tests {
-    use super::{MessagesRequest, OutputConfig};
+    use super::{MessagesRequest, OutputConfig, Thinking, default_budget_tokens};
 
     fn request_json(max_tokens: Option<i32>) -> serde_json::Value {
         let mut value = serde_json::json!({
@@ -607,5 +607,14 @@ mod tests {
             assert_eq!(config.effort, "low");
             assert!(config.json_schema().is_none());
         }
+    }
+
+    #[test]
+    fn thinking_deserializes_null_budget_tokens_to_default() {
+        let thinking: Thinking =
+            serde_json::from_value(serde_json::json!({"type": "enabled", "budget_tokens": null}))
+                .unwrap();
+        assert_eq!(thinking.thinking_type, "enabled");
+        assert_eq!(thinking.budget_tokens, default_budget_tokens());
     }
 }

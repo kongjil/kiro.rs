@@ -202,6 +202,7 @@ pub(super) async fn try_forward_probe_to_pure_claude<F>(
     hook: &UsageRecordHook,
     make_tracer: F,
     custom_headers: Option<&crate::model::custom_headers::CustomHeadersManager>,
+    global_proxy: Option<ProxyConfig>,
     tls_backend: TlsBackend,
 ) -> Option<Response>
 where
@@ -221,7 +222,7 @@ where
     let client = match shared_probe_client(ProbeClientKey::new(
         is_loopback,
         timeout_secs,
-        None,
+        global_proxy,
         tls_backend,
     )) {
         Ok(c) => c,
@@ -310,6 +311,7 @@ where
             hook.clone(),
             tracer,
             key_ctx,
+            &payload.model,
             custom_headers,
         );
         return Some(resp);
@@ -383,36 +385,27 @@ where
         .and_then(Value::as_str)
         .unwrap_or("end_turn");
 
-    hook.record(
-        0,
-        input_tokens,
+    let raw_usage = crate::kiro::model::events::TokenUsage {
+        uncached_input_tokens: input_tokens,
         output_tokens,
-        cache_creation,
-        cache_read,
+        cache_write_input_tokens: cache_creation,
+        cache_read_input_tokens: cache_read,
+    };
+    let outcome = super::billing::settle(
+        &key_ctx.billing_policy,
+        &hook.billing_prices,
+        &payload.model,
+        raw_usage,
         0.0,
-        "success",
     );
+    hook.record_outcome(0, &outcome, "success");
     tracer.set_stop_reason(stop_reason);
     tracer.finalize(
         "success",
         None,
         None,
         None,
-        TraceUsage {
-            input_tokens: input_tokens.max(0) as u64,
-            output_tokens: output_tokens.max(0) as u64,
-            cache_creation_tokens: cache_creation.max(0) as u64,
-            cache_read_tokens: cache_read.max(0) as u64,
-            credits: 0.0,
-            raw: crate::admin::trace_db::TraceRawUsage {
-                input_tokens: input_tokens.max(0) as u64,
-                output_tokens: output_tokens.max(0) as u64,
-                cache_creation_tokens: cache_creation.max(0) as u64,
-                cache_read_tokens: cache_read.max(0) as u64,
-                credits: 0.0,
-            },
-            source: UsageSource::Provider,
-        },
+        TraceUsage::from_outcome(&outcome, UsageSource::Provider),
     );
 
     let mut resp = (StatusCode::OK, Json(parsed)).into_response();
@@ -503,7 +496,14 @@ pub(crate) fn build_pure_claude_request_json(
         "model".to_string(),
         Value::String(resolve_target_model(&payload.model, cfg)),
     );
-    root.insert("max_tokens".to_string(), json!(payload.max_tokens));
+    let mut effective_max_tokens = payload.max_tokens.max(1);
+    if let Some(thinking) = &payload.thinking
+        && thinking.thinking_type == "enabled"
+        && effective_max_tokens <= thinking.budget_tokens
+    {
+        effective_max_tokens = thinking.budget_tokens.saturating_add(4096);
+    }
+    root.insert("max_tokens".to_string(), json!(effective_max_tokens));
     root.insert("stream".to_string(), Value::Bool(payload.stream));
 
     let sanitized_messages: Vec<Value> = payload
@@ -513,7 +513,7 @@ pub(crate) fn build_pure_claude_request_json(
             let content = if m.role == "assistant" {
                 sanitize_assistant_history_for_pure_claude(&m.content)
             } else {
-                m.content.clone()
+                sanitize_user_content_for_pure_claude(&m.content)
             };
             json!({
                 "role": m.role,
@@ -627,6 +627,29 @@ fn serialize_tool_for_pure_claude(tool: &Tool) -> Value {
     Value::Object(obj)
 }
 
+fn is_empty_text_block(blk: &Value) -> bool {
+    blk.get("type").and_then(Value::as_str) == Some("text")
+        && blk
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(str::is_empty)
+}
+
+fn sanitize_user_content_for_pure_claude(content: &Value) -> Value {
+    let Some(blocks) = content.as_array() else {
+        return content.clone();
+    };
+    let mut out: Vec<Value> = blocks
+        .iter()
+        .filter(|blk| !is_empty_text_block(blk))
+        .cloned()
+        .collect();
+    if out.is_empty() && !blocks.is_empty() {
+        out.push(json!({ "type": "text", "text": "..." }));
+    }
+    Value::Array(out)
+}
+
 /// 方向 1（历史走 Kiro → 本轮探针进方案 B）：
 /// 解封 `KRS3` 纯血签名胶囊；剥离 Kiro 合成 / `KRS2`（Bedrock）思考块，防止外部纯血服务端因不认识 Kiro 签名报 `400`。
 fn sanitize_assistant_history_for_pure_claude(content: &Value) -> Value {
@@ -634,9 +657,13 @@ fn sanitize_assistant_history_for_pure_claude(content: &Value) -> Value {
         return content.clone();
     };
     let mut out = Vec::with_capacity(blocks.len());
-    let mut dropped_thinking = false;
+    let mut dropped_any = false;
 
     for blk in blocks {
+        if is_empty_text_block(blk) {
+            dropped_any = true;
+            continue;
+        }
         if blk.get("type").and_then(Value::as_str) == Some("thinking") {
             let sig = blk.get("signature").and_then(Value::as_str).unwrap_or("");
             let thinking_txt = blk.get("thinking").and_then(Value::as_str).unwrap_or("");
@@ -649,14 +676,14 @@ fn sanitize_assistant_history_for_pure_claude(content: &Value) -> Value {
                 continue;
             }
             if sig.trim().is_empty() || ids::is_synthetic_thinking_signature(sig) {
-                dropped_thinking = true;
+                dropped_any = true;
                 continue;
             }
         }
         out.push(blk.clone());
     }
 
-    if out.is_empty() && dropped_thinking {
+    if out.is_empty() && dropped_any {
         out.push(json!({ "type": "text", "text": "..." }));
     }
     Value::Array(out)
@@ -733,6 +760,8 @@ struct PureSseStreamState<S> {
     saw_message_stop: bool,
     saw_error: Option<(String, String)>,
     marked_first_token: bool,
+    billing_policy: super::billing::BillingPolicy,
+    model: String,
     hook: UsageRecordHook,
     tracer: Arc<RequestTracer>,
     recorded: bool,
@@ -758,15 +787,20 @@ impl<S> PureSseStreamState<S> {
             return;
         }
         self.recorded = true;
-        self.hook.record(
-            0,
-            self.input_tokens,
-            self.output_tokens,
-            self.cache_creation_tokens,
-            self.cache_read_tokens,
+        let raw_usage = crate::kiro::model::events::TokenUsage {
+            uncached_input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cache_write_input_tokens: self.cache_creation_tokens,
+            cache_read_input_tokens: self.cache_read_tokens,
+        };
+        let outcome = super::billing::settle(
+            &self.billing_policy,
+            &self.hook.billing_prices,
+            &self.model,
+            raw_usage,
             0.0,
-            usage_status,
         );
+        self.hook.record_outcome(0, &outcome, usage_status);
         if let Some(ref sr) = self.stop_reason {
             self.tracer.set_stop_reason(sr);
         }
@@ -775,21 +809,7 @@ impl<S> PureSseStreamState<S> {
             error_type,
             error_message,
             None,
-            TraceUsage {
-                input_tokens: self.input_tokens.max(0) as u64,
-                output_tokens: self.output_tokens.max(0) as u64,
-                cache_creation_tokens: self.cache_creation_tokens.max(0) as u64,
-                cache_read_tokens: self.cache_read_tokens.max(0) as u64,
-                credits: 0.0,
-                raw: crate::admin::trace_db::TraceRawUsage {
-                    input_tokens: self.input_tokens.max(0) as u64,
-                    output_tokens: self.output_tokens.max(0) as u64,
-                    cache_creation_tokens: self.cache_creation_tokens.max(0) as u64,
-                    cache_read_tokens: self.cache_read_tokens.max(0) as u64,
-                    credits: 0.0,
-                },
-                source: UsageSource::Provider,
-            },
+            TraceUsage::from_outcome(&outcome, UsageSource::Provider),
         );
     }
 
@@ -1107,6 +1127,7 @@ fn build_pure_claude_sse_response(
     hook: UsageRecordHook,
     tracer: Arc<RequestTracer>,
     key_ctx: &KeyContext,
+    model: &str,
     custom_headers: Option<&crate::model::custom_headers::CustomHeadersManager>,
 ) -> Response {
     let tracer_for_headers = tracer.clone();
@@ -1124,6 +1145,8 @@ fn build_pure_claude_sse_response(
         saw_message_stop: false,
         saw_error: None,
         marked_first_token: false,
+        billing_policy: key_ctx.billing_policy,
+        model: model.to_string(),
         hook,
         tracer,
         recorded: false,
@@ -1391,6 +1414,8 @@ mod tests {
             saw_message_stop: false,
             saw_error: None,
             marked_first_token: false,
+            billing_policy: Default::default(),
+            model: "claude-opus-4-6".to_string(),
             hook,
             tracer,
             recorded: false,
@@ -1560,6 +1585,8 @@ mod tests {
                 saw_message_stop: false,
                 saw_error: None,
                 marked_first_token: false,
+                billing_policy: Default::default(),
+                model: "claude-opus-4-6".to_string(),
                 hook,
                 tracer,
                 recorded: false,

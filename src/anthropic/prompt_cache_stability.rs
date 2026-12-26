@@ -72,12 +72,19 @@ fn fingerprint(block: &str) -> BlockFingerprint {
 ///
 /// 仅移除包含 `x-anthropic-billing-header:` 的行，对普通文本零开销透传。
 pub(crate) fn strip_billing_header(text: String) -> String {
+    match strip_billing_header_cow(&text) {
+        std::borrow::Cow::Borrowed(_) => text,
+        std::borrow::Cow::Owned(stripped) => stripped,
+    }
+}
+
+fn strip_billing_header_cow(text: &str) -> std::borrow::Cow<'_, str> {
     if !text
         .as_bytes()
         .windows("x-anthropic-billing-header".len())
         .any(|w| w.eq_ignore_ascii_case(b"x-anthropic-billing-header"))
     {
-        return text;
+        return std::borrow::Cow::Borrowed(text);
     }
 
     let mut out = String::with_capacity(text.len());
@@ -91,7 +98,7 @@ pub(crate) fn strip_billing_header(text: String) -> String {
         }
         out.push_str(segment);
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 /// 去掉 `<system-reminder>` 外壳标签后的纯文本视图，用于匹配动态注入前缀。
@@ -269,16 +276,16 @@ pub(crate) fn partition_system_blocks(
     let mut latest_budget_reminder: Option<String> = None;
 
     for &raw in blocks {
-        let sanitized = strip_billing_header(raw.to_string());
+        let sanitized = strip_billing_header_cow(raw);
         if sanitized.trim().is_empty() {
             continue;
         }
         if is_token_budget_reminder(&sanitized) {
-            latest_budget_reminder = Some(sanitized);
+            latest_budget_reminder = Some(sanitized.into_owned());
         } else if is_dynamic_hook_injection(&sanitized) {
-            diverted_hooks.push(sanitized);
+            diverted_hooks.push(sanitized.into_owned());
         } else {
-            candidate_stable.push(sanitized);
+            candidate_stable.push(sanitized.into_owned());
         }
     }
 

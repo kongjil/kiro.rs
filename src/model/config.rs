@@ -109,12 +109,20 @@ fn default_probe_router_timeout_secs() -> u64 {
     60
 }
 
+fn fmt_redacted_secret(value: &Option<String>) -> &'static str {
+    match value {
+        Some(s) if !s.is_empty() => "Some(<redacted>)",
+        Some(_) => "Some(<empty>)",
+        None => "None",
+    }
+}
+
 /// 方案 B：外置纯血 Claude 探针微路由器配置。
 ///
 /// 仅当请求命中高置信对抗身份探针（如数学/编码/藏头诗 `V3`、多模态图片指令 `V13`、系统提示词提取 `V4` 等，
 /// 占比 `<0.05%`）时，将单次请求透传至外置纯血 Claude 兼容上游，日常编码与 `.kiro` / Kiro IDE 技术问答 100% 留在 Kiro；
 /// 若外置上游异常或超时，自动静默降级回本地 Kiro + 方案 A。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct IdentityProbeRouterConfig {
     /// 是否启用方案 B 外置纯血探针微路由（默认 false）
@@ -135,6 +143,24 @@ pub struct IdentityProbeRouterConfig {
     /// 可选模型映射表（客户端模型名 -> 纯血上游模型 ID；未命中时默认透传去 `-thinking` 后缀的原模型名）
     #[serde(default)]
     pub model_map: HashMap<String, String>,
+}
+
+impl std::fmt::Debug for IdentityProbeRouterConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_key = if self.api_key.is_empty() {
+            "<empty>"
+        } else {
+            "<redacted>"
+        };
+        f.debug_struct("IdentityProbeRouterConfig")
+            .field("enabled", &self.enabled)
+            .field("base_url", &self.base_url)
+            .field("api_key", &redacted_key)
+            .field("auth_type", &self.auth_type)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("model_map", &self.model_map)
+            .finish()
+    }
 }
 
 impl Default for IdentityProbeRouterConfig {
@@ -351,7 +377,7 @@ pub struct BillingPrice {
 pub type SharedBillingPrices = Arc<RwLock<HashMap<String, BillingPrice>>>;
 
 /// KNA 应用配置
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
     #[serde(default = "default_host")]
@@ -755,6 +781,91 @@ pub struct Config {
     /// 配置文件路径（运行时元数据，不写入 JSON）
     #[serde(skip)]
     config_path: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let masked_proxy = self
+            .proxy_url
+            .as_deref()
+            .map(crate::http_client::mask_proxy_url);
+        f.debug_struct("Config")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("region", &self.region)
+            .field("auth_region", &self.auth_region)
+            .field("api_region", &self.api_region)
+            .field("kiro_version", &self.kiro_version)
+            .field("machine_id", &fmt_redacted_secret(&self.machine_id))
+            .field("api_key", &fmt_redacted_secret(&self.api_key))
+            .field("system_version", &self.system_version)
+            .field("node_version", &self.node_version)
+            .field("tls_backend", &self.tls_backend)
+            .field("upstream_connect_timeout_secs", &self.upstream_connect_timeout_secs)
+            .field("upstream_read_timeout_secs", &self.upstream_read_timeout_secs)
+            .field("upstream_total_timeout_secs", &self.upstream_total_timeout_secs)
+            .field("count_tokens_api_url", &self.count_tokens_api_url)
+            .field("count_tokens_api_key", &fmt_redacted_secret(&self.count_tokens_api_key))
+            .field("count_tokens_auth_type", &self.count_tokens_auth_type)
+            .field("proxy_url", &masked_proxy)
+            .field("proxy_username", &self.proxy_username)
+            .field("proxy_password", &fmt_redacted_secret(&self.proxy_password))
+            .field("admin_api_key", &fmt_redacted_secret(&self.admin_api_key))
+            .field("balance_refresh_interval_secs", &self.balance_refresh_interval_secs)
+            .field("update_previous_version", &self.update_previous_version)
+            .field("github_token", &fmt_redacted_secret(&self.github_token))
+            .field("update_last_applied_at", &self.update_last_applied_at)
+            .field("update_auto_apply", &self.update_auto_apply)
+            .field("update_auto_apply_time", &self.update_auto_apply_time)
+            .field("load_balancing_mode", &self.load_balancing_mode)
+            .field("invert_priority", &self.invert_priority)
+            .field("session_affinity_enabled", &self.session_affinity_enabled)
+            .field("session_affinity_ttl_secs", &self.session_affinity_ttl_secs)
+            .field("account_throttle_failover", &self.account_throttle_failover)
+            .field("account_throttle_cooldown_secs", &self.account_throttle_cooldown_secs)
+            .field("account_throttle_min_hits", &self.account_throttle_min_hits)
+            .field("account_throttle_retry_delay_ms", &self.account_throttle_retry_delay_ms)
+            .field("account_throttle_hit_window_secs", &self.account_throttle_hit_window_secs)
+            .field("model_api_429_retry_enabled", &self.model_api_429_retry_enabled)
+            .field("account_rpm_limit_enabled", &self.account_rpm_limit_enabled)
+            .field("account_rpm_limit", &self.account_rpm_limit)
+            .field("account_concurrency_limit_enabled", &self.account_concurrency_limit_enabled)
+            .field("account_concurrency_limit", &self.account_concurrency_limit)
+            .field("account_concurrency_sticky_wait_secs", &self.account_concurrency_sticky_wait_secs)
+            .field("account_concurrency_queue_wait_secs", &self.account_concurrency_queue_wait_secs)
+            .field("suspended_detection_enabled", &self.suspended_detection_enabled)
+            .field("suspended_ban_keywords", &self.suspended_ban_keywords)
+            .field("self_heal_enabled", &self.self_heal_enabled)
+            .field("self_heal_min_interval_secs", &self.self_heal_min_interval_secs)
+            .field("self_heal_max_consecutive_rounds", &self.self_heal_max_consecutive_rounds)
+            .field("quota_reset_recovery_enabled", &self.quota_reset_recovery_enabled)
+            .field("proxy_auto_rotate_enabled", &self.proxy_auto_rotate_enabled)
+            .field("proxy_direct_fallback_enabled", &self.proxy_direct_fallback_enabled)
+            .field("model_cache_ttl_secs", &self.model_cache_ttl_secs)
+            .field("extract_thinking", &self.extract_thinking)
+            .field("tool_compatibility_mode", &self.tool_compatibility_mode)
+            .field("thinking_signature_verification", &self.thinking_signature_verification)
+            .field("identity_shield", &self.identity_shield)
+            .field("default_endpoint", &self.default_endpoint)
+            .field("api_domain", &self.api_domain)
+            .field("cache_metering_enabled", &self.cache_metering_enabled)
+            .field("cache_metering_capacity", &self.cache_metering_capacity)
+            .field("cache_metering_persist_enabled", &self.cache_metering_persist_enabled)
+            .field("cache_metering_flush_interval_secs", &self.cache_metering_flush_interval_secs)
+            .field("cache_metering_miss_diagnostics", &self.cache_metering_miss_diagnostics)
+            .field("trace_enabled", &self.trace_enabled)
+            .field("cost_tracking_enabled", &self.cost_tracking_enabled)
+            .field("trace_retention_days", &self.trace_retention_days)
+            .field("usage_log_retention_days", &self.usage_log_retention_days)
+            .field("endpoints", &self.endpoints)
+            .field("custom_models", &self.custom_models)
+            .field("billing_prices", &self.billing_prices)
+            .field("credential_metadata_schema", &self.credential_metadata_schema)
+            .field("custom_headers", &self.custom_headers)
+            .field("refusal_fallback", &self.refusal_fallback)
+            .field("config_path", &self.config_path)
+            .finish()
+    }
 }
 
 fn default_host() -> String {

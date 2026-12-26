@@ -122,7 +122,7 @@ export const CredentialMetadataEditor = memo(function CredentialMetadataEditor({
               key={key}
               schema={schema}
               fieldKey={key}
-              value={typeof current === 'string' ? current : ''}
+              value={current == null ? '' : String(current)}
               onValueChange={(next) => {
                 if (field.type === 'boolean') setField(key, next === 'true')
                 else if (field.type === 'number' || field.type === 'integer') setField(key, Number(next))

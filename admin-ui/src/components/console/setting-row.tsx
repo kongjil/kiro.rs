@@ -214,14 +214,18 @@ export function SettingNumber({
   }, [display])
 
   const commit = () => {
-    const n = Number(draft)
+    const trimmed = draft.trim()
+    const n = trimmed === '' ? Number.NaN : Number(trimmed)
     if (!Number.isFinite(n) || n < min || n > max) {
       setInvalid(true)
       setDraft(String(display))
       window.setTimeout(() => setInvalid(false), 1200)
       return
     }
-    if (n === display) return
+    if (n === display) {
+      setDraft(String(display))
+      return
+    }
     onCommit(fromDisplay(n))
   }
 

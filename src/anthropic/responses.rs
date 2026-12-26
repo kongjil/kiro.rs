@@ -2152,21 +2152,32 @@ fn responses_streaming_response(
         .unwrap()
 }
 
+fn find_sse_frame_delimiter(slice: &[u8]) -> Option<(usize, usize)> {
+    let len = slice.len();
+    let mut i = 0usize;
+    while i + 1 < len {
+        if slice[i] == b'\n' && slice[i + 1] == b'\n' {
+            return Some((i, 2));
+        }
+        if i + 3 < len
+            && slice[i] == b'\r'
+            && slice[i + 1] == b'\n'
+            && slice[i + 2] == b'\r'
+            && slice[i + 3] == b'\n'
+        {
+            return Some((i, 4));
+        }
+        i += 1;
+    }
+    None
+}
+
 pub(super) fn take_sse_frames(buffer: &mut Vec<u8>) -> Vec<Vec<u8>> {
     let mut frames = Vec::new();
     let mut cursor = 0usize;
     while cursor < buffer.len() {
         let slice = &buffer[cursor..];
-        let lf = slice.windows(2).position(|window| window == b"\n\n");
-        let crlf = slice.windows(4).position(|window| window == b"\r\n\r\n");
-        let delimiter = match (lf, crlf) {
-            (Some(a), Some(b)) if a <= b => Some((a, 2)),
-            (Some(_), Some(b)) => Some((b, 4)),
-            (Some(a), None) => Some((a, 2)),
-            (None, Some(b)) => Some((b, 4)),
-            (None, None) => None,
-        };
-        let Some((position, length)) = delimiter else {
+        let Some((position, length)) = find_sse_frame_delimiter(slice) else {
             break;
         };
         let frame = &slice[..position];

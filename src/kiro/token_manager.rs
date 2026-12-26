@@ -61,6 +61,23 @@ pub(crate) fn is_token_expiring_soon(credentials: &KiroCredentials) -> bool {
     is_token_expiring_within(credentials, 10).unwrap_or(false)
 }
 
+/// 单次解析 RFC3339 判断是否需要刷新 Token（与 `is_token_expired || is_token_expiring_soon` 等价）。
+#[inline]
+pub(crate) fn needs_token_refresh(credentials: &KiroCredentials) -> bool {
+    is_token_expiring_within(credentials, 10).unwrap_or(true)
+}
+
+/// 判断现有 `accessToken` 是否非空且距离真正过期至少还有 >1 分钟余量，
+/// 供 10 分钟提前刷新窗口内遇到瞬态网络错误时优雅降级使用。
+#[inline]
+fn has_usable_unexpired_access_token(credentials: &KiroCredentials) -> bool {
+    credentials
+        .access_token
+        .as_deref()
+        .is_some_and(|token| !token.trim().is_empty())
+        && is_token_expiring_within(credentials, 1) == Some(false)
+}
+
 fn sha256_hex(input: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.as_bytes());
@@ -2189,19 +2206,25 @@ impl MultiTokenManager {
         self.last_refusal_model_refresh.lock().clear();
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     fn is_model_refused(&self, id: u64, model: &str) -> bool {
         let key = model.to_ascii_lowercase();
+        self.is_model_refused_lower(id, &key)
+    }
+
+    fn is_model_refused_lower(&self, id: u64, model_lower: &str) -> bool {
         let mut map = self.refused_models.lock();
         let Some(by_model) = map.get_mut(&id) else {
             return false;
         };
-        let Some(refused_at) = by_model.get(&key).copied() else {
+        let Some(refused_at) = by_model.get(model_lower).copied() else {
             return false;
         };
         if refused_at.elapsed() < REFUSED_MODEL_COOLDOWN {
             true
         } else {
-            by_model.remove(&key);
+            by_model.remove(model_lower);
             if by_model.is_empty() {
                 map.remove(&id);
             }
@@ -2304,7 +2327,19 @@ impl MultiTokenManager {
         let Some(model) = model else {
             return CachedModelSupport::Unknown;
         };
-        if self.is_model_refused(id, model) {
+        let lower = model.to_ascii_lowercase();
+        self.cached_model_support_lower(id, Some((model, lower.as_str())))
+    }
+
+    fn cached_model_support_lower(
+        &self,
+        id: u64,
+        model_and_lower: Option<(&str, &str)>,
+    ) -> CachedModelSupport {
+        let Some((model, model_lower)) = model_and_lower else {
+            return CachedModelSupport::Unknown;
+        };
+        if self.is_model_refused_lower(id, model_lower) {
             return CachedModelSupport::Unsupported;
         }
         let cache = self.model_cache.lock();
@@ -2651,10 +2686,10 @@ impl MultiTokenManager {
     }
 
     /// 单次检查凭据是否可选并返回其模型支持状态，避免 balanced 选号时对每个候选重复加锁查询。
-    fn entry_model_support_if_pickable(
+    fn entry_model_support_if_pickable_lower(
         &self,
         entry: &CredentialEntry,
-        model: Option<&str>,
+        model_and_lower: Option<(&str, &str)>,
         group: Option<&str>,
         now: Instant,
         need_slot: bool,
@@ -2667,7 +2702,7 @@ impl MultiTokenManager {
         {
             return None;
         }
-        let support = self.cached_model_support(entry.id, model);
+        let support = self.cached_model_support_lower(entry.id, model_and_lower);
         (support != CachedModelSupport::Unsupported).then_some(support)
     }
 
@@ -2960,11 +2995,15 @@ impl MultiTokenManager {
         need_slot: bool,
         skip: Option<&HashSet<u64>>,
     ) -> Option<(u64, KiroCredentials, Option<Arc<InFlightGuard>>)> {
+        let model_lower = model.map(str::to_ascii_lowercase);
+        let model_and_lower = model.zip(model_lower.as_deref());
         let mut entries = self.entries.lock();
         let now = Instant::now();
         let pickable = |e: &CredentialEntry| {
             !skip.is_some_and(|skip| skip.contains(&e.id))
-                && self.entry_pickable(e, model, group, now, need_slot)
+                && self
+                    .entry_model_support_if_pickable_lower(e, model_and_lower, group, now, need_slot)
+                    .is_some()
         };
 
         let (mode, invert) = self.resolve_load_balancing_for_group(group);
@@ -2981,8 +3020,14 @@ impl MultiTokenManager {
                         if skip.is_some_and(|s| s.contains(&e.id)) {
                             return None;
                         }
-                        self.entry_model_support_if_pickable(e, model, group, now, need_slot)
-                            .map(|support| (idx, support))
+                        self.entry_model_support_if_pickable_lower(
+                            e,
+                            model_and_lower,
+                            group,
+                            now,
+                            need_slot,
+                        )
+                        .map(|support| (idx, support))
                     })
                     .collect();
 
@@ -3062,6 +3107,7 @@ impl MultiTokenManager {
     ///
     /// # 参数
     /// - `model`: 可选的模型名称，根据上游模型列表缓存过滤明确不支持该模型的凭据
+    #[cfg(test)]
     pub async fn acquire_context(
         &self,
         model: Option<&str>,
@@ -3511,9 +3557,9 @@ impl MultiTokenManager {
         }
 
         // 第一次检查（无锁）：快速判断是否需要刷新
-        let needs_refresh = is_token_expired(credentials) || is_token_expiring_soon(credentials);
+        let needs_refresh = needs_token_refresh(credentials);
 
-        let (creds, should_persist) = if needs_refresh {
+        let (creds, should_persist, used_stale_fallback) = if needs_refresh {
             // 按凭据 ID 获取刷新单飞锁，确保同一凭据串行刷新而不阻塞其他凭据
             let refresh_lock = self.token_refresh_lock(id)?;
             let _guard = refresh_lock.lock().await;
@@ -3528,34 +3574,58 @@ impl MultiTokenManager {
                     .ok_or_else(|| anyhow::anyhow!("凭据 #{} 不存在", id))?
             };
 
-            if is_token_expired(&current_creds) || is_token_expiring_soon(&current_creds) {
+            if needs_token_refresh(&current_creds) {
                 // 确实需要刷新
                 let global_proxy = self.proxy.lock().clone();
                 let effective_proxy = current_creds.effective_proxy(global_proxy.as_ref());
-                let new_creds = self
+                match self
                     .do_refresh_token(id, &current_creds, effective_proxy.as_ref())
-                    .await?;
+                    .await
+                {
+                    Ok(new_creds) => {
+                        if is_token_expired(&new_creds) {
+                            anyhow::bail!("刷新后的 Token 仍然无效或已过期");
+                        }
 
-                if is_token_expired(&new_creds) {
-                    anyhow::bail!("刷新后的 Token 仍然无效或已过期");
+                        let merged = {
+                            let mut entries = self.entries.lock();
+                            let entry = entries
+                                .iter_mut()
+                                .find(|entry| entry.id == id)
+                                .ok_or_else(|| anyhow::anyhow!("凭据 #{} 不存在", id))?;
+                            merge_refreshed_credentials(
+                                &mut entry.credentials,
+                                &current_creds,
+                                &new_creds,
+                            )?;
+                            entry.credentials.clone()
+                        };
+
+                        (merged, true, false)
+                    }
+                    Err(err) => {
+                        let permanent_invalid = err
+                            .chain()
+                            .any(|cause| cause.is::<RefreshTokenInvalidError>());
+                        if !permanent_invalid && has_usable_unexpired_access_token(&current_creds) {
+                            tracing::warn!(
+                                "凭据 #{} 提前刷新 Token 遇到瞬态错误，暂用尚未过期的现有 accessToken 继续请求: {}",
+                                id,
+                                err
+                            );
+                            (current_creds, false, true)
+                        } else {
+                            return Err(err);
+                        }
+                    }
                 }
-
-                let merged = {
-                    let mut entries = self.entries.lock();
-                    let entry = entries.iter_mut().find(|entry| entry.id == id)
-                        .ok_or_else(|| anyhow::anyhow!("凭据 #{} 不存在", id))?;
-                    merge_refreshed_credentials(&mut entry.credentials, &current_creds, &new_creds)?;
-                    entry.credentials.clone()
-                };
-
-                (merged, true)
             } else {
                 // 其他请求已经完成刷新，直接使用新凭据
                 tracing::debug!("Token 已被其他请求刷新，跳过刷新");
-                (current_creds, false)
+                (current_creds, false, false)
             }
         } else {
-            (credentials.clone(), false)
+            (credentials.clone(), false, false)
         };
 
         // 释放按凭据异步刷新锁后再落盘，避免磁盘 fsync 阻塞同凭据等待者
@@ -3570,7 +3640,7 @@ impl MultiTokenManager {
             .clone()
             .ok_or_else(|| anyhow::anyhow!("没有可用的 accessToken"))?;
 
-        {
+        if !used_stale_fallback {
             let mut entries = self.entries.lock();
             if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
                 entry.refresh_failure_count = 0;
@@ -3722,29 +3792,82 @@ impl MultiTokenManager {
         };
 
         // 文件中的 refreshToken 必须存在且与当前不同，才值得更新
-        if file_cred.refresh_token.is_none() || file_cred.refresh_token == current_refresh_token {
+        let Some(new_rt_str) = file_cred
+            .refresh_token
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return false;
+        };
+        if file_cred.refresh_token == current_refresh_token {
             return false;
         }
 
-        let new_refresh_token = file_cred.refresh_token.clone();
+        let new_refresh_token = Some(new_rt_str.to_string());
         let new_access_token = file_cred.access_token.clone();
         let new_expires_at = file_cred.expires_at.clone();
 
-        {
+        let reenabled = {
             let mut entries = self.entries.lock();
-            if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
-                entry.credentials.refresh_token = new_refresh_token;
-                entry.credentials.access_token = new_access_token;
-                entry.credentials.expires_at = new_expires_at;
+            let Some(idx) = entries.iter().position(|e| e.id == id) else {
+                return false;
+            };
+            if refresh_token_duplicate_exists(&entries, new_rt_str, Some(idx)) {
+                tracing::warn!(
+                    "凭据 #{} 文件中的新 refreshToken 与池内其它凭据重复，跳过自动重载",
+                    id
+                );
+                return false;
+            }
+            let entry = &mut entries[idx];
+            entry.credentials.refresh_token = new_refresh_token;
+            entry.credentials.access_token = new_access_token;
+            entry.credentials.expires_at = new_expires_at;
+            if let Some(v) = file_cred
+                .client_id
+                .as_ref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                entry.credentials.client_id = Some(v.clone());
+            }
+            if let Some(v) = file_cred
+                .client_secret
+                .as_ref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                entry.credentials.client_secret = Some(v.clone());
+            }
+            if let Some(v) = file_cred
+                .token_endpoint
+                .as_ref()
+                .filter(|s| !s.trim().is_empty())
+                && crate::kiro::model::credentials::validate_external_idp_endpoint(v).is_ok()
+            {
+                entry.credentials.token_endpoint = Some(v.clone());
+            }
+            entry.refresh_failure_count = 0;
+
+            let can_reenable = matches!(
+                entry.disabled_reason,
+                Some(DisabledReason::InvalidRefreshToken | DisabledReason::TooManyRefreshFailures)
+            );
+            if !entry.disabled || can_reenable {
+                let was_disabled = entry.disabled;
                 entry.disabled = false;
                 entry.disabled_reason = None;
                 entry.quota_exceeded_at = None;
-                entry.refresh_failure_count = 0;
                 entry.failure_count = 0;
+                was_disabled
+            } else {
+                false
             }
-        }
+        };
 
+        self.profile_resolution_attempted.lock().remove(&id);
         self.invalidate_model_cache(id);
+        if reenabled {
+            self.select_highest_priority();
+        }
 
         tracing::info!(
             "凭据 #{} 从文件检测到新 refreshToken（疑似 IDE token rotation），已自动恢复，将重试",
@@ -4216,7 +4339,13 @@ impl MultiTokenManager {
             let mut entries = self.entries.lock();
             for entry in entries.iter_mut() {
                 if !entry.disabled
-                    || entry.disabled_reason != Some(DisabledReason::TooManyFailures)
+                    || !matches!(
+                        entry.disabled_reason,
+                        Some(
+                            DisabledReason::TooManyFailures
+                                | DisabledReason::TooManyRefreshFailures
+                        )
+                    )
                     || !self.entry_serves_model(entry, model, group)
                 {
                     continue;
@@ -4249,6 +4378,7 @@ impl MultiTokenManager {
                 entry.disabled_reason = None;
                 entry.quota_exceeded_at = None;
                 entry.failure_count = 0;
+                entry.refresh_failure_count = 0;
                 recovered.push((entry.id, entry.self_heal_consecutive_rounds));
             }
         }
@@ -4559,6 +4689,24 @@ impl MultiTokenManager {
             .map(CredentialEntry::credentials_snapshot)
     }
 
+    /// 读取指定凭据的 `_billing_cost_multiplier`（缺省或非法时回退 1.0），避免每次计费落盘都克隆完整凭据。
+    pub fn billing_cost_multiplier(&self, id: u64) -> f64 {
+        let entries = self.entries.lock();
+        entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .and_then(|entry| {
+                entry
+                    .credentials
+                    .metadata
+                    .extra
+                    .get("_billing_cost_multiplier")
+                    .and_then(serde_json::Value::as_f64)
+            })
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(1.0)
+    }
+
     /// 获取管理器状态快照（用于 Admin API）
     pub fn snapshot(&self) -> ManagerSnapshot {
         let entries = self.entries.lock();
@@ -4673,7 +4821,7 @@ impl MultiTokenManager {
 
     /// 设置凭据禁用状态（Admin API）
     pub fn set_disabled(&self, id: u64, disabled: bool) -> anyhow::Result<()> {
-        {
+        let was_current = {
             let mut entries = self.entries.lock();
             let entry = entries
                 .iter_mut()
@@ -4693,13 +4841,88 @@ impl MultiTokenManager {
                 entry.disabled_reason = Some(DisabledReason::Manual);
                 entry.clear_self_heal_streak();
             }
-        }
-        if !disabled {
+            disabled && *self.current_id.lock() == id
+        };
+        if disabled {
+            if was_current {
+                self.select_highest_priority();
+            }
+        } else {
             self.select_highest_priority();
         }
         // 持久化更改
         self.persist_credentials()?;
         Ok(())
+    }
+
+    /// 当启用中凭据的代理在纯净度巡检中被判脏/失效且池内暂无干净替代 IP 时，
+    /// 将该凭据移入 `ProxyPrecheck` 隔离态并清空脏代理（严禁在保持启用态时清空 `proxy_url` 导致裸连暴露）。
+    pub fn quarantine_for_proxy_precheck(&self, id: u64) -> anyhow::Result<()> {
+        let was_current = {
+            let mut entries = self.entries.lock();
+            let entry = entries
+                .iter_mut()
+                .find(|e| e.id == id)
+                .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
+
+            entry.proxy_generation = entry.proxy_generation.wrapping_add(1);
+            entry.credentials.proxy_url = None;
+            entry.credentials.proxy_username = None;
+            entry.credentials.proxy_password = None;
+            entry.credentials.proxy_temporary_direct = false;
+            entry.credentials.proxy_auto_assigned = false;
+
+            if !entry.disabled || entry.disabled_reason == Some(DisabledReason::ProxyPrecheck) {
+                entry.disabled = true;
+                entry.disabled_reason = Some(DisabledReason::ProxyPrecheck);
+                entry.quota_exceeded_at = None;
+                entry.clear_self_heal_streak();
+            }
+            *self.current_id.lock() == id
+        };
+        self.session_affinity.unbind_credential(id);
+        self.invalidate_model_cache(id);
+        if was_current {
+            self.select_highest_priority();
+        }
+        self.persist_credentials()?;
+        Ok(())
+    }
+
+    /// 若凭据仅因 `ProxyPrecheck` 处于隔离等待态且现已绑定了非空代理（含显式 `"direct"`），
+    /// 自动解除 `ProxyPrecheck` 隔离并预热模型列表。
+    pub fn release_proxy_precheck_if_pending(self: &Arc<Self>, id: u64) -> anyhow::Result<bool> {
+        let released = {
+            let mut entries = self.entries.lock();
+            let Some(entry) = entries.iter_mut().find(|e| e.id == id) else {
+                return Ok(false);
+            };
+            let has_proxy = entry
+                .credentials
+                .proxy_url
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty());
+            if !entry.disabled
+                || entry.disabled_reason != Some(DisabledReason::ProxyPrecheck)
+                || !has_proxy
+            {
+                return Ok(false);
+            }
+            entry.disabled = false;
+            entry.disabled_reason = None;
+            entry.quota_exceeded_at = None;
+            entry.failure_count = 0;
+            entry.refresh_failure_count = 0;
+            entry.throttled_until = None;
+            entry.clear_self_heal_streak();
+            true
+        };
+        if released {
+            self.select_highest_priority();
+            self.persist_credentials()?;
+            self.warm_model_cache_for(id);
+        }
+        Ok(released)
     }
 
     /// 标记凭据进入临时冷却期（账号级 429 限流触发）
@@ -4871,6 +5094,7 @@ impl MultiTokenManager {
             true
         };
         if recovered {
+            self.select_highest_priority();
             self.persist_credentials()?;
             tracing::info!("凭据 #{} 额度已恢复，重新加入调度", id);
         }
@@ -5747,12 +5971,17 @@ impl MultiTokenManager {
         validated_cred.auth_method = new_cred.auth_method.as_deref().map(|m| {
             crate::kiro::model::credentials::canonicalize_auth_method_value(m).to_string()
         });
-        if new_cred
+        if let Some(new_arn) = new_cred
             .profile_arn
             .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            validated_cred.profile_arn = new_cred.profile_arn;
+            let new_is_real = new_cred.effective_profile_arn().is_some();
+            let validated_has_real = validated_cred.effective_profile_arn().is_some();
+            if new_is_real || !validated_has_real {
+                validated_cred.profile_arn = Some(new_arn.to_string());
+            }
         }
         validated_cred.provider = new_cred.provider;
         validated_cred.fill_default_profile_arn();
@@ -6082,6 +6311,7 @@ impl MultiTokenManager {
         }
 
         self.remove_model_cache(id);
+        self.session_affinity.unbind_credential(id);
         machine_id::clear_fallback_machine_id(id);
         self.notify_credential_deleted(id);
 
@@ -6446,6 +6676,11 @@ impl MultiTokenManager {
     /// 当前对话 / MCP 上游域名
     pub fn api_domain(&self) -> ApiDomain {
         *self.api_domain.lock()
+    }
+
+    /// 获取当前生效的全局代理配置快照
+    pub fn current_global_proxy(&self) -> Option<ProxyConfig> {
+        self.proxy.lock().clone()
     }
 
     /// 设置对话 / MCP 上游域名（运行时生效 + 持久化 config.json，持久化失败则回滚）
@@ -7247,82 +7482,123 @@ impl MultiTokenManager {
             return Ok(0);
         }
 
-        let mut changed_ids = Vec::new();
-        let _persist_guard = self.persist_lock.lock();
-        let _global_proxy_guard = self.proxy.lock();
-        let mut entries = self.entries.lock();
-        for update in updates {
-            let entry = entries
-                .iter()
-                .find(|entry| entry.id == update.id)
-                .ok_or_else(|| anyhow::anyhow!("凭据 #{} 已不存在", update.id))?;
-            if entry.disabled
-                || entry.proxy_generation != update.generation
-                || self.proxy_generation.load(Ordering::SeqCst) != update.global_generation
-            {
-                anyhow::bail!("凭据 #{} 或全局代理已变化，请重新执行轮换", update.id);
-            }
-        }
-        let mut previous = Vec::new();
-        for update in updates {
-            let Some(entry) = entries.iter_mut().find(|entry| entry.id == update.id) else {
-                continue;
-            };
-            let normalized = update.target.clone().filter(|value| !value.is_empty());
+        let apply_to_credentials = |creds: &mut KiroCredentials, target: Option<&str>| {
+            let normalized = target.filter(|value| !value.is_empty()).map(str::to_string);
             let fallback = normalized.as_deref() == Some(KiroCredentials::PROXY_DIRECT);
-            let restore = normalized.is_none() && entry.credentials.proxy_temporary_direct;
+            let restore = normalized.is_none() && creds.proxy_temporary_direct;
             let unchanged = if fallback {
-                entry.credentials.proxy_temporary_direct
+                creds.proxy_temporary_direct
             } else {
                 !restore
-                    && !entry.credentials.proxy_temporary_direct
-                    && entry.credentials.proxy_url == normalized
-                    && entry.credentials.proxy_auto_assigned
-                    && entry.credentials.proxy_username.is_none()
-                    && entry.credentials.proxy_password.is_none()
+                    && !creds.proxy_temporary_direct
+                    && creds.proxy_url == normalized
+                    && creds.proxy_auto_assigned
+                    && creds.proxy_username.is_none()
+                    && creds.proxy_password.is_none()
             };
             if unchanged {
-                continue;
+                return false;
             }
-            previous.push((update.id, entry.credentials.clone()));
             if fallback {
-                entry.credentials.proxy_temporary_direct = true;
-                entry.credentials.proxy_auto_assigned = true;
+                creds.proxy_temporary_direct = true;
+                creds.proxy_auto_assigned = true;
             } else if restore {
-                entry.credentials.proxy_temporary_direct = false;
-                entry.credentials.proxy_auto_assigned = false;
+                creds.proxy_temporary_direct = false;
+                creds.proxy_auto_assigned = false;
             } else {
-                entry.credentials.proxy_url = normalized;
-                entry.credentials.proxy_username = None;
-                entry.credentials.proxy_password = None;
-                entry.credentials.proxy_auto_assigned = true;
-                entry.credentials.proxy_temporary_direct = false;
+                creds.proxy_url = normalized;
+                creds.proxy_username = None;
+                creds.proxy_password = None;
+                creds.proxy_auto_assigned = true;
+                creds.proxy_temporary_direct = false;
             }
-            changed_ids.push(update.id);
-        }
+            true
+        };
 
-        if changed_ids.is_empty() {
-            return Ok(0);
-        }
+        let _persist_guard = self.persist_lock.lock();
 
-        let credentials: Vec<_> = entries
-            .iter()
-            .map(CredentialEntry::credentials_snapshot)
-            .collect();
-        if let Err(error) = self.persist_credentials_snapshot(&credentials) {
-            for (id, credentials) in previous.into_iter().rev() {
-                if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) {
-                    entry.credentials = credentials;
+        // 阶段 1：短暂持锁校验代数并构造待持久化快照（绝不跨磁盘 fsync 持有 proxy / entries 锁）
+        let (changed_ids, snapshot_credentials) = {
+            let _global_proxy_guard = self.proxy.lock();
+            let entries = self.entries.lock();
+            for update in updates {
+                let entry = entries
+                    .iter()
+                    .find(|entry| entry.id == update.id)
+                    .ok_or_else(|| anyhow::anyhow!("凭据 #{} 已不存在", update.id))?;
+                if entry.disabled
+                    || entry.proxy_generation != update.generation
+                    || self.proxy_generation.load(Ordering::SeqCst) != update.global_generation
+                {
+                    anyhow::bail!("凭据 #{} 或全局代理已变化，请重新执行轮换", update.id);
                 }
             }
-            return Err(error);
-        }
-        for id in &changed_ids {
-            if let Some(entry) = entries.iter_mut().find(|entry| entry.id == *id) {
-                entry.proxy_generation = entry.proxy_generation.wrapping_add(1);
+
+            let mut snapshot_by_id: Vec<(u64, KiroCredentials)> = entries
+                .iter()
+                .map(|entry| (entry.id, entry.credentials_snapshot()))
+                .collect();
+            let mut changed_ids = Vec::new();
+            for update in updates {
+                if let Some((_, creds)) = snapshot_by_id.iter_mut().find(|(id, _)| *id == update.id)
+                    && apply_to_credentials(creds, update.target.as_deref())
+                {
+                    changed_ids.push(update.id);
+                }
             }
+            if changed_ids.is_empty() {
+                return Ok(0);
+            }
+            let snapshot_credentials: Vec<KiroCredentials> = snapshot_by_id
+                .into_iter()
+                .map(|(_, creds)| creds)
+                .collect();
+            (changed_ids, snapshot_credentials)
+        };
+
+        // 阶段 2：在释放 proxy / entries 锁的状态下执行磁盘写入；失败则内存未发生任何脏改写
+        self.persist_credentials_snapshot(&snapshot_credentials)?;
+
+        // 阶段 3：重新加锁二次校验代数并提交内存变更；若期间发生并发手工修改则回滚磁盘快照并中止
+        let conflict = {
+            let _global_proxy_guard = self.proxy.lock();
+            let mut entries = self.entries.lock();
+            let mut conflict_id = None;
+            for update in updates {
+                let ok = entries.iter().find(|entry| entry.id == update.id).is_some_and(|entry| {
+                    !entry.disabled
+                        && entry.proxy_generation == update.generation
+                        && self.proxy_generation.load(Ordering::SeqCst) == update.global_generation
+                });
+                if !ok {
+                    conflict_id = Some(update.id);
+                    break;
+                }
+            }
+
+            if let Some(bad_id) = conflict_id {
+                let authoritative: Vec<KiroCredentials> = entries
+                    .iter()
+                    .map(CredentialEntry::credentials_snapshot)
+                    .collect();
+                Some((bad_id, authoritative))
+            } else {
+                for update in updates {
+                    if let Some(entry) = entries.iter_mut().find(|entry| entry.id == update.id)
+                        && apply_to_credentials(&mut entry.credentials, update.target.as_deref())
+                    {
+                        entry.proxy_generation = entry.proxy_generation.wrapping_add(1);
+                    }
+                }
+                None
+            }
+        };
+
+        if let Some((bad_id, authoritative)) = conflict {
+            let _ = self.persist_credentials_snapshot(&authoritative);
+            anyhow::bail!("凭据 #{} 或全局代理已变化，请重新执行轮换", bad_id);
         }
-        drop(entries);
+
         for id in &changed_ids {
             self.invalidate_model_cache(*id);
         }

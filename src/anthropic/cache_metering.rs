@@ -1132,7 +1132,7 @@ impl CacheMeter {
                     }
                     _ = flush_tick.tick(), if persist => {
                         let Some(cache) = weak.upgrade() else { return };
-                        cache.flush_to_disk();
+                        let _ = tokio::task::spawn_blocking(move || cache.flush_to_disk()).await;
                     }
                 }
             }
@@ -5155,8 +5155,12 @@ mod tests {
         let mut seen = false;
         for _ in 0..advance_secs {
             tokio::time::advance(std::time::Duration::from_secs(1)).await;
-            // 让后台任务有机会被调度
+            // 让后台任务有机会被调度；若触发了 spawn_blocking 落盘（strong_count > 1），等待 OS 线程写盘完成
             for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            while Arc::strong_count(&cache) > 1 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
                 tokio::task::yield_now().await;
             }
             if let Ok(meta) = std::fs::metadata(&tmp) {

@@ -401,7 +401,8 @@ impl StatsQueryWindow {
         };
         Self {
             start_ts,
-            end_ts: now,
+            // +1 保证整点时刻（如 HH:00:00）刚落入当前桶的记录不会被 `< end_ts` 排除
+            end_ts: now.saturating_add(1),
             granularity,
         }
     }
@@ -835,7 +836,7 @@ impl UsageAggregator {
             today.add_stats(&b.overall);
         }
 
-        let week_cutoff = Utc::now().timestamp() - 7 * 24 * 3600;
+        let week_cutoff = floor_to_hour_epoch(&(Utc::now() - Duration::days(7)));
         let mut week = BucketStats::default();
         for b in inner.hour_buckets.iter().filter(|b| b.ts >= week_cutoff) {
             week.add_stats(&b.overall);
@@ -950,7 +951,15 @@ fn model_group_for_key(
 }
 
 fn bucket_in_window(bucket: &BucketEntry, window: StatsQueryWindow) -> bool {
-    bucket.ts >= window.start_ts && bucket.ts < window.end_ts
+    let effective_start = match window.granularity {
+        StatsGranularity::Hour => DateTime::<Utc>::from_timestamp(window.start_ts, 0)
+            .map(|dt| floor_to_hour_epoch(&dt))
+            .unwrap_or(window.start_ts),
+        StatsGranularity::Day => DateTime::<Utc>::from_timestamp(window.start_ts, 0)
+            .map(|dt| floor_to_day_epoch(&dt.with_timezone(&Local)))
+            .unwrap_or(window.start_ts),
+    };
+    bucket.ts >= effective_start && bucket.ts < window.end_ts
 }
 
 fn select_buckets(inner: &AggregatorInner, granularity: StatsGranularity) -> &[BucketEntry] {
@@ -1664,5 +1673,40 @@ mod tests {
         upsert_bucket(&mut buckets, 400, &rec, 3);
         let ts_list: Vec<i64> = buckets.iter().map(|b| b.ts).collect();
         assert_eq!(ts_list, vec![200, 300, 400]);
+    }
+
+    #[test]
+    fn mid_hour_and_mid_day_window_retains_oldest_partial_bucket() {
+        let agg = UsageAggregator::new();
+        // 模拟当前时间位于半点 14:40:00Z，23 小时 50 分钟前（昨天 14:50:00Z）的记录落在昨天 14:00:00Z 桶内
+        let now = DateTime::parse_from_rfc3339("2026-08-10T14:40:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let rec_23h50m_ago = UsageRecord {
+            ts: "2026-08-09T14:50:00Z".to_string(),
+            key_id: 1,
+            credential_id: 1,
+            model: "claude-sonnet-4-6".to_string(),
+            input_tokens: 500,
+            status: "success".to_string(),
+            ..Default::default()
+        };
+        agg.ingest_at(&rec_23h50m_ago, now);
+
+        let hour_win = StatsQueryWindow {
+            start_ts: now.timestamp() - 24 * 3600,
+            end_ts: now.timestamp() + 1,
+            granularity: StatsGranularity::Hour,
+        };
+        let series = agg.query_timeseries(hour_win, None, None, StatsView::Billed);
+        assert_eq!(series.iter().map(|p| p.calls).sum::<u64>(), 1);
+
+        let day_win = StatsQueryWindow {
+            start_ts: now.timestamp() - 24 * 3600,
+            end_ts: now.timestamp() + 1,
+            granularity: StatsGranularity::Day,
+        };
+        let day_series = agg.query_timeseries(day_win, None, None, StatsView::Billed);
+        assert_eq!(day_series.iter().map(|p| p.calls).sum::<u64>(), 1);
     }
 }

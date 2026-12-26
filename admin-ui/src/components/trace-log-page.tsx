@@ -41,7 +41,6 @@ import { PageHeader } from '@/components/console/page-header'
 import { StatsViewToggle } from '@/components/console/stats-view-toggle'
 import {
   TimeRangePicker,
-  rangeToStartMs,
   type TimeRange,
 } from '@/components/console/time-range'
 import {
@@ -1461,13 +1460,7 @@ export function TraceLogPage() {
   const searchRef = useRef<HTMLInputElement>(null)
   const [expandedTraceIds, setExpandedTraceIds] = useState<Set<number | string>>(new Set())
   const [selectedTraceIds, setSelectedTraceIds] = useState<Set<number | string>>(new Set())
-  const [now, setNow] = useState(() => Date.now())
   useSlashFocus(searchRef)
-
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 30_000)
-    return () => window.clearInterval(timer)
-  }, [])
 
   // 搜索词稳定后才写进 URL / 触发查询
   useEffect(() => {
@@ -1497,29 +1490,43 @@ export function TraceLogPage() {
     ...groupOptions.map((g) => ({ value: g, label: g })),
   ]
 
-  // 时间窗口按分钟数换算成起始秒；随自动刷新时钟滑动，始终表示“最近 N 分钟”。
-  const startTime = useMemo(() => {
-    const ms = rangeToStartMs(range, now)
-    return ms == null ? undefined : Math.floor(ms / 1000)
-  }, [url.range, now])
-
-  // 按会话看时不限时间：一个会话可能跨越好几个小时，不该被「最近 24h」切掉
-  const query: TraceQuery = {
-    status: url.status || undefined,
-    errorType: url.errorType || undefined,
-    keyId: url.keyId ? Number(url.keyId) : undefined,
-    group: url.group || undefined,
-    q: url.q || undefined,
-    sessionId: url.session || undefined,
-    onlySwitched: url.switched === '1' || undefined,
-    onlyThinkingMismatch: url.thinkingMismatch === '1' || undefined,
-    onlyRefusal: url.refusal === '1' || undefined,
-    clientIp: url.ip || undefined,
-    startTime: url.session ? undefined : startTime,
-    limit: PAGE_SIZE,
-    offset: page * PAGE_SIZE,
-  }
-  const { data, isLoading, isFetching, refetch } = useTraces(query)
+  // 相对时间窗口（最近 N 分钟）在每次请求时动态换算为起始秒，保持 React Query 缓存键稳定，避免每 30 秒产生新缓存键与内存膨胀。
+  // 按会话看时不限时间：一个会话可能跨越好几个小时，不该被「最近 24h」切掉。
+  const effectiveRangeMinutes = url.session ? null : range.minutes
+  const query: TraceQuery = useMemo(
+    () => ({
+      status: url.status || undefined,
+      errorType: url.errorType || undefined,
+      keyId: url.keyId ? Number(url.keyId) : undefined,
+      group: url.group || undefined,
+      q: url.q || undefined,
+      sessionId: url.session || undefined,
+      onlySwitched: url.switched === '1' || undefined,
+      onlyThinkingMismatch: url.thinkingMismatch === '1' || undefined,
+      onlyRefusal: url.refusal === '1' || undefined,
+      clientIp: url.ip || undefined,
+      limit: PAGE_SIZE,
+      offset: page * PAGE_SIZE,
+    }),
+    [
+      url.status,
+      url.errorType,
+      url.keyId,
+      url.group,
+      url.q,
+      url.session,
+      url.switched,
+      url.thinkingMismatch,
+      url.refusal,
+      url.ip,
+      page,
+    ],
+  )
+  const { data, isLoading, isFetching, refetch } = useTraces(
+    query,
+    true,
+    effectiveRangeMinutes,
+  )
   const records = data?.records ?? []
   const total = data?.total ?? 0
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))

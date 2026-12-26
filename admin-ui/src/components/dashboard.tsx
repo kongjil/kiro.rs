@@ -289,6 +289,8 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
   const [addDialogOpen, setAddDialogOpen] = useState(false);
   const [batchImportDialogOpen, setBatchImportDialogOpen] = useState(false);
   const [batchEditDialogOpen, setBatchEditDialogOpen] = useState(false);
+  const [batchEditCredentials, setBatchEditCredentials] = useState<CredentialStatusItem[] | null>(null);
+  const [loadingBatchEdit, setLoadingBatchEdit] = useState(false);
   const [idcLoginDialogOpen, setIdcLoginDialogOpen] = useState(false);
   const [enterpriseLoginDialogOpen, setEnterpriseLoginDialogOpen] =
     useState(false);
@@ -646,11 +648,10 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
     setCurrentPage(1);
   }, [groupFilter, tierFilter, deferredSearchQuery, stateFilter, sortField, sortDir]);
 
-  // 筛选后的总条数（用于分页计算）：服务端分页时取后端 filteredTotal
+  // 筛选后的真实凭据总条数（用于分页与跨页全选，不含本地开发预览行 id=-1）
   const totalFilteredCount = isServerPaginated
-    ? (data?.filteredTotal ?? data?.credentials?.length ?? 0) +
-      (import.meta.env.DEV ? 1 : 0)
-    : clientFilteredCredentials.length;
+    ? (data?.filteredTotal ?? data?.credentials?.length ?? 0)
+    : clientFilteredCredentials.filter((c) => c.id > 0).length;
 
   // pageSize === 0 表示“全部”：单页容纳全部已筛选凭据
   const effectivePageSize =
@@ -663,7 +664,10 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
   const endIndex = startIndex + effectivePageSize;
   const serverPageCreds = isServerPaginated
     ? allCredentials
-    : clientFilteredCredentials.slice(startIndex, endIndex);
+    : clientFilteredCredentials.slice(
+        startIndex,
+        endIndex + (import.meta.env.DEV && currentPage === 1 ? 1 : 0),
+      );
   // 拖拽排序的本地乐观顺序：仅当 id 集合与当前页一致时生效，否则回落到服务端顺序，
   // 避免翻页 / 数据变更后顺序错乱。
   const [pageOrder, setPageOrder] = useState<number[] | null>(null);
@@ -680,13 +684,16 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
     const byId = new Map(serverPageCreds.map((c) => [c.id, c]));
     return pageOrder.map((id) => byId.get(id)!).filter(Boolean);
   })();
-  const currentPageIds = currentCredentials.map((c) => c.id);
+  const currentPageSortableIds = currentCredentials.map((c) => c.id);
+  const currentPageIds = currentCredentials
+    .filter((c) => c.id > 0)
+    .map((c) => c.id);
   const currentPageAllSelected =
     currentPageIds.length > 0 &&
     currentPageIds.every((id) => selectedIds.has(id));
   const allFilteredIds = isServerPaginated
     ? (selectedFilterIds ?? [])
-    : clientFilteredCredentials.map((c) => c.id);
+    : clientFilteredCredentials.filter((c) => c.id > 0).map((c) => c.id);
   const allFilteredSelected =
     allFilteredIds.length === totalFilteredCount && allFilteredIds.length > 0 &&
     allFilteredIds.every((id) => selectedIds.has(id));
@@ -804,12 +811,13 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
     containerRef: gridRef,
     itemSelector: "[data-credential-id]",
     idAttribute: "credential-id",
-    enabled: currentCredentials.length > 0,
+    enabled: currentPageIds.length > 0,
     onSelectionChange: (hits, additive) => {
+      const validHits = Array.from(hits).filter((id) => id > 0);
       setSelectedIds((prev) => {
-        if (!additive) return new Set(hits);
+        if (!additive) return new Set(validHits);
         const next = new Set(prev);
-        hits.forEach((id) => next.add(id));
+        validHits.forEach((id) => next.add(id));
         return next;
       });
     },
@@ -819,13 +827,15 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
       ? Math.max(0, data.total - data.available)
       : data?.credentials.filter((c) => c.disabled).length || 0;
 
-  // 已超额且尚未禁用的数量（用于一键超额按钮）
+  // 已超额且尚未禁用的数量（当前可见列表精确统计；服务端分页时亦允许在全局 stateCounts.quota > 0 时触发服务端全量扫描）
   const quotaExceededCount = (data?.credentials || []).filter((c) => {
     if (c.disabled) return false;
     const b = balanceMap.get(c.id) || c.balance;
     if (!b) return false;
     return b.remaining <= 0 || b.usagePercentage >= 100;
   }).length;
+  const canDisableQuotaExceeded =
+    quotaExceededCount > 0 || (isServerPaginated && stateCounts.quota > 0);
 
   // 超额统计：分别计算"已开 / 未开 / 待确定"三类，便于按钮文案与决策
   const overageStats = (() => {
@@ -861,10 +871,33 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
     }
   }, [currentPage, totalPages]);
 
+  const evictDeletedCredentialState = useCallback((id: number) => {
+    setBalanceMap((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Map(prev);
+      next.delete(id);
+      return next;
+    });
+    setLoadingBalanceIds((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
+  }, []);
+
   useEffect(() => {
     if (!data?.credentials) {
       setBalanceMap(new Map());
       setLoadingBalanceIds(new Set());
+      return;
+    }
+    // 服务端分页时 data.credentials 仅包含当前页切片，翻页不得清空其他页已查询的余额缓存
+    if (isServerPaginated) {
+      if ((data.total ?? 0) === 0) {
+        setBalanceMap(new Map());
+        setLoadingBalanceIds(new Set());
+      }
       return;
     }
     const validIds = new Set(data.credentials.map((c) => c.id));
@@ -883,7 +916,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
       });
       return next.size === prev.size ? prev : next;
     });
-  }, [data?.credentials]);
+  }, [data?.credentials, data?.total, isServerPaginated]);
 
   const toggleDarkMode = () => {
     setDarkMode(!darkMode);
@@ -913,6 +946,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
   }, [error]);
 
   const toggleSelect = useCallback((id: number) => {
+    if (id <= 0) return;
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -989,6 +1023,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
             deleteCredential(id, {
               onSuccess: () => {
                 s++;
+                evictDeletedCredentialState(id);
                 resolve();
               },
               onError: (err) => {
@@ -1121,6 +1156,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
           deleteCredential(c.id, {
             onSuccess: () => {
               s++;
+              evictDeletedCredentialState(c.id);
               resolve();
             },
             onError: (err) => {
@@ -1141,7 +1177,9 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
       toast.error("当前页没有可查询的凭据");
       return;
     }
-    const ids = currentCredentials.filter((c) => !c.disabled).map((c) => c.id);
+    const ids = currentCredentials
+      .filter((c) => c.id > 0 && !c.disabled)
+      .map((c) => c.id);
     if (ids.length === 0) {
       toast.error("当前页没有可查询的启用凭据");
       return;
@@ -1301,6 +1339,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
   const handleDeleteVerifyResult = (id: number) => {
     deleteCredential(id, {
       onSuccess: () => {
+        evictDeletedCredentialState(id);
         setVerifyResults((prev) => {
           const n = new Map(prev);
           n.delete(id);
@@ -1325,6 +1364,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
       deleteCredential(id, {
         onSuccess: () => {
           ok++;
+          evictDeletedCredentialState(id);
           setVerifyResults((prev) => {
             const n = new Map(prev);
             n.delete(id);
@@ -1347,14 +1387,17 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
   // 一键超额：把所有已超额（未禁用）凭据标记为 QuotaExceeded 并禁用
   const [disablingQuota, setDisablingQuota] = useState(false);
   const handleDisableQuotaExceeded = async () => {
-    if (quotaExceededCount === 0) {
+    if (!canDisableQuotaExceeded) {
       toast.info('当前没有已超额的凭据，可先点击"刷新当前页余额"');
       return;
     }
     if (
       !(await confirm({
         title: "禁用已超额凭据",
-        description: `确定要把 ${quotaExceededCount} 个已超额的凭据全部禁用吗？`,
+        description:
+          quotaExceededCount > 0
+            ? `确定要把已超额的启用凭据（当前页检出 ${quotaExceededCount} 个，服务端将同步扫描全池）全部禁用吗？`
+            : "确定要扫描全池并将所有已超额但仍处于启用状态的凭据禁用吗？",
         confirmText: "禁用",
         destructive: true,
       }))
@@ -1481,6 +1524,31 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
     setRefreshingOverage(false);
     if (f === 0) toast.success(`刷新完成：成功 ${s}/${targets.length}`);
     else toast.warning(`刷新完成：成功 ${s} 个，失败 ${f} 个`);
+  };
+
+  const handleOpenBatchEdit = async () => {
+    if (selectedIds.size === 0) {
+      toast.info("请先选择要批量编辑的凭据");
+      return;
+    }
+    const pageCreds = (data?.credentials ?? []).filter((c) => selectedIds.has(c.id));
+    if (pageCreds.length === selectedIds.size) {
+      setBatchEditCredentials(pageCreds);
+      setBatchEditDialogOpen(true);
+      return;
+    }
+    setLoadingBatchEdit(true);
+    try {
+      const full = (await getCredentials()).credentials.filter((c) =>
+        selectedIds.has(c.id),
+      );
+      setBatchEditCredentials(full);
+      setBatchEditDialogOpen(true);
+    } catch (err) {
+      toast.error("加载跨页选中凭据失败: " + extractErrorMessage(err));
+    } finally {
+      setLoadingBatchEdit(false);
+    }
   };
 
   const [exportingKam, setExportingKam] = useState(false);
@@ -2012,7 +2080,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
               {/* 选中后的批量操作已移到吸底批量栏，见本页底部 BulkBar */}
 
               {/* 全选：紧邻主操作，因为"先选再批量操作"是同一条动线 */}
-              {currentCredentials.length > 0 && (
+              {currentPageIds.length > 0 && (
                 <Button
                   size="sm"
                   variant="outline"
@@ -2021,14 +2089,14 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
                   title={
                     currentPageAllSelected
                       ? "取消选择当前页"
-                      : `全选当前页 ${currentCredentials.length} 个`
+                      : `全选当前页 ${currentPageIds.length} 个`
                   }
                 >
                   <CheckSquare className="h-3.5 w-3.5" />
                   {currentPageAllSelected ? "取消全选" : "全选当前页"}
                 </Button>
               )}
-              {totalFilteredCount > currentCredentials.length && (
+              {totalFilteredCount > currentPageIds.length && (
                 <Button
                   size="sm"
                   variant="outline"
@@ -2213,14 +2281,16 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
                   <DropdownMenuSeparator />
                   <DropdownMenuItem
                     destructive
-                    disabled={disablingQuota || quotaExceededCount === 0}
+                    disabled={disablingQuota || !canDisableQuotaExceeded}
                     onSelect={(e) => {
                       e.preventDefault();
                       handleDisableQuotaExceeded();
                     }}
                   >
                     <AlertTriangle />
-                    一键超额禁用 ({quotaExceededCount})
+                    {quotaExceededCount > 0
+                      ? `一键超额禁用 (${quotaExceededCount})`
+                      : "一键超额禁用"}
                   </DropdownMenuItem>
                   <DropdownMenuItem
                     onSelect={(e) => {
@@ -2560,7 +2630,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
               onDragEnd={handleDragEnd}
             >
               <SortableContext
-                items={currentPageIds}
+                items={currentPageSortableIds}
                 strategy={
                   viewMode === "list"
                     ? verticalListSortingStrategy
@@ -2622,13 +2692,18 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
               noun="个凭据"
             >
               <Button
-                onClick={() => setBatchEditDialogOpen(true)}
+                onClick={handleOpenBatchEdit}
                 size="sm"
                 variant="ghost"
+                disabled={loadingBatchEdit}
                 className="h-7 px-2.5 text-xs gap-1 rounded hover:bg-accent"
                 title="批量编辑分组 / 来源渠道"
               >
-                <Tags className="h-3.5 w-3.5" />
+                {loadingBatchEdit ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Tags className="h-3.5 w-3.5" />
+                )}
                 分组/来源
               </Button>
               <Button
@@ -2793,13 +2868,20 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
       {batchEditDialogOpen && (
         <BatchEditCredentialDialog
           open={batchEditDialogOpen}
-          onOpenChange={setBatchEditDialogOpen}
-          credentials={(data?.credentials ?? []).filter((c) =>
-            selectedIds.has(c.id),
-          )}
+          onOpenChange={(open) => {
+            setBatchEditDialogOpen(open);
+            if (!open) setBatchEditCredentials(null);
+          }}
+          credentials={
+            batchEditCredentials ??
+            (data?.credentials ?? []).filter((c) => selectedIds.has(c.id))
+          }
           groupOptions={groupOptions}
           metadataSchema={data?.metadataSchema}
-          onDone={deselectAll}
+          onDone={() => {
+            setBatchEditCredentials(null);
+            deselectAll();
+          }}
         />
       )}
       {socialLoginDialogOpen && (

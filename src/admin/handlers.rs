@@ -1169,9 +1169,9 @@ pub async fn start_social_relogin(
 /// 轮询 Social 重新登录状态
 pub async fn poll_social_relogin(
     State(state): State<AdminState>,
-    Path((_, session_id)): Path<CredSessionPath>,
+    Path((id, session_id)): Path<CredSessionPath>,
 ) -> impl IntoResponse {
-    match state.service.poll_social_login(&session_id).await {
+    match state.service.poll_social_relogin(id, &session_id).await {
         Ok(response) => Json(response).into_response(),
         Err(e) => e.into_http_response(),
     }
@@ -1181,12 +1181,12 @@ pub async fn poll_social_relogin(
 /// 远程模式下手动完成 Social 重新登录
 pub async fn complete_social_relogin(
     State(state): State<AdminState>,
-    Path((_, session_id)): Path<CredSessionPath>,
+    Path((id, session_id)): Path<CredSessionPath>,
     Json(payload): Json<CompleteSocialLoginRequest>,
 ) -> impl IntoResponse {
     match state
         .service
-        .complete_social_login(&session_id, payload)
+        .complete_social_relogin(id, &session_id, payload)
         .await
     {
         Ok(response) => Json(response).into_response(),
@@ -1211,9 +1211,9 @@ pub async fn start_idc_relogin(
 /// 轮询 IdC 重新登录状态
 pub async fn poll_idc_relogin(
     State(state): State<AdminState>,
-    Path((_, session_id)): Path<CredSessionPath>,
+    Path((id, session_id)): Path<CredSessionPath>,
 ) -> impl IntoResponse {
-    match state.service.poll_idc_login(&session_id).await {
+    match state.service.poll_idc_relogin(id, &session_id).await {
         Ok(response) => Json(response).into_response(),
         Err(e) => e.into_http_response(),
     }
@@ -1238,11 +1238,12 @@ pub async fn update_admin_key(
             .into_response();
     }
 
-    // 更新内存中的登录API密钥
-    *state.admin_api_key.write() = new_key.clone();
+    // 先持久化到 config.json，落盘成功后再切换内存密钥，避免磁盘写入失败造成重启前后密钥失步
+    if let Err(e) = state.service.persist_admin_key(&new_key) {
+        return e.into_http_response();
+    }
 
-    // 通过 service 持久化到 config.json（从磁盘加载最新后再写，避免覆盖其他字段）
-    state.service.persist_admin_key(&new_key);
+    *state.admin_api_key.write() = new_key;
 
     Json(SuccessResponse::new("登录API密钥已更新")).into_response()
 }

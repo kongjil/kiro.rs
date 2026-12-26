@@ -553,10 +553,17 @@ fn generate_websearch_events(
     // 7. content_block_delta (text_delta) - 搜索结果列表
     let summary = generate_search_summary(query, &search_results);
 
-    // 分块发送文本
+    // 分块发送文本（按 UTF-8 字符边界零 Vec<char> 切片）
     let chunk_size = 100;
-    for chunk in summary.chars().collect::<Vec<_>>().chunks(chunk_size) {
-        let text: String = chunk.iter().collect();
+    let mut start = 0usize;
+    while start < summary.len() {
+        let end = summary[start..]
+            .char_indices()
+            .nth(chunk_size)
+            .map(|(offset, _)| start + offset)
+            .unwrap_or(summary.len());
+        let text = &summary[start..end];
+        start = end;
         events.push(SseEvent::new(
             "content_block_delta",
             json!({

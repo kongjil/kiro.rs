@@ -426,24 +426,36 @@ fn validate_proxy_url(url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 把示例中的 `sid-XXXXXXXX` 变成可轮换模板；无 sid 的代理仍可手工使用，
-/// 但不会被自动复制生成。
+/// 把示例中的 `sid-XXXXXXXX` / `session-XXXXXXXX` / `sessid-XXXXXXXX` 变成可轮换模板；
+/// 若输入本身已含 `{sid}` 占位符则原样保留；无会话标识的静态代理仍可手工使用，但不会被自动复制生成。
 fn derive_template(url: &str) -> Option<String> {
+    if url.contains(SID_PLACEHOLDER) {
+        return Some(url.to_string());
+    }
     let bytes = url.as_bytes();
-    let marker = b"sid-";
-    let start = bytes.windows(marker.len()).position(|w| w.eq_ignore_ascii_case(marker))?;
-    let value_start = start + marker.len();
-    let value_end = bytes[value_start..]
-        .iter()
-        .position(|b| !b.is_ascii_alphanumeric())
-        .map(|offset| value_start + offset)
-        .unwrap_or(bytes.len());
-    if value_end.saturating_sub(value_start) < 4 { return None; }
-    let mut out = String::with_capacity(url.len());
-    out.push_str(&url[..value_start]);
-    out.push_str(SID_PLACEHOLDER);
-    out.push_str(&url[value_end..]);
-    Some(out)
+    for marker in [&b"sid-"[..], &b"session-"[..], &b"sessid-"[..]] {
+        let Some(start) = bytes
+            .windows(marker.len())
+            .position(|w| w.eq_ignore_ascii_case(marker))
+        else {
+            continue;
+        };
+        let value_start = start + marker.len();
+        let value_end = bytes[value_start..]
+            .iter()
+            .position(|b| !b.is_ascii_alphanumeric())
+            .map(|offset| value_start + offset)
+            .unwrap_or(bytes.len());
+        if value_end.saturating_sub(value_start) < 4 {
+            continue;
+        }
+        let mut out = String::with_capacity(url.len());
+        out.push_str(&url[..value_start]);
+        out.push_str(SID_PLACEHOLDER);
+        out.push_str(&url[value_end..]);
+        return Some(out);
+    }
+    None
 }
 
 fn generate_from_template(template: &str) -> String {
@@ -619,7 +631,7 @@ impl ProxyPoolManager {
 
     pub fn delete(&self, id: u64) -> anyhow::Result<()> {
         let mut entries = self.entries.lock();
-        let template = entries
+        let deleted_template = entries
             .iter()
             .find(|e| e.id == id && !e.auto_detected)
             .and_then(|e| e.source_template.clone().or_else(|| derive_template(&e.url)));
@@ -628,8 +640,30 @@ impl ProxyPoolManager {
         if entries.len() == len_before {
             anyhow::bail!("代理不存在: {}", id);
         }
+        let still_referenced = deleted_template.as_ref().is_some_and(|tpl| {
+            entries.iter().any(|e| {
+                !e.auto_detected
+                    && e.source_template
+                        .clone()
+                        .or_else(|| derive_template(&e.url))
+                        .as_deref()
+                        == Some(tpl.as_str())
+            })
+        });
         drop(entries);
-        self.remember_template(template);
+        if let Some(tpl) = deleted_template
+            && !still_referenced
+        {
+            let removed_tpl = {
+                let mut templates = self.templates.lock();
+                let before = templates.len();
+                templates.retain(|existing| existing != &tpl);
+                templates.len() != before
+            };
+            if removed_tpl && let Err(e) = self.persist_templates() {
+                tracing::warn!("删除代理后清理生成模板落盘失败: {}", e);
+            }
+        }
         self.persist()?;
         Ok(())
     }
@@ -1111,6 +1145,17 @@ impl ProxyPoolManager {
                 fallback_resp.text().await?
             }
             Ok(resp) => anyhow::bail!("出口 IP 服务返回 {}", resp.status()),
+            Err(primary_err) if ip_echo_url == DEFAULT_IP_ECHO_URL => {
+                let fallback_resp = via_proxy
+                    .get(FALLBACK_IP_ECHO_URL)
+                    .send()
+                    .await
+                    .map_err(|_| anyhow::Error::from(primary_err))?;
+                if !fallback_resp.status().is_success() {
+                    anyhow::bail!("备用出口 IP 服务返回 {}", fallback_resp.status());
+                }
+                fallback_resp.text().await?
+            }
             Err(err) => return Err(err.into()),
         };
 
@@ -1303,12 +1348,13 @@ impl ProxyPoolManager {
         let try_via_proxy_primary = fallback_eligible
             && !has_api_key
             && !skip_all_primary
+            && effective_primary_url.starts_with("https://")
             && (skip_direct_primary
                 || primary_err
                     .as_ref()
                     .is_some_and(PurityApiError::is_quota_exhausted));
         if try_via_proxy_primary {
-            if let Ok(parsed) = Self::query_single_quality_endpoint(
+            match Self::query_single_quality_endpoint(
                 &via_proxy,
                 &effective_primary_url,
                 &ip,
@@ -1316,13 +1362,20 @@ impl ProxyPoolManager {
             )
             .await
             {
-                self.store_cached_ip_quality(&ip, cache_sig, &parsed);
-                return InspectOutcome::Ok(QualityResult {
-                    ip: Some(ip),
-                    score: parsed.score,
-                    dirty: parsed.dirty,
-                    reason: parsed.reason,
-                });
+                Ok(parsed) => {
+                    // 经由被测不可信代理自身的返回仅用于当前代理单次判定，不写入全局共享 IP 评分缓存以防伪造投毒
+                    return InspectOutcome::Ok(QualityResult {
+                        ip: Some(ip),
+                        score: parsed.score,
+                        dirty: parsed.dirty,
+                        reason: parsed.reason,
+                    });
+                }
+                Err(via_err) => {
+                    if primary_err.is_none() {
+                        primary_err = Some(via_err);
+                    }
+                }
             }
         }
 
@@ -1368,13 +1421,24 @@ impl ProxyPoolManager {
         only_urls: Option<&std::collections::HashSet<String>>,
         observed_ips: &mut std::collections::HashSet<String>,
     ) -> QualityRunSummary {
+        self.quality_check_urls_with_priority_ips(only_urls, None, observed_ips)
+            .await
+    }
+
+    /// 按需检查指定代理列表的纯净度；`priority_urls`（当前启用凭据正在使用的代理）在同出口 IP 去重时优先保留。
+    pub async fn quality_check_urls_with_priority_ips(
+        &self,
+        only_urls: Option<&std::collections::HashSet<String>>,
+        priority_urls: Option<&std::collections::HashSet<String>>,
+        observed_ips: &mut std::collections::HashSet<String>,
+    ) -> QualityRunSummary {
         let config = self.quality_config();
         // 自动登记条目的认证只在运行时代理里，必须用它探测出口 IP。
-        let targets: Vec<(u64, ProxyConfig)> = self.entries.lock().iter()
+        let targets: Vec<(u64, String, ProxyConfig)> = self.entries.lock().iter()
             .filter(|entry| entry.enabled && only_urls.map(|urls| urls.contains(&entry.url)).unwrap_or(true))
             .filter_map(|entry| {
                 let proxy = if entry.auto_detected { entry.runtime_proxy.clone()? } else { ProxyConfig::new(&entry.url) };
-                Some((entry.id, proxy))
+                Some((entry.id, entry.url.clone(), proxy))
             })
             .collect();
         if targets.is_empty() { return QualityRunSummary::default(); }
@@ -1384,7 +1448,7 @@ impl ProxyPoolManager {
             Err(error) => {
                 let mut entries = self.entries.lock();
                 let mut summary = QualityRunSummary { checked: targets.len(), ..Default::default() };
-                for (id, _) in targets {
+                for (id, _, _) in targets {
                     if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
                         entry.last_quality_checked_at = Some(chrono::Utc::now().to_rfc3339());
                         entry.quality_status = ProxyQualityStatus::Error;
@@ -1398,19 +1462,24 @@ impl ProxyPoolManager {
         };
 
         let concurrency = config.concurrency.clamp(1, 64);
-        let results: Vec<(u64, InspectOutcome)> = stream::iter(targets)
-            .map(|(id, proxy)| {
+        let mut results: Vec<(u64, String, InspectOutcome)> = stream::iter(targets)
+            .map(|(id, url, proxy)| {
                 let config = config.clone();
                 let direct = direct.clone();
-                async move { (id, self.inspect_quality(&proxy, &config, &direct).await) }
+                async move { (id, url, self.inspect_quality(&proxy, &config, &direct).await) }
             })
             .buffer_unordered(concurrency)
             .collect()
             .await;
+        // 并发完成顺序不确定：排序保证在线启用凭据的代理优先写入 observed_ips，绝不被新导入同出口链接抢先淘汰
+        results.sort_by_key(|(id, url, _)| {
+            let is_priority = priority_urls.is_some_and(|set| set.contains(url));
+            (!is_priority, *id)
+        });
         let mut summary = QualityRunSummary { checked: results.len(), ..Default::default() };
         {
             let mut entries = self.entries.lock();
-            for (id, outcome) in results {
+            for (id, _, outcome) in results {
                 let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) else { continue };
                 entry.last_quality_checked_at = Some(chrono::Utc::now().to_rfc3339());
                 match outcome {
@@ -1715,7 +1784,15 @@ fn url_contains_api_key_param(quality_url: &str) -> bool {
 }
 
 fn build_effective_quality_url(template: &str, ip: &str, api_key: Option<&str>) -> String {
-    let replaced = template.replace("{ip}", ip);
+    let ip_in_query = template
+        .find('?')
+        .is_some_and(|q_idx| template.find("{ip}").is_some_and(|ip_idx| ip_idx > q_idx));
+    let replaced = if ip_in_query {
+        let encoded_ip = urlencoding::encode(ip);
+        template.replace("{ip}", encoded_ip.as_ref())
+    } else {
+        template.replace("{ip}", ip)
+    };
     let Ok(mut parsed) = reqwest::Url::parse(&replaced) else {
         return replaced;
     };
@@ -2736,5 +2813,49 @@ mod tests {
         let _ = std::fs::remove_file(&pool_path);
         let _ = std::fs::remove_file(&templates_path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn delete_removes_unreferenced_template_and_derive_supports_session_markers_and_ipv6_query() {
+        assert_eq!(
+            derive_template("socks5://user-session-AbCd1234:pass@host.example:1080"),
+            Some("socks5://user-session-{sid}:pass@host.example:1080".to_string())
+        );
+        assert_eq!(
+            derive_template("http://user-sessid-9876ZYXW-region-us:pass@host.example:8080"),
+            Some("http://user-sessid-{sid}-region-us:pass@host.example:8080".to_string())
+        );
+        assert_eq!(
+            derive_template("socks5://user-sid-{sid}:pass@host.example:1080"),
+            Some("socks5://user-sid-{sid}:pass@host.example:1080".to_string())
+        );
+
+        let ipv6_query_url = build_effective_quality_url(
+            "https://risk.example.com/check?target={ip}",
+            "2001:db8::1",
+            Some("k1"),
+        );
+        assert!(
+            ipv6_query_url.contains("target=2001%3Adb8%3A%3A1"),
+            "IPv6 in query must be percent-encoded: {ipv6_query_url}"
+        );
+
+        let mgr = ProxyPoolManager::new(None, TlsBackend::Rustls);
+        let e1 = mgr
+            .add(
+                "socks5://user-session-AbCd1234:pass@host.example:1080".to_string(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(mgr.generate_candidates_urls(0).len(), 0);
+        assert_eq!(mgr.templates.lock().len(), 1);
+
+        // 删除该模板的最后一个条目后，模板必须一并清理，不得重新写回 templates
+        mgr.delete(e1.id).unwrap();
+        assert!(
+            mgr.templates.lock().is_empty(),
+            "deleting last template-derived proxy must remove its template"
+        );
+        assert!(mgr.generate_candidates_urls(2).is_empty());
     }
 }

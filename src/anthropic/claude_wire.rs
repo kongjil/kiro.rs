@@ -530,6 +530,15 @@ impl SseRewriter {
             }
         }
         let mut bytes = out.into_bytes();
+        if !follow_up.is_empty() && !bytes.ends_with(b"\n\n") && !bytes.ends_with(b"\r\n\r\n") {
+            if bytes.ends_with(b"\r\n") {
+                bytes.extend_from_slice(b"\r\n");
+            } else if bytes.ends_with(b"\n") {
+                bytes.push(b'\n');
+            } else {
+                bytes.extend_from_slice(b"\n\n");
+            }
+        }
         bytes.extend(follow_up);
         bytes
     }
@@ -1086,5 +1095,17 @@ mod tests {
         let body = body_string(into_claude_wire(json_resp).await).await;
         assert!(!body.contains("kiro_thinking"), "{body}");
         assert!(body.contains("\"context_management\":null"), "{body}");
+
+        // 3. EOF 处未带空行的 content_block_start 触发 follow_up (ping + 空 input_json_delta) 时，
+        //    必须在原事件与补充事件之间补齐 `\n\n` 帧边界。
+        let mut eof_rewriter = SseRewriter::new_with_options(false, false);
+        let raw_tail = "event: content_block_start\ndata:{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Read\",\"input\":{}}}";
+        let mut tail_out = eof_rewriter.push(raw_tail.as_bytes());
+        tail_out.extend(eof_rewriter.finish());
+        let tail_text = String::from_utf8(tail_out).unwrap();
+        assert!(
+            tail_text.contains("}\n\nevent: ping\n"),
+            "missing SSE frame delimiter before follow_up: {tail_text:?}"
+        );
     }
 }

@@ -4087,15 +4087,10 @@ pub fn should_route_request_to_pure_claude(
     if polarity_already_applied || request_has_upstream_shield_fingerprint(&req.messages) {
         return false;
     }
-    if let Some(sys_blocks) = req.system.as_ref() {
-        let raw_sys = sys_blocks
-            .iter()
-            .map(|b| b.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if client_has_custom_non_claude_persona(&raw_sys) {
-            return false;
-        }
+    if let Some(sys_blocks) = req.system.as_deref()
+        && client_system_blocks_have_custom_non_claude_persona(sys_blocks)
+    {
+        return false;
     }
     let info = inspect_latest_turn(&req.messages, None);
     let cls = classify_identity_probe(&req.messages, req.tools.as_deref(), &info);

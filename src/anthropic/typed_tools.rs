@@ -99,7 +99,7 @@ fn bash_spec() -> TypedToolSpec {
                     "description": "Set to true to restart the bash session."
                 }
             },
-            "required": ["command"],
+            "required": [],
             "additionalProperties": false
         }),
     }
@@ -404,10 +404,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bash_schema_requires_command() {
+    fn bash_schema_allows_restart_without_command() {
         let spec = typed_tool_spec("bash_20250124").unwrap();
-        assert_eq!(spec.schema["required"], serde_json::json!(["command"]));
+        assert_eq!(spec.schema["required"], serde_json::json!([]));
         assert!(spec.schema["properties"]["command"].is_object());
+        assert!(spec.schema["properties"]["restart"].is_object());
     }
 
     #[test]

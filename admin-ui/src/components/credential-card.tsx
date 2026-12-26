@@ -282,6 +282,8 @@ function getDisabledReasonStyle(reason?: string | null): {
       return { label: "Token 失效", variant: "secondary" };
     case "InvalidConfig":
       return { label: "配置无效", variant: "secondary" };
+    case "ProxyPrecheck":
+      return { label: "代理预检中", variant: "outline" };
     case "Manual":
       return { label: "手动禁用", variant: "secondary" };
     default:
@@ -727,7 +729,13 @@ function CredentialCardImpl({
   const moreMenu = (
     <DropdownMenu modal={false}>
       <DropdownMenuTrigger asChild>
-        <Button size="icon" variant="ghost" className="h-8 w-8 hover:bg-accent" title="更多操作">
+        <Button
+          size="icon"
+          variant="ghost"
+          className="h-8 w-8 hover:bg-accent"
+          title="更多操作"
+          disabled={preview}
+        >
           <MoreHorizontal className="h-4 w-4" />
         </Button>
       </DropdownMenuTrigger>
@@ -843,8 +851,8 @@ function CredentialCardImpl({
           : "hover:bg-accent/40 hover:border-border"
       } ${stateClasses}`}
     >
-      {/* 拖拽手柄（字段排序开启时隐藏，此时拖拽无意义） */}
-      {!dragDisabled && (
+      {/* 拖拽手柄（字段排序开启或预览行时隐藏/禁用） */}
+      {!dragDisabled && !preview && (
         <Button
           ref={setActivatorNodeRef}
           size="icon"
@@ -867,6 +875,7 @@ function CredentialCardImpl({
         <Checkbox
           className="h-4 w-4 [&_svg]:h-3 [&_svg]:w-3"
           checked={selected}
+          disabled={preview}
           onCheckedChange={handleToggleSelect}
         />
       </label>
@@ -976,7 +985,8 @@ function CredentialCardImpl({
             ) : (
               <button
                 type="button"
-                className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-xs font-semibold tabular-nums transition-colors hover:bg-accent hover:text-primary"
+                disabled={preview}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-xs font-semibold tabular-nums transition-colors hover:bg-accent hover:text-primary disabled:pointer-events-none disabled:opacity-50"
                 onClick={() => setEditingPriority(true)}
                 title={credential.isCurrent ? "当前调度优先凭据 · 点击编辑" : "点击编辑优先级"}
               >
@@ -997,7 +1007,7 @@ function CredentialCardImpl({
           <button
             type="button"
             onClick={() => setShowFailuresDialog(true)}
-            disabled={privacyMode}
+            disabled={preview || privacyMode}
             className="mt-0.5 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs font-semibold tabular-nums transition-colors hover:bg-accent"
             title={privacyMode ? privacyActionHint : "鉴权失败 / 风控 / 其他。点击查看日志"}
           >
@@ -1031,7 +1041,8 @@ function CredentialCardImpl({
           <button
             type="button"
             onClick={handleResetSuccess}
-            className="mt-0.5 inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-xs font-semibold tabular-nums transition-colors hover:bg-accent hover:text-primary"
+            disabled={preview || resetSuccess.isPending}
+            className="mt-0.5 inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-xs font-semibold tabular-nums transition-colors hover:bg-accent hover:text-primary disabled:pointer-events-none disabled:opacity-50"
             title="点击重置成功次数"
           >
             {credential.successCount}
@@ -1097,13 +1108,14 @@ function CredentialCardImpl({
       </div>
 
       <div className="flex shrink-0 items-center gap-1">
-        {dispositionButton}
+        {!preview && dispositionButton}
         <Button
           size="icon"
           variant="ghost"
-          className={`h-8 w-8 ${dispositionButton ? "hidden" : "hidden sm:inline-flex"}`}
+          className={`h-8 w-8 ${dispositionButton && !preview ? "hidden" : "hidden sm:inline-flex"}`}
           onClick={handleForceRefresh}
           disabled={
+            preview ||
             forceRefresh.isPending ||
             credential.disabled ||
             credential.authMethod === "api_key"
@@ -1123,9 +1135,9 @@ function CredentialCardImpl({
         <Button
           size="icon"
           variant="ghost"
-          className={`h-8 w-8 ${dispositionButton ? "hidden" : "hidden sm:inline-flex"}`}
+          className={`h-8 w-8 ${dispositionButton && !preview ? "hidden" : "hidden sm:inline-flex"}`}
           onClick={handleRefreshBalanceClick}
-          disabled={loadingBalance || credential.disabled}
+          disabled={preview || loadingBalance || credential.disabled}
           title={credential.disabled ? "已禁用" : "刷新余额"}
         >
           {loadingBalance ? (
@@ -1137,7 +1149,7 @@ function CredentialCardImpl({
         <Switch
           checked={!credential.disabled}
           onCheckedChange={handleToggleDisabled}
-          disabled={setDisabled.isPending}
+          disabled={preview || setDisabled.isPending}
           title={credential.disabled ? "启用" : "禁用"}
           className="scale-90"
         />
@@ -1146,7 +1158,7 @@ function CredentialCardImpl({
           variant="ghost"
           className="h-8 w-8"
           onClick={() => setShowEditDialog(true)}
-          disabled={privacyMode}
+          disabled={preview || privacyMode}
           title={privacyMode ? privacyActionHint : "编辑"}
           aria-label="编辑凭据"
         >

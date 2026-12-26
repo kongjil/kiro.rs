@@ -122,10 +122,7 @@ fn find_char_boundary(s: &str, target: usize) -> usize {
 /// - 反引号 (`)：行内代码
 /// - 双引号 (")：字符串
 /// - 单引号 (')：字符串
-const QUOTE_CHARS: &[u8] = &[
-    b'`', b'"', b'\'', b'\\', b'#', b'!', b'@', b'$', b'%', b'^', b'&', b'*', b'(', b')', b'-',
-    b'_', b'=', b'+', b'[', b']', b'{', b'}', b';', b':', b'<', b'>', b',', b'.', b'?', b'/',
-];
+const QUOTE_CHARS: &[u8] = &[b'`', b'"', b'\'', b'\\'];
 
 /// 检查指定位置的字符是否是引用字符
 fn is_quote_char(buffer: &str, pos: usize) -> bool {
@@ -1135,6 +1132,11 @@ pub(crate) fn stray_token_flood_detected(text: &str) -> bool {
     )
 }
 
+/// 若整段文本命中 stray token 洪泛复读，返回与流式熔断一致的错误说明。
+pub(crate) fn stray_token_flood_message(text: &str) -> Option<&'static str> {
+    stray_token_flood_detected(text).then_some(REPEAT_GUARD_ERROR_MESSAGE)
+}
+
 /// 累积完成的工具调用（`ToolUseEvent` 的所有分片拼接、解析成功后的结果）。
 #[derive(Debug, Clone)]
 pub struct CompletedToolUse {
@@ -1537,12 +1539,31 @@ impl SseStateManager {
     ) -> Vec<SseEvent> {
         let mut events = Vec::new();
 
-        // 如果是 tool_use 块，先关闭之前的文本块
         if block_type == "tool_use" {
             self.has_tool_use = true;
-            for (block_index, block) in self.active_blocks.iter_mut() {
-                if block.block_type == "text" && block.started && !block.stopped {
-                    // 自动发送 content_block_stop 关闭文本块
+        }
+
+        // 若目标块尚未启动，先按索引升序关闭所有仍处于打开状态的非 tool_use 内容块
+        // （保证 thinking/text 块严格闭合，同时保留 raw 模式下多个 tool_use 块交错分片流式传输能力）
+        let already_started = self
+            .active_blocks
+            .get(&index)
+            .is_some_and(|block| block.started);
+        if !already_started {
+            let mut open_indices: Vec<i32> = self
+                .active_blocks
+                .iter()
+                .filter_map(|(&block_index, block)| {
+                    (block_index != index
+                        && block.started
+                        && !block.stopped
+                        && block.block_type != "tool_use")
+                        .then_some(block_index)
+                })
+                .collect();
+            open_indices.sort_unstable();
+            for block_index in open_indices {
+                if let Some(block) = self.active_blocks.get_mut(&block_index) {
                     events.push(SseEvent::new(
                         "content_block_stop",
                         json!({
@@ -2464,8 +2485,7 @@ impl StreamContext {
                     // 进入 thinking 块
                     self.in_thinking_block = true;
                     self.strip_thinking_leading_newline = true;
-                    self.thinking_buffer =
-                        self.thinking_buffer[start_pos + "<thinking>".len()..].to_string();
+                    self.thinking_buffer.drain(..start_pos + "<thinking>".len());
 
                     // 创建 thinking 块的 content_block_start 事件
                     let thinking_index = self.state_manager.next_block_index();
@@ -2500,7 +2520,7 @@ impl StreamContext {
                         // 导致 text 块先于 thinking 块出现的问题。
                         if !safe_content.is_empty() && !safe_content.trim().is_empty() {
                             events.extend(self.create_text_delta_events(&safe_content));
-                            self.thinking_buffer = self.thinking_buffer[safe_len..].to_string();
+                            self.thinking_buffer.drain(..safe_len);
                         }
                     }
                     break;
@@ -2509,7 +2529,7 @@ impl StreamContext {
                 // 剥离 <thinking> 标签后紧跟的换行符（可能跨 chunk）
                 if self.strip_thinking_leading_newline {
                     if self.thinking_buffer.starts_with('\n') {
-                        self.thinking_buffer = self.thinking_buffer[1..].to_string();
+                        self.thinking_buffer.drain(..1);
                         self.strip_thinking_leading_newline = false;
                     } else if !self.thinking_buffer.is_empty() {
                         // buffer 非空但不以 \n 开头，不再需要剥离
@@ -2545,9 +2565,9 @@ impl StreamContext {
                     }
 
                     // 剥离 `</thinking>\n\n`（find_real_thinking_end_tag 已确认 \n\n 存在）
-                    self.thinking_buffer =
-                        self.thinking_buffer[end_pos + thinking_end_tag_strip_len(&self.thinking_buffer, end_pos)..]
-                            .to_string();
+                    let strip_end =
+                        end_pos + thinking_end_tag_strip_len(&self.thinking_buffer, end_pos);
+                    self.thinking_buffer.drain(..strip_end);
                 } else {
                     // 没有找到结束标签，发送当前缓冲区内容作为 thinking_delta。
                     // 保留末尾可能是部分 `</thinking>\n\n` 的内容：
@@ -2574,7 +2594,7 @@ impl StreamContext {
                                 events.push(ev);
                             }
                         }
-                        self.thinking_buffer = self.thinking_buffer[safe_len..].to_string();
+                        self.thinking_buffer.drain(..safe_len);
                     }
                     break;
                 }
@@ -3472,6 +3492,7 @@ impl StreamContext {
         }
         self.repeat_guard_tripped = false;
         self.repeat_guard_run = 0;
+        self.invoke_sniffer = InvokeSniffer::default();
         self.attempt_text.clear();
         self.pending_retry_separator = true;
     }
@@ -7471,5 +7492,32 @@ mod tests {
             .and_then(|e| e.data["delta"]["stop_reason"].as_str());
         assert_eq!(stop_reason, Some("tool_use"));
         assert_eq!(evs.last().unwrap().event, "message_stop");
+    }
+
+    #[test]
+    fn thinking_tags_adjacent_to_markdown_asterisks_and_colons_are_parsed_cleanly() {
+        let mut ctx = StreamContext::new_with_thinking(
+            "claude-opus-4-6",
+            10,
+            true,
+            HashMap::new(),
+            test_known_tools(),
+        );
+        let mut evs = ctx.generate_initial_events();
+        evs.extend(ctx.process_assistant_response("<thinking>**Plan**: step 1</thinking>\n\nFinal answer."));
+        evs.extend(ctx.generate_final_events());
+
+        let thinking_text: String = evs
+            .iter()
+            .filter(|e| e.data["delta"]["type"] == "thinking_delta")
+            .filter_map(|e| e.data["delta"]["thinking"].as_str())
+            .collect();
+        let answer_text: String = evs
+            .iter()
+            .filter(|e| e.data["delta"]["type"] == "text_delta")
+            .filter_map(|e| e.data["delta"]["text"].as_str())
+            .collect();
+        assert_eq!(thinking_text, "**Plan**: step 1");
+        assert_eq!(answer_text, "Final answer.");
     }
 }

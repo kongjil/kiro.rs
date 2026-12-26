@@ -4,18 +4,18 @@
 
 use parking_lot::Mutex;
 use reqwest::{Client, Proxy};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::model::config::TlsBackend;
 
-/// 管理接口（Token 刷新 / 余额 / 模型列表 / 特性配置）持久 HTTP Client 池容量上限。
-const MANAGEMENT_CLIENT_CACHE_CAP: usize = 64;
+/// 管理接口（Token 刷新 / 余额 / 模型列表 / 特性配置）持久 HTTP Client 池容量上限（真 LRU 淘汰）。
+const MANAGEMENT_CLIENT_CACHE_CAP: usize = 256;
 
 struct ManagementClientPool {
-    map: HashMap<(Option<ProxyConfig>, TlsBackend), Client>,
-    order: VecDeque<(Option<ProxyConfig>, TlsBackend)>,
+    map: HashMap<(Option<ProxyConfig>, TlsBackend), (Client, u64)>,
+    clock: u64,
 }
 
 static MANAGEMENT_CLIENTS: OnceLock<Mutex<ManagementClientPool>> = OnceLock::new();
@@ -34,27 +34,40 @@ where
     let pool = cell.get_or_init(|| {
         Mutex::new(ManagementClientPool {
             map: HashMap::new(),
-            order: VecDeque::new(),
+            clock: 0,
         })
     });
-    if let Some(client) = pool.lock().map.get(&key).cloned() {
-        return Ok(client);
+    {
+        let mut guard = pool.lock();
+        guard.clock = guard.clock.wrapping_add(1);
+        let tick = guard.clock;
+        if let Some((client, last_used)) = guard.map.get_mut(&key) {
+            *last_used = tick;
+            return Ok(client.clone());
+        }
     }
 
     let client = build_fn(proxy, tls_backend)?;
     let mut guard = pool.lock();
-    if let Some(existing) = guard.map.get(&key).cloned() {
-        return Ok(existing);
+    guard.clock = guard.clock.wrapping_add(1);
+    let tick = guard.clock;
+    if let Some((existing, last_used)) = guard.map.get_mut(&key) {
+        *last_used = tick;
+        return Ok(existing.clone());
     }
-    while guard.order.len() >= MANAGEMENT_CLIENT_CACHE_CAP {
-        if let Some(evict) = guard.order.pop_front() {
+    while guard.map.len() >= MANAGEMENT_CLIENT_CACHE_CAP {
+        let victim = guard
+            .map
+            .iter()
+            .min_by_key(|(_, (_, ts))| *ts)
+            .map(|(k, _)| k.clone());
+        if let Some(evict) = victim {
             guard.map.remove(&evict);
         } else {
             break;
         }
     }
-    guard.order.push_back(key.clone());
-    guard.map.insert(key, client.clone());
+    guard.map.insert(key, (client.clone(), tick));
     Ok(client)
 }
 

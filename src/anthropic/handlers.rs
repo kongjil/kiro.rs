@@ -131,15 +131,7 @@ impl UsageRecordHook {
         let cost_multiplier = self
             .token_manager
             .as_ref()
-            .and_then(|manager| manager.clone_credential(credential_id))
-            .and_then(|credential| {
-                credential
-                    .metadata
-                    .extra
-                    .get("_billing_cost_multiplier")
-                    .and_then(serde_json::Value::as_f64)
-            })
-            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|manager| manager.billing_cost_multiplier(credential_id))
             .unwrap_or(1.0);
         let rec = UsageRecord {
             ts: Utc::now().to_rfc3339(),
@@ -213,6 +205,8 @@ pub(crate) struct RequestTracer {
     /// 是否已落库。[`finalize`](Self::finalize) 首次进入即置位，保证同一条 trace
     /// 只写一行；[`Drop`] 兜底时据此判断「本请求从未正常收尾」。
     finalized: std::sync::atomic::AtomicBool,
+    /// 最近一跳实际命中的凭据 ID（保留原子快照，供 `finalize` 取走 `attempts` 后仍可做响应头插值）。
+    last_credential_id: std::sync::atomic::AtomicU64,
     /// provider 成功返回 `reqwest::Response`，即已收到上游 HTTP 响应头。
     /// 不能用「尚未 finalize」代替这个状态：下游可能在读取 body 前取消。
     upstream_headers_received: std::sync::atomic::AtomicBool,
@@ -325,6 +319,7 @@ impl RequestTracer {
             fallback_model: parking_lot::Mutex::new(None),
             refusal_detail: parking_lot::Mutex::new(None),
             finalized: std::sync::atomic::AtomicBool::new(false),
+            last_credential_id: std::sync::atomic::AtomicU64::new(0),
             upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -408,6 +403,14 @@ impl RequestTracer {
         if slot.is_none() {
             *slot = Some(Instant::now());
         }
+    }
+
+    /// 获取最后一跳命中的有效凭据 ID（即使 `finalize` 已消费 `attempts` 仍可读取）。
+    pub(crate) fn final_credential_id(&self) -> Option<u64> {
+        let id = self
+            .last_credential_id
+            .load(std::sync::atomic::Ordering::Relaxed);
+        (id > 0).then_some(id)
     }
 
     /// 构造自定义响应头插值上下文。
@@ -579,6 +582,10 @@ impl TraceSink for RequestTracer {
     fn request_id(&self) -> Option<&str> { Some(&self.trace_id) }
 
     fn on_attempt(&self, mut attempt: TraceAttempt) {
+        if attempt.credential_id > 0 {
+            self.last_credential_id
+                .store(attempt.credential_id, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut attempts = self.attempts.lock();
         // Each provider call numbers retries from zero. A web-search request can make
         // several provider calls under one trace, so assign a request-wide sequence
@@ -1462,6 +1469,7 @@ pub(super) async fn post_messages_with_native_reasoning(
                     probe_tracer
                 },
                 state.custom_headers.as_ref(),
+                provider.token_manager().current_global_proxy(),
                 provider.token_manager().config().tls_backend,
             )
             .await
@@ -2250,6 +2258,25 @@ impl LiveStream {
         let events = self.settlement.finish_structured(events);
         self.settlement.tracer.mark_first_content(&events);
         self.settlement.update(&self.ctx, self.sent_bytes);
+        self.finish_settlement_from_ctx();
+        self.finished = true;
+        self.permit = None;
+        sse_bytes(events)
+    }
+
+    async fn finish_early_on_stop_sequence(&mut self) -> Vec<Result<Bytes, Infallible>> {
+        self.decoder.finish_cost(true).await;
+        let events = self.ctx.generate_final_events();
+        let events = self.settlement.finish_structured(events);
+        self.settlement.tracer.mark_first_content(&events);
+        self.settlement.update(&self.ctx, self.sent_bytes);
+        self.finish_settlement_from_ctx();
+        self.finished = true;
+        self.permit = None;
+        sse_bytes(events)
+    }
+
+    fn finish_settlement_from_ctx(&mut self) {
         if let Some(message) = self.ctx.tool_stream_refusal_message() {
             self.settlement.finish(
                 "error",
@@ -2259,8 +2286,6 @@ impl LiveStream {
                 None,
             );
         } else if let Some(message) = self.ctx.tool_json_error_message() {
-            // 工具调用 JSON 非法或流中截断：实时流已回 200，无法改状态码，
-            // 只能记 error 并让 generate_final_events 补发的 `error` 事件透传给客户端。
             self.settlement.finish(
                 "error",
                 "error",
@@ -2280,22 +2305,6 @@ impl LiveStream {
             self.settlement
                 .finish("success", "success", None, None, None);
         }
-        self.finished = true;
-        self.permit = None;
-        sse_bytes(events)
-    }
-
-    async fn finish_early_on_stop_sequence(&mut self) -> Vec<Result<Bytes, Infallible>> {
-        self.decoder.finish_cost(true).await;
-        let events = self.ctx.generate_final_events();
-        let events = self.settlement.finish_structured(events);
-        self.settlement.tracer.mark_first_content(&events);
-        self.settlement.update(&self.ctx, self.sent_bytes);
-        self.settlement
-            .finish("success", "success", None, None, None);
-        self.finished = true;
-        self.permit = None;
-        sse_bytes(events)
     }
 }
 
@@ -3077,7 +3086,7 @@ struct NonStreamPostProcess<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn execute_non_stream_request(
+pub(crate) async fn execute_non_stream_request_with_shield(
     provider: std::sync::Arc<crate::kiro::provider::KiroProvider>,
     request_body: &str,
     model: &str,
@@ -3090,6 +3099,8 @@ pub(crate) async fn execute_non_stream_request(
     tracer: std::sync::Arc<RequestTracer>,
     group: Option<String>,
     retry: Option<TruncationRetry>,
+    identity_shield: EffectiveIdentityShield,
+    injected_input_tokens_delta: i32,
 ) -> Result<(serde_json::Value, u64), NonStreamExecutionError> {
     execute_non_stream_request_inner(
         provider,
@@ -3106,8 +3117,8 @@ pub(crate) async fn execute_non_stream_request(
         group,
         retry,
         None,
-        EffectiveIdentityShield::disabled(),
-        0,
+        identity_shield,
+        injected_input_tokens_delta,
         None,
     )
     .await
@@ -3390,6 +3401,43 @@ async fn execute_non_stream_request_inner(
 
         // 剥离混入文本的字面 <tool_use> XML 泄漏（非流式：整段文本已就绪，一次性剥离）。
         let text_content = crate::kiro::model::events::strip_tool_use_xml_leaks(&text_content);
+
+        // 非流式复读熔断（与流式 L5 对齐）：若同一退化引导词连续刷屏达到阈值，拒绝将半截退化文本当成功返回。
+        if let Some(flood_msg) = super::stream::stray_token_flood_message(&text_content) {
+            if let Some(usage) = provider_token_usage {
+                let outcome = super::billing::settle(
+                    &billing_policy,
+                    &hook.billing_prices,
+                    model,
+                    usage,
+                    credits,
+                );
+                hook.record_outcome(credential_id, &outcome, "error");
+                tracer.finalize(
+                    "error",
+                    Some(outcome::STREAM_INTERRUPTED),
+                    Some(flood_msg),
+                    None,
+                    TraceUsage::from_outcome(&outcome, UsageSource::Provider),
+                );
+            } else {
+                hook.record(credential_id, input_tokens, 0, 0, 0, 0.0, "error");
+                tracer.finalize(
+                    "error",
+                    Some(outcome::STREAM_INTERRUPTED),
+                    Some(flood_msg),
+                    None,
+                    TraceUsage::zero(),
+                );
+            }
+            return Err(NonStreamExecutionError::Response(
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(ErrorResponse::new("api_error", flood_msg)),
+                )
+                    .into_response(),
+            ));
+        }
 
         if !native_thinking.is_empty() {
             completed_native_thinking_segments.push((native_thinking, native_thinking_signature));
@@ -3885,6 +3933,7 @@ pub async fn post_messages_cc(
                     probe_tracer
                 },
                 state.custom_headers.as_ref(),
+                provider.token_manager().current_global_proxy(),
                 provider.token_manager().config().tls_backend,
             )
             .await
@@ -4592,6 +4641,7 @@ mod tests {
             fallback_model: parking_lot::Mutex::new(None),
             refusal_detail: parking_lot::Mutex::new(None),
             finalized: std::sync::atomic::AtomicBool::new(false),
+            last_credential_id: std::sync::atomic::AtomicU64::new(0),
             upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
         };
 
@@ -4672,6 +4722,7 @@ mod tests {
             fallback_model: parking_lot::Mutex::new(None),
             refusal_detail: parking_lot::Mutex::new(None),
             finalized: std::sync::atomic::AtomicBool::new(false),
+            last_credential_id: std::sync::atomic::AtomicU64::new(0),
             upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
         };
 
@@ -4712,6 +4763,7 @@ mod tests {
             fallback_model: parking_lot::Mutex::new(None),
             refusal_detail: parking_lot::Mutex::new(None),
             finalized: std::sync::atomic::AtomicBool::new(false),
+            last_credential_id: std::sync::atomic::AtomicU64::new(0),
             upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
         };
         let attempt = |credential_id, endpoint: &str, status, attempt_outcome: &str| TraceAttempt {
@@ -4775,6 +4827,7 @@ mod tests {
                 refusal_detail: parking_lot::Mutex::new(None),
                 finalized: std::sync::atomic::AtomicBool::new(false),
                 upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
+                last_credential_id: std::sync::atomic::AtomicU64::new(0),
             };
             // 不调用任何 finalize，直接离开作用域触发 Drop
         }
@@ -4824,6 +4877,7 @@ mod tests {
                 refusal_detail: parking_lot::Mutex::new(None),
                 finalized: std::sync::atomic::AtomicBool::new(false),
                 upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
+                last_credential_id: std::sync::atomic::AtomicU64::new(0),
             };
             tracer.mark_upstream_headers_received();
             // 不调用 finalize，直接离开作用域模拟 headers 已到后 handler/body 被取消。
@@ -4870,6 +4924,7 @@ mod tests {
                 refusal_detail: parking_lot::Mutex::new(None),
                 finalized: std::sync::atomic::AtomicBool::new(false),
                 upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
+                last_credential_id: std::sync::atomic::AtomicU64::new(0),
             };
             tracer.finalize("success", None, None, None, TraceUsage::zero());
             // 离开作用域触发 Drop —— 应被幂等守卫拦下
@@ -4910,6 +4965,7 @@ mod tests {
                 refusal_detail: parking_lot::Mutex::new(None),
                 finalized: std::sync::atomic::AtomicBool::new(false),
                 upstream_headers_received: std::sync::atomic::AtomicBool::new(false),
+                last_credential_id: std::sync::atomic::AtomicU64::new(0),
             };
             tracer.discard();
         }
@@ -4946,6 +5002,7 @@ mod tests {
                 refusal_detail: parking_lot::Mutex::new(None),
                 finalized: std::sync::atomic::AtomicBool::new(false),
                 upstream_headers_received: std::sync::atomic::AtomicBool::new(true),
+                last_credential_id: std::sync::atomic::AtomicU64::new(0),
             };
             tracer.set_thinking_request(
                 "adaptive:xhigh".to_string(),

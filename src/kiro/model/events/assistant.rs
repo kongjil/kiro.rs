@@ -271,32 +271,17 @@ pub(crate) fn strip_tool_use_xml_leaks(content: &str) -> String {
 /// let event: AssistantResponseEvent = serde_json::from_str(json).unwrap();
 /// assert_eq!(event.content, "Hello, world!");
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssistantResponseEvent {
-    /// 响应内容片段
+    /// 响应内容片段（未知字段由 serde 默认零分配忽略，无需 flatten Value 堆缓冲）
     #[serde(default)]
     pub content: String,
-
-    /// 捕获其他未使用的字段，确保反序列化兼容性
-    #[serde(flatten)]
-    #[serde(skip_serializing)]
-    #[allow(dead_code)]
-    extra: serde_json::Value,
 }
 
 impl EventPayload for AssistantResponseEvent {
     fn from_frame(frame: &Frame) -> ParseResult<Self> {
         frame.payload_as_json()
-    }
-}
-
-impl Default for AssistantResponseEvent {
-    fn default() -> Self {
-        Self {
-            content: String::new(),
-            extra: serde_json::Value::Null,
-        }
     }
 }
 
@@ -396,10 +381,8 @@ mod tests {
 
     #[test]
     fn test_serialize_minimal() {
-        let event = AssistantResponseEvent::default();
         let event = AssistantResponseEvent {
             content: "Test".to_string(),
-            ..event
         };
 
         let json = serde_json::to_string(&event).unwrap();

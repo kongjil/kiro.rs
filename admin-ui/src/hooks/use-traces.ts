@@ -9,12 +9,27 @@ import type { TraceQuery } from '@/types/api'
  * 这样用户可以关闭或调整间隔，导航栏的全局刷新也能复用同一份 Query 缓存。
  * `enabled=false` 时不发请求（用于弹框未打开时的懒加载）。
  */
-export function useTraces(query: TraceQuery, enabled = true) {
+export function useTraces(
+  query: TraceQuery,
+  enabled = true,
+  relativeRangeMinutes?: number | null,
+) {
   return useQuery({
-    queryKey: ['traces', query],
-    queryFn: () => getTraces(query),
+    queryKey: ['traces', query, relativeRangeMinutes ?? null],
+    queryFn: () => {
+      const effectiveQuery: TraceQuery =
+        relativeRangeMinutes != null && relativeRangeMinutes > 0 && query.startTime == null
+          ? {
+              ...query,
+              startTime: Math.floor((Date.now() - relativeRangeMinutes * 60_000) / 1000),
+            }
+          : query
+      return getTraces(effectiveQuery)
+    },
     enabled,
     staleTime: 10_000,
+    refetchInterval: enabled && relativeRangeMinutes !== undefined ? 30_000 : false,
+    refetchIntervalInBackground: false,
     placeholderData: keepPreviousData,
     refetchOnWindowFocus: false,
   })

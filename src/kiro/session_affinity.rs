@@ -187,6 +187,13 @@ impl SessionAffinity {
         }
     }
 
+    /// 删除凭据时清除所有指向该凭据的粘性会话绑定，防止后续请求误报 `MissUnavailable` 并引用已删 ID。
+    pub fn unbind_credential(&self, credential_id: u64) {
+        self.bindings
+            .lock()
+            .retain(|_, b| b.credential_id != credential_id);
+    }
+
     /// 计入一次选号结果。Off 不计入命中率分母。
     pub fn record(&self, outcome: StickyOutcome) {
         match outcome {

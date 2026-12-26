@@ -137,7 +137,7 @@ pub fn parse_create_response_flag(body: &str) -> anyhow::Result<bool> {
     }
 }
 
-fn identity_fingerprint(token: &str, profile_arn: Option<&str>) -> String {
+fn identity_fingerprint(token: &str, profile_arn: Option<&str>) -> [u8; 16] {
     let mut hasher = Sha256::new();
     hasher.update(token.as_bytes());
     hasher.update([0u8]);
@@ -145,17 +145,14 @@ fn identity_fingerprint(token: &str, profile_arn: Option<&str>) -> String {
         hasher.update(arn.as_bytes());
     }
     let digest = hasher.finalize();
-    let mut hex = String::with_capacity(16);
-    for b in &digest[..8] {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
+    let mut fp = [0u8; 16];
+    fp.copy_from_slice(&digest[..16]);
+    fp
 }
 
 #[derive(Default)]
 struct FlagState {
-    identity: String,
+    identity: [u8; 16],
     known: bool,
     responses: bool,
     failed: bool,
@@ -328,7 +325,7 @@ impl FeatureConfigCache {
             if st.identity != identity {
                 // Token 刷新或 profile 变更后重新查一次，但保留上次已知结论用于并发回退；
                 // 同时解除对旧身份 in_flight 的复用，避免新 token 复用旧 token 的失败请求。
-                st.identity = identity.clone();
+                st.identity = identity;
                 st.until = None;
                 st.in_flight = None;
             }
@@ -463,11 +460,13 @@ impl FeatureConfigCache {
                             st.in_flight = None;
                         }
                         if st.identity != fetch_identity {
-                            // 请求在途期间凭据身份已刷新（如 token 轮换），丢弃旧结果避免污染新身份 TTL。
+                            // 请求在途期间凭据身份已刷新（如 token 轮换），不写入槽位避免污染新身份 TTL，
+                            // 但本次查询结果仍真实回传给发起本次单飞请求的等待者。
                             tracing::debug!(
                                 credential_id,
-                                "忽略已过期身份的 featureConfiguration 异步响应"
+                                "忽略已过期身份的 featureConfiguration 缓存写入"
                             );
+                            outcome.unwrap_or(st.known && st.responses)
                         } else {
                             match outcome {
                                 Ok(enabled) => {
@@ -496,8 +495,8 @@ impl FeatureConfigCache {
                                     );
                                 }
                             }
+                            st.known && st.responses
                         }
-                        st.known && st.responses
                     };
                     let _ = tx.send(Some(final_value));
                 });
@@ -800,11 +799,15 @@ fn convert_user_turn_items(msg: &Map<String, Value>) -> Vec<Value> {
                 .get("toolUseId")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let mut text_parts: Vec<&str> = Vec::new();
+            let mut text_parts: Vec<String> = Vec::new();
             if let Some(content_arr) = tr.get("content").and_then(Value::as_array) {
                 for block in content_arr {
                     if let Some(t) = block.get("text").and_then(Value::as_str) {
-                        text_parts.push(t);
+                        text_parts.push(t.to_string());
+                    } else if let Some(j) = block.get("json").filter(|v| !v.is_null())
+                        && let Ok(serialized) = serde_json::to_string(j)
+                    {
+                        text_parts.push(serialized);
                     }
                 }
             }
@@ -1105,8 +1108,8 @@ pub struct ResponsesSseAdapter {
     text_streamed: HashSet<String>,
     /// 当前推理块是否已经通过 `reasoning_text.delta` / `reasoning.delta` 流式吐出过思考文本。
     reasoning_streamed: bool,
-    /// 当前推理块是否已经通过 `reasoning_summary_text.delta/.done` 吐出过摘要文本。
-    reasoning_summary_streamed: bool,
+    /// 当前推理块已通过 `reasoning_summary_text.delta/.done` 吐出过的摘要分段索引集合（`summary_index`）。
+    reasoning_summary_streamed: HashSet<usize>,
     /// 本轮响应是否包含 `refusal` 内容块。
     refused: bool,
     max_line_bytes: usize,
@@ -1131,24 +1134,28 @@ impl ResponsesSseAdapter {
             argued_calls: HashSet::new(),
             text_streamed: HashSet::new(),
             reasoning_streamed: false,
-            reasoning_summary_streamed: false,
+            reasoning_summary_streamed: HashSet::new(),
             refused: false,
             max_line_bytes: MAX_RESPONSES_SSE_LINE_BYTES,
         }
     }
 
     /// 喂入一段原始 SSE 响应字节，按换行切片并解析所有完整事件行。
+    /// 若单包中某行超长或 JSON 损坏，先记录错误但继续消费同包后续事件行（如 `response.completed`），防止丢帧。
     pub fn feed(&mut self, data: &[u8]) -> ParseResult<()> {
         let mut rest = data;
+        let mut first_err: Option<ParseError> = None;
         while let Some(nl_pos) = rest.iter().position(|&b| b == b'\n') {
             let segment = &rest[..nl_pos];
+            rest = &rest[nl_pos + 1..];
             let new_len = self.line_buf.len() + segment.len();
             if new_len > self.max_line_bytes {
                 self.line_buf.clear();
-                return Err(ParseError::MessageTooLarge {
+                first_err.get_or_insert(ParseError::MessageTooLarge {
                     length: new_len.min(u32::MAX as usize) as u32,
                     max: self.max_line_bytes as u32,
                 });
+                continue;
             }
             self.line_buf.extend_from_slice(segment);
             if self.line_buf.last() == Some(&b'\r') {
@@ -1159,22 +1166,29 @@ impl ResponsesSseAdapter {
             if self.line_buf.capacity() > 64 * 1024 {
                 self.line_buf.shrink_to(4096);
             }
-            if let Some(event) = parsed? {
-                self.process_event(&event);
+            match parsed {
+                Ok(Some(event)) => self.process_event(&event),
+                Ok(None) => {}
+                Err(err) => {
+                    first_err.get_or_insert(err);
+                }
             }
-            rest = &rest[nl_pos + 1..];
         }
 
         if !rest.is_empty() {
             let new_len = self.line_buf.len() + rest.len();
             if new_len > self.max_line_bytes {
                 self.line_buf.clear();
-                return Err(ParseError::MessageTooLarge {
+                first_err.get_or_insert(ParseError::MessageTooLarge {
                     length: new_len.min(u32::MAX as usize) as u32,
                     max: self.max_line_bytes as u32,
                 });
+            } else {
+                self.line_buf.extend_from_slice(rest);
             }
-            self.line_buf.extend_from_slice(rest);
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(())
     }
@@ -1305,20 +1319,24 @@ impl ResponsesSseAdapter {
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                     {
-                        self.reasoning_summary_streamed = true;
+                        self.reasoning_summary_streamed
+                            .insert(summary_part_index(event));
                         self.emit_event("reasoningContentEvent", json!({"text": delta}));
                     }
                 }
             }
             "response.reasoning_summary_text.done" => {
-                if !self.reasoning_streamed && !self.reasoning_summary_streamed {
-                    if let Some(text) = event
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        self.reasoning_summary_streamed = true;
-                        self.emit_event("reasoningContentEvent", json!({"text": text}));
+                if !self.reasoning_streamed {
+                    let idx = summary_part_index(event);
+                    if !self.reasoning_summary_streamed.contains(&idx) {
+                        if let Some(text) = event
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.reasoning_summary_streamed.insert(idx);
+                            self.emit_event("reasoningContentEvent", json!({"text": text}));
+                        }
                     }
                 }
             }
@@ -1327,7 +1345,7 @@ impl ResponsesSseAdapter {
                     match item.get("type").and_then(Value::as_str) {
                         Some("reasoning") => {
                             self.reasoning_streamed = false;
-                            self.reasoning_summary_streamed = false;
+                            self.reasoning_summary_streamed.clear();
                         }
                         Some("function_call") => {
                             self.start_call(item);
@@ -1576,7 +1594,8 @@ impl ResponsesSseAdapter {
     }
 
     fn finish_reasoning(&mut self, item: &Map<String, Value>) {
-        let mut emitted_text = self.reasoning_streamed || self.reasoning_summary_streamed;
+        let mut emitted_full_reasoning = self.reasoning_streamed;
+        let had_streamed_summary = !self.reasoning_summary_streamed.is_empty();
         if let Some(raw) = item
             .get("encrypted_content")
             .and_then(Value::as_str)
@@ -1584,13 +1603,13 @@ impl ResponsesSseAdapter {
         {
             if let Ok(envelope) = serde_json::from_str::<Value>(raw) {
                 if let Some(rt) = envelope.get("reasoningText").and_then(Value::as_object) {
-                    if !emitted_text {
+                    if !emitted_full_reasoning && !had_streamed_summary {
                         if let Some(text) = rt
                             .get("text")
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
                         {
-                            emitted_text = true;
+                            emitted_full_reasoning = true;
                             self.emit_event("reasoningContentEvent", json!({"text": text}));
                         }
                     }
@@ -1614,9 +1633,12 @@ impl ResponsesSseAdapter {
                 }
             }
         }
-        if !emitted_text {
+        if !emitted_full_reasoning {
             if let Some(summary) = item.get("summary").and_then(Value::as_array) {
-                for part in summary {
+                for (idx, part) in summary.iter().enumerate() {
+                    if self.reasoning_summary_streamed.contains(&idx) {
+                        continue;
+                    }
                     if let Some(text) = part
                         .as_object()
                         .filter(|o| o.get("type").and_then(Value::as_str) == Some("summary_text"))
@@ -1630,7 +1652,7 @@ impl ResponsesSseAdapter {
             }
         }
         self.reasoning_streamed = false;
-        self.reasoning_summary_streamed = false;
+        self.reasoning_summary_streamed.clear();
     }
 
     fn handle_completed(&mut self, event_type: &str, event: &Value) {
@@ -1826,6 +1848,14 @@ fn part_key(event: &Value) -> String {
         .and_then(|v| (!v.is_null()).then(|| v.to_string()))
         .unwrap_or_else(|| "0".to_string());
     format!("{item_id}\0{idx}")
+}
+
+fn summary_part_index(event: &Value) -> usize {
+    event
+        .get("summary_index")
+        .or_else(|| event.get("content_index"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize
 }
 
 fn first_non_empty_str(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
@@ -2404,5 +2434,40 @@ mod tests {
 
         cache.remove_credential(10);
         assert_eq!(cache.slot_count(), 1);
+    }
+
+    #[test]
+    fn sse_adapter_multi_part_reasoning_summary_and_salvages_completed_after_bad_line() {
+        // 1) 多段 summary（summary_index=0 由 delta 流式下发，summary_index=1 仅在 done.summary 中出现）：
+        //    不得因 summary_index=0 流式输出而丢失 summary_index=1。
+        let sse = concat!(
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"rs_m\",\"type\":\"reasoning\"}}\n",
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs_m\",\"summary_index\":0,\"delta\":\"part-0 \"}\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"rs_m\",\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"part-0 \"},{\"type\":\"summary_text\",\"text\":\"part-1\"}]}}\n",
+            "data: {broken_json_line\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":12,\"output_tokens\":7}}}\n",
+        );
+        let mut adapter = ResponsesSseAdapter::new();
+        let res = adapter.feed(sse.as_bytes());
+        assert!(res.is_err(), "malformed line must still report error");
+
+        let mut reasoning = Vec::new();
+        let mut saw_metadata = false;
+        while let Some(frame) = adapter.pop_frame() {
+            match Event::from_frame(frame).unwrap() {
+                Event::ReasoningContent(e) => {
+                    if let Some(t) = e.text {
+                        reasoning.push(t);
+                    }
+                }
+                Event::Metadata(m) => {
+                    saw_metadata = true;
+                    assert_eq!(m.token_usage.unwrap().output_tokens, 7);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(reasoning, vec!["part-0 ", "part-1"]);
+        assert!(saw_metadata, "response.completed after bad line must still be salvaged");
     }
 }

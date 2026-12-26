@@ -270,20 +270,92 @@ pub mod outcome {
     pub const ABANDONED_BEFORE_HEADERS: &str = "abandoned_before_headers";
 }
 
-/// 把上游错误体截断到安全长度（按字符边界，避免切碎 UTF-8）
+/// 对写入链路日志的报错文本与上游片段脱敏：隐藏代理 URL 内嵌账号密码与 URL 查询串中的敏感密钥参数。
+pub fn sanitize_trace_text(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw.contains("://") && !raw.contains('=') {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut idx = 0;
+    while idx < raw.len() {
+        let rest = &raw[idx..];
+        let first_ch = rest.chars().next().expect("idx < raw.len()");
+        if first_ch.is_whitespace() {
+            let ws_len = rest
+                .find(|c: char| !c.is_whitespace())
+                .unwrap_or(rest.len());
+            out.push_str(&rest[..ws_len]);
+            idx += ws_len;
+        } else {
+            let tok_len = rest
+                .find(char::is_whitespace)
+                .unwrap_or(rest.len());
+            let token = &rest[..tok_len];
+            out.push_str(&redact_trace_token(token));
+            idx += tok_len;
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn redact_trace_token(token: &str) -> String {
+    let trimmed = token.trim_matches(|c| matches!(c, '(' | ')' | '[' | ']' | '"' | '\'' | ',' | ';'));
+    let prefix_len = token.find(trimmed).unwrap_or(0);
+    let prefix = &token[..prefix_len];
+    let suffix = &token[prefix_len + trimmed.len()..];
+
+    let masked_auth = if trimmed.contains("://") && trimmed.contains('@') {
+        crate::http_client::mask_proxy_url(trimmed)
+    } else {
+        trimmed.to_string()
+    };
+
+    let sanitized = if let Some((base, query)) = masked_auth.split_once('?') {
+        let pairs: Vec<String> = query
+            .split('&')
+            .map(|pair| {
+                if let Some((k, _)) = pair.split_once('=')
+                    && matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "key"
+                            | "api_key"
+                            | "apikey"
+                            | "token"
+                            | "access_token"
+                            | "refresh_token"
+                            | "client_secret"
+                            | "password"
+                    )
+                {
+                    format!("{k}=***")
+                } else {
+                    pair.to_string()
+                }
+            })
+            .collect();
+        format!("{base}?{}", pairs.join("&"))
+    } else {
+        masked_auth
+    };
+    format!("{prefix}{sanitized}{suffix}")
+}
+
+/// 把上游错误体脱敏并截断到安全长度（按字符边界，避免切碎 UTF-8）
 pub fn truncate_snippet(body: &str) -> Option<String> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.len() <= ERROR_SNIPPET_MAX {
-        return Some(trimmed.to_string());
+    let sanitized = sanitize_trace_text(trimmed);
+    let text = sanitized.as_ref();
+    if text.len() <= ERROR_SNIPPET_MAX {
+        return Some(sanitized.into_owned());
     }
     let mut end = ERROR_SNIPPET_MAX;
-    while end > 0 && !trimmed.is_char_boundary(end) {
+    while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    Some(format!("{}…(truncated)", &trimmed[..end]))
+    Some(format!("{}…(truncated)", &text[..end]))
 }
 
 /// 链路上报接收端：provider 在重试循环里每跳调用 [`Self::on_attempt`]，
@@ -446,6 +518,9 @@ impl TraceStore {
              CREATE INDEX IF NOT EXISTS idx_traces_client_ip ON traces(client_ip);
              CREATE INDEX IF NOT EXISTS idx_traces_thinking_match ON traces(thinking_match);
              CREATE INDEX IF NOT EXISTS idx_traces_stop_reason ON traces(stop_reason);
+             CREATE INDEX IF NOT EXISTS idx_traces_key_ts ON traces(key_id, ts_epoch DESC);
+             CREATE INDEX IF NOT EXISTS idx_traces_error_type_ts ON traces(error_type, ts_epoch DESC);
+             CREATE INDEX IF NOT EXISTS idx_traces_model_ts ON traces(model, ts_epoch DESC);
              CREATE INDEX IF NOT EXISTS idx_attempts_cred_outcome ON trace_attempts(credential_id, outcome);",
         )?;
         // 老库 key_source 列首次添加后，按 key_id 语义回填：master apiKey (key_id=0) 之外都视为客户端 Key。
@@ -520,7 +595,7 @@ impl TraceStore {
                     rec.final_status,
                     rec.final_credential_id as i64,
                     rec.error_type,
-                    rec.error_message,
+                    rec.error_message.as_deref().map(sanitize_trace_text),
                     rec.total_attempts as i64,
                     rec.duration_ms as i64,
                     rec.interrupted_after_bytes.map(|v| v as i64),
@@ -562,7 +637,7 @@ impl TraceStore {
                         a.endpoint,
                         a.http_status.map(|v| v as i64),
                         a.outcome,
-                        a.error_snippet,
+                        a.error_snippet.as_deref().map(sanitize_trace_text),
                         a.duration_ms as i64,
                     ],
                 )?;
@@ -840,6 +915,49 @@ impl TraceStore {
         rows.collect()
     }
 
+    /// 按指定候选凭据 ID 集合下推 SQLite `IN (...)` 过滤，避免封禁排查在勾选少量凭据时全表拉取。
+    pub fn query_credential_error_logs_for(
+        &self,
+        credential_ids: &[u64],
+    ) -> rusqlite::Result<Vec<(u64, String, Option<String>)>> {
+        if credential_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        // UNION 语句中占位符出现两次，超过 450 个 ID（900 个绑定变量）时安全回退全表扫描后内存过滤
+        if credential_ids.len() > 450 {
+            let filter: std::collections::HashSet<u64> = credential_ids.iter().copied().collect();
+            return Ok(self
+                .query_credential_error_logs()?
+                .into_iter()
+                .filter(|(id, _, _)| filter.contains(id))
+                .collect());
+        }
+        let placeholders = std::iter::repeat_n("?", credential_ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT credential_id, outcome, error_snippet FROM trace_attempts \
+             WHERE credential_id IN ({placeholders}) AND (error_snippet IS NOT NULL OR outcome = 'account_suspended') \
+             UNION \
+             SELECT final_credential_id AS credential_id, COALESCE(error_type, '') AS outcome, error_message AS error_snippet FROM traces \
+             WHERE final_credential_id IN ({placeholders}) AND (error_message IS NOT NULL OR error_type = 'account_suspended')"
+        );
+        let mut params_vec: Vec<i64> = Vec::with_capacity(credential_ids.len() * 2);
+        params_vec.extend(credential_ids.iter().map(|&id| id as i64));
+        params_vec.extend(credential_ids.iter().map(|&id| id as i64));
+
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params_vec), |row| {
+            Ok((
+                row.get::<_, i64>(0)? as u64,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        rows.collect()
+    }
+
     /// 删除超过保留期的记录（traces + 关联 attempts）。仅 warn 失败。
     pub fn cleanup(&self) {
         let cutoff =
@@ -1012,6 +1130,9 @@ CREATE TABLE IF NOT EXISTS traces (
 CREATE INDEX IF NOT EXISTS idx_traces_ts ON traces(ts_epoch DESC);
 CREATE INDEX IF NOT EXISTS idx_traces_status ON traces(final_status);
 CREATE INDEX IF NOT EXISTS idx_traces_cred ON traces(final_credential_id);
+CREATE INDEX IF NOT EXISTS idx_traces_key_ts ON traces(key_id, ts_epoch DESC);
+CREATE INDEX IF NOT EXISTS idx_traces_error_type_ts ON traces(error_type, ts_epoch DESC);
+CREATE INDEX IF NOT EXISTS idx_traces_model_ts ON traces(model, ts_epoch DESC);
 
 CREATE TABLE IF NOT EXISTS trace_attempts (
     trace_id      TEXT NOT NULL,
@@ -1897,5 +2018,43 @@ mod tests {
             )
             .unwrap();
         assert_eq!(has_idx, 1);
+    }
+
+    #[test]
+    fn trace_store_sanitizes_proxy_secrets_and_pushes_down_credential_error_filter() {
+        let store = TraceStore::open_in_memory().unwrap();
+        let mut rec = sample(TraceSample {
+            trace_id: "t-sec-1",
+            status: "error",
+            credential_id: 2,
+            model: "claude-opus-4-6",
+        });
+        rec.error_message = Some(
+            "connect failed via socks5://proxyuser:supersecretpass@us.proxy.io:3010 to https://api.test/v1?api_key=sk_secret_99"
+                .to_string(),
+        );
+        rec.attempts[0].credential_id = 1;
+        rec.attempts[0].error_snippet =
+            Some("error (http://u1:topsecret2@10.0.0.1:8080) ?token=tok_abc".to_string());
+        rec.attempts[1].credential_id = 2;
+        rec.attempts[1].error_snippet = Some("TEMPORARILY_SUSPENDED".to_string());
+        store.insert(&rec);
+
+        let (rows, _) = store.query_paged(&TraceQuery {
+            limit: 5,
+            ..Default::default()
+        });
+        assert_eq!(rows.len(), 1);
+        let msg = rows[0].error_message.as_deref().unwrap();
+        assert!(!msg.contains("supersecretpass"), "{msg}");
+        assert!(!msg.contains("sk_secret_99"), "{msg}");
+        assert!(msg.contains("api_key=***"), "{msg}");
+        let snip = rows[0].attempts[0].error_snippet.as_deref().unwrap();
+        assert!(!snip.contains("topsecret2"), "{snip}");
+        assert!(!snip.contains("tok_abc"), "{snip}");
+
+        let only_cred_2 = store.query_credential_error_logs_for(&[2]).unwrap();
+        assert!(!only_cred_2.is_empty());
+        assert!(only_cred_2.iter().all(|(cid, _, _)| *cid == 2));
     }
 }
